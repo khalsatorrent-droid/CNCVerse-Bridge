@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.23
 
 - **Extensions › Report card: see which extensions you do not need, and remove them there.** Every answer sent now records what each extension added: whether it was the only extension with links (without it nothing would have played), whether its link was first in the list, and how many of its links were sent, dropped as duplicates of another extension's link, or hidden by your stream settings. Each extension gets a verdict with the reason: **Needed**, **Backup**, **Useful**, **New** (too early to judge) or one that can go: **Duplicate** (others always had links too and its link was never first), **Dead**, **Weak**, **No titles** (never had what it was asked for), **Unused** (not asked once in a week or more) and **All hidden**. "Can be removed" lists only those, each with **Switch off** and **Remove** (tap twice) buttons. Music extensions are not judged here. The new counts start from this version, so an extension is called a duplicate only after 5 answers.
 - **Report card fixes.**
