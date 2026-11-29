@@ -34,6 +34,9 @@ private data class CardRow(
     /** average / latest time of each step in ms (-1 = not timed yet) */
     val msSearch: Long, val msLoad: Long, val msLinks: Long,
     val lastSearch: Long, val lastLoad: Long, val lastLinks: Long,
+    val verdict: Verdict,
+    val answers: Int, val sole: Int, val firstPick: Int,
+    val linksFound: Int, val linksShown: Int, val linksDuplicate: Int, val linksFiltered: Int,
 )
 
 private fun secs(ms: Long): String = if (ms < 0) "-" else if (ms < 1000) "$ms ms" else "${ms / 100 / 10.0} s"
@@ -72,8 +75,21 @@ private fun buildRows(plugins: List<LoadedPluginInfo>): List<CardRow> =
             off = com.cncverse.stremiobridge.server.StremioServer.disabledPlugins.contains(p.internalName),
             msSearch = st?.avgSearchMs() ?: -1L, msLoad = st?.avgLoadMs() ?: -1L, msLinks = st?.avgLinksMs() ?: -1L,
             lastSearch = st?.lastSearchMs ?: -1L, lastLoad = st?.lastLoadMs ?: -1L, lastLinks = st?.lastLinksMs ?: -1L,
+            verdict = if (com.cncverse.stremiobridge.server.StremioServer.loadedApis.any { it.isMusic && it.pluginInternalName == p.internalName })
+                Verdict("Music", "Used by the music add-on (Eclipse), not judged here", false, 2)
+            else Usefulness.of(st, currentTimeMillis() - (StreamTracker.statOf(p.internalName)?.firstSeen ?: currentTimeMillis())),
+            answers = st?.answers ?: 0, sole = st?.soleSource ?: 0, firstPick = st?.firstPick ?: 0,
+            linksFound = st?.linksFound ?: 0, linksShown = st?.linksShown ?: 0,
+            linksDuplicate = st?.linksDuplicate ?: 0, linksFiltered = st?.linksFiltered ?: 0,
         )
     }.sortedWith(compareBy({ it.off }, { it.grade == "?" }, { -it.okPct }, { if (it.avgMs < 0) Long.MAX_VALUE else it.avgMs }))
+
+private fun verdictColor(level: Int): Color = when (level) {
+    3 -> Green400
+    2 -> Violet400
+    0 -> Red400
+    else -> TextMuted
+}
 
 private fun gradeColor(g: String): Color = when (g) {
     "A" -> Green400
@@ -86,7 +102,7 @@ private fun gradeColor(g: String): Color = when (g) {
 
 /** Which extensions give links, how often, how many and how fast. */
 @Composable
-fun ReportCardDialog(onDismiss: () -> Unit) {
+fun ReportCardDialog(onDismiss: () -> Unit, onUninstall: (String) -> Unit = {}) {
     val plugins by ServerState.globalLoadedPlugins.collectAsState()
     var tick by remember { mutableStateOf(0) }
     var confirmReset by remember { mutableStateOf(false) }
@@ -101,22 +117,42 @@ fun ReportCardDialog(onDismiss: () -> Unit) {
         Triple(if (sn > 0) sm / sn else -1L, if (ln > 0) lm / ln else -1L, if (kn > 0) km / kn else -1L)
     }
     val dead = rows.filter { (it.grade == "F" || it.grade == "D") && it.requests >= 3 && !it.off }
+    val removable = rows.filter { it.verdict.removable }
+    var onlyRemovable by remember { mutableStateOf(false) }
+    var confirmRemove by remember { mutableStateOf<String?>(null) }
+    val shownRows = if (onlyRemovable) removable else rows
     Dialog(onDismissRequest = onDismiss) {
         Surface(shape = RoundedCornerShape(16.dp), color = AmoledCard, modifier = Modifier.border(BorderStroke(1.dp, CardBorder), RoundedCornerShape(16.dp))) {
             Column(Modifier.padding(16.dp).heightIn(max = 560.dp)) {
                 Text("Extension report card", color = TextPrimary, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold)
                 Text(
-                    "Based on every time the extension was asked for links. A = gives links almost always and quickly. F = rarely gives links. ? = asked fewer than 3 times. Titles an extension does not have are not counted against it.",
+                    "Based on every time the extension was asked for links. A = gives links almost always and quickly. F = rarely gives links. ? = asked fewer than 3 times. Titles an extension does not have are not counted against it. Needed = it was the only extension with links for something you played; Duplicate = others always had links too and its link was never first.",
                     color = TextMuted, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
                 )
                 Text(
                     "Average time of a step over all extensions: search ${secs(avgs.first)} · title page ${secs(avgs.second)} · links ${secs(avgs.third)}",
                     color = Violet400, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(bottom = 8.dp),
                 )
-                if (rows.isEmpty()) {
-                    Text("No extension is loaded yet.", color = TextMuted, fontSize = 13.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+                    listOf(false to "All (${rows.size})", true to "Can be removed (${removable.size})").forEach { (v, label) ->
+                        FilterChip(
+                            selected = onlyRemovable == v, onClick = { onlyRemovable = v },
+                            label = { Text(label, fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Violet600, selectedLabelColor = TextPrimary,
+                                containerColor = AmoledBlack, labelColor = TextSecondary,
+                            ),
+                        )
+                    }
+                }
+                if (onlyRemovable) Text(
+                    "Not needed: never the only extension with links for what you played, rarely or never first, dead, never asked, or every link hidden. Switch one off first if you are unsure - it can be switched back on.",
+                    color = TextMuted, fontSize = 10.sp, modifier = Modifier.padding(bottom = 6.dp),
+                )
+                if (shownRows.isEmpty()) {
+                    Text(if (onlyRemovable) "Nothing to remove: every extension has been needed or is still too new to judge." else "No extension is loaded yet.", color = TextMuted, fontSize = 13.sp)
                 } else LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.weight(1f, fill = false)) {
-                    items(rows) { r ->
+                    items(shownRows, key = { it.id }) { r ->
                         Row(
                             Modifier.fillMaxWidth().background(AmoledBlack, RoundedCornerShape(10.dp)).padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -126,7 +162,20 @@ fun ReportCardDialog(onDismiss: () -> Unit) {
                             }
                             Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
-                                Text(r.name, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(r.name, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(r.verdict.label, color = verdictColor(r.verdict.level), fontSize = 10.sp, fontWeight = FontWeight.Bold,
+                                        modifier = Modifier.background(verdictColor(r.verdict.level).copy(alpha = 0.15f), RoundedCornerShape(6.dp)).padding(horizontal = 6.dp, vertical = 1.dp))
+                                }
+                                Text(r.verdict.reason, color = verdictColor(r.verdict.level), fontSize = 11.sp)
+                                if (r.answers > 0 || r.linksFound > 0) Text(
+                                    "In ${r.answers} answers · only source ${r.sole}x · first link ${r.firstPick}x" +
+                                        (if (r.linksFound > 0) " · links: ${r.linksFound} found, ${r.linksShown} sent" +
+                                            (if (r.linksDuplicate > 0) ", ${r.linksDuplicate} duplicates" else "") +
+                                            (if (r.linksFiltered > 0) ", ${r.linksFiltered} hidden by settings" else "") else ""),
+                                    color = TextMuted, fontSize = 10.sp,
+                                )
                                 val speed = if (r.avgMs < 0) "speed unknown" else if (r.avgMs < 1000) "${r.avgMs} ms" else "${r.avgMs / 100 / 10.0} s"
                                 Text(
                                     if (r.requests == 0) (if (r.noMatch > 0) "Never had a title it was asked for (${r.noMatch}x)" else "Not asked yet")
@@ -145,6 +194,20 @@ fun ReportCardDialog(onDismiss: () -> Unit) {
                                 if (r.grade == "F" || r.grade == "D") r.lastError?.takeIf { it.isNotBlank() }?.let {
                                     Text(it.take(90), color = Red400, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 }
+                                if (r.verdict.removable || r.off) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(onClick = {
+                                        com.cncverse.stremiobridge.server.StremioServer.setPluginDisabled(r.id, disabled = !r.off)
+                                        com.cncverse.stremiobridge.server.StremioServer.saveDisabledPlugins()
+                                        tick++
+                                    }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                                        Text(if (r.off) "Switch on" else "Switch off", color = Amber400, fontSize = 12.sp)
+                                    }
+                                    TextButton(onClick = {
+                                        if (confirmRemove == r.id) { confirmRemove = null; onUninstall(r.id); tick++ } else confirmRemove = r.id
+                                    }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                                        Text(if (confirmRemove == r.id) "Tap again to remove" else "Remove", color = Red400, fontSize = 12.sp)
+                                    }
+                                }
                             }
                         }
                     }
@@ -152,6 +215,7 @@ fun ReportCardDialog(onDismiss: () -> Unit) {
                 Row(Modifier.fillMaxWidth().padding(top = 10.dp), horizontalArrangement = Arrangement.End) {
                     if (dead.isNotEmpty()) TextButton(onClick = {
                         dead.forEach { com.cncverse.stremiobridge.server.StremioServer.setPluginDisabled(it.id, disabled = true) }
+                        com.cncverse.stremiobridge.server.StremioServer.saveDisabledPlugins()
                         tick++
                     }) { Text("Switch off ${dead.size} dead", color = Red400) }
                     TextButton(onClick = {

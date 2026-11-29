@@ -61,6 +61,8 @@ internal data class StatRecord(
     val noMatch: Int = 0,
     val searchMs: Long = 0L, val searchN: Int = 0, val loadMs: Long = 0L, val loadN: Int = 0, val linksMs: Long = 0L, val linksN: Int = 0,
     val lastSearchMs: Long = -1L, val lastLoadMs: Long = -1L, val lastLinksMs: Long = -1L,
+    val answers: Int = 0, val soleSource: Int = 0, val firstPick: Int = 0, val lastSoleTime: Long = 0L,
+    val linksFound: Int = 0, val linksShown: Int = 0, val linksDuplicate: Int = 0, val linksFiltered: Int = 0,
 )
 
 object StreamTracker {
@@ -97,6 +99,13 @@ object StreamTracker {
         fun avgSearchMs(): Long = if (searchN > 0) searchMs / searchN else -1L
         fun avgLoadMs(): Long = if (loadN > 0) loadMs / loadN else -1L
         fun avgLinksMs(): Long = if (linksN > 0) linksMs / linksN else -1L
+        /**
+         * What it added to the answers sent: [answers] = answers its links were in, [soleSource] = of those, answers where no
+         * other extension had a link (without it there was nothing to play), [firstPick] = its link was the first one in the list.
+         * Of its links: found, sent, dropped as the same address as another link, hidden by the stream settings.
+         */
+        var answers: Int = 0; var soleSource: Int = 0; var firstPick: Int = 0; var lastSoleTime: Long = 0L
+        var linksFound: Int = 0; var linksShown: Int = 0; var linksDuplicate: Int = 0; var linksFiltered: Int = 0
 
         /**
          * - WORKING: links within the last [WORKING_WINDOW_MS], or the latest probe found links directly
@@ -147,6 +156,7 @@ object StreamTracker {
             lastProxyProbeStreams, lastProxyCountry, lastProbeNote, lastProxySuccessTime,
             totalMs, timedRequests, noMatch,
             searchMs, searchN, loadMs, loadN, linksMs, linksN, lastSearchMs, lastLoadMs, lastLinksMs,
+            answers, soleSource, firstPick, lastSoleTime, linksFound, linksShown, linksDuplicate, linksFiltered,
         )
     }
 
@@ -217,6 +227,24 @@ object StreamTracker {
                     "load" -> { s.loadMs += v; s.loadN++; s.lastLoadMs = v }
                     else -> { s.linksMs += v; s.linksN++; s.lastLinksMs = v }
                 }
+            }
+        }
+        dirty = true
+    }
+
+    /** One answer sent: what this extension's links did in it (see [Stat.answers]). */
+    fun recordContribution(
+        pluginInternalName: String, internalName: String, pluginName: String,
+        found: Int, shown: Int, duplicate: Int, filtered: Int, sole: Boolean, first: Boolean,
+    ) {
+        val now = currentTimeMillis()
+        for (key in setOf(pluginInternalName, internalName).filter { it.isNotBlank() }) {
+            val s = stats.computeIfAbsent(key) { Stat(key, pluginName) }
+            synchronized(s) {
+                s.linksFound += found; s.linksShown += shown; s.linksDuplicate += duplicate; s.linksFiltered += filtered
+                if (shown > 0) s.answers++
+                if (sole) { s.soleSource++; s.lastSoleTime = now }
+                if (first) s.firstPick++
             }
         }
         dirty = true
@@ -304,6 +332,8 @@ object StreamTracker {
                 t.totalStreams += u.totalStreams; t.noMatch += u.noMatch
                 t.totalMs += u.totalMs; t.timedRequests += u.timedRequests
                 t.searchMs += u.searchMs; t.searchN += u.searchN; t.loadMs += u.loadMs; t.loadN += u.loadN; t.linksMs += u.linksMs; t.linksN += u.linksN
+                t.answers += u.answers; t.soleSource += u.soleSource; t.firstPick += u.firstPick; t.lastSoleTime = maxOf(t.lastSoleTime, u.lastSoleTime)
+                t.linksFound += u.linksFound; t.linksShown += u.linksShown; t.linksDuplicate += u.linksDuplicate; t.linksFiltered += u.linksFiltered
                 if (u.lastTestedTime >= t.lastTestedTime) { t.lastSearchMs = u.lastSearchMs; t.lastLoadMs = u.lastLoadMs; t.lastLinksMs = u.lastLinksMs }
                 if (u.lastSuccessTime > t.lastSuccessTime) t.lastSuccessTime = u.lastSuccessTime
                 if (u.lastTestedTime > t.lastTestedTime) { t.lastTestedTime = u.lastTestedTime; t.lastError = u.lastError }
@@ -374,6 +404,8 @@ object StreamTracker {
             s.searchMs = 0; s.searchN = 0; s.loadMs = 0; s.loadN = 0; s.linksMs = 0; s.linksN = 0
             s.lastSearchMs = -1; s.lastLoadMs = -1; s.lastLinksMs = -1
             s.lastSuccessTime = 0; s.lastProxySuccessTime = 0; s.lastError = null
+            s.answers = 0; s.soleSource = 0; s.firstPick = 0; s.lastSoleTime = 0
+            s.linksFound = 0; s.linksShown = 0; s.linksDuplicate = 0; s.linksFiltered = 0
         }
         dirty = true
         saveIfDirty()
@@ -403,6 +435,8 @@ object StreamTracker {
                     totalMs = r.totalMs; timedRequests = r.timedRequests; noMatch = r.noMatch
                     searchMs = r.searchMs; searchN = r.searchN; loadMs = r.loadMs; loadN = r.loadN; linksMs = r.linksMs; linksN = r.linksN
                     lastSearchMs = r.lastSearchMs; lastLoadMs = r.lastLoadMs; lastLinksMs = r.lastLinksMs
+                    answers = r.answers; soleSource = r.soleSource; firstPick = r.firstPick; lastSoleTime = r.lastSoleTime
+                    linksFound = r.linksFound; linksShown = r.linksShown; linksDuplicate = r.linksDuplicate; linksFiltered = r.linksFiltered
                 }
             }
         }.onFailure { ServerState.warn("Could not read stream_health.json: ${it.message}") }

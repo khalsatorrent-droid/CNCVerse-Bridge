@@ -1153,7 +1153,25 @@ object StremioServer {
         }
     }
 
+    /** What each extension's links did in one answer, for the report card's "is it needed" verdict. */
+    private fun recordContributions(prep: Prepared) {
+        val rows = prep.trace.report(prep.out)
+        if (rows.isEmpty()) return
+        val withLinks = rows.filter { it.shown > 0 }
+        val first = prep.out.firstOrNull()?.let { it.info?.providerName ?: it.info?.addonName ?: it.name }
+        for (r in rows) {
+            val api = loadedApis.firstOrNull { it.name == r.name } ?: continue
+            com.cncverse.stremiobridge.state.StreamTracker.recordContribution(
+                api.pluginInternalName, api.internalName, api.name,
+                found = r.found, shown = r.shown, duplicate = r.merged,
+                filtered = r.rejected.sumOf { it.substringAfterLast(": ").trim().toIntOrNull() ?: 0 },
+                sole = r.shown > 0 && withLinks.size == 1, first = r.name == first,
+            )
+        }
+    }
+
     private fun recordHistory(type: String, id: String, prep: Prepared, requestStart: Long) {
+        runCatching { recordContributions(prep) }
         runCatching {
             val streams = prep.streams
             val out = prep.out

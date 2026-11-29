@@ -334,7 +334,7 @@ fun ExtensionsScreen(
     }
 
     // ── Add Repo Dialog ────────────────────────────────────────────────────
-    if (showReportCard) ReportCardDialog(onDismiss = { showReportCard = false })
+    if (showReportCard) ReportCardDialog(onDismiss = { showReportCard = false }, onUninstall = { id -> scope.launch { onUninstallPlugin(id) } })
 
     if (showAddRepoDialog) {
         AddRepoDialog(
