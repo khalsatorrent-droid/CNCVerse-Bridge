@@ -4,6 +4,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.asContextElement
 
 /** User-facing health of an extension. */
 object HealthStatus {
@@ -192,6 +193,37 @@ object StreamTracker {
         dirty = true
     }
 
+    /**
+     * The outcomes of one request for each extension, recorded once when the request is done ([flush]). One request used to be
+     * counted once per path it took (its own id, the other id, each Kitsu entry): an extension that found links one way and
+     * nothing the other way was asked "twice" with one success, which halved its hit rate on the report card.
+     */
+    class Batch {
+        internal class Outcome(val plugin: String, val api: String, var name: String) {
+            var streams = 0; var failed = false; var noMatch = false; var error: String? = null; var proxy = false
+        }
+        internal val outcomes = LinkedHashMap<String, Outcome>()
+    }
+
+    private val currentBatch = ThreadLocal<Batch?>()
+
+    /** Coroutine context that sends [record] calls of this request into [b]. */
+    fun batchElement(b: Batch): kotlin.coroutines.CoroutineContext = currentBatch.asContextElement(b)
+
+    /** Records each extension's outcome of the request once: links if any path found some, else a failure, else "not there". */
+    fun flush(b: Batch) {
+        val list = synchronized(b) { b.outcomes.values.toList().also { b.outcomes.clear() } }
+        for (o in list) {
+            val (count, err, nm) = when {
+                o.streams > 0 -> Triple(o.streams, null, false)
+                o.failed -> Triple(0, o.error, false)
+                else -> Triple(0, o.error, o.noMatch)
+            }
+            recordSingle(o.plugin, o.name, count, err, o.proxy && count > 0, nm)
+            if (o.api.isNotBlank() && o.api != o.plugin) recordSingle(o.api, o.name, count, err, o.proxy && count > 0, nm)
+        }
+    }
+
     fun record(
         pluginInternalName: String,
         internalName: String,
@@ -201,6 +233,20 @@ object StreamTracker {
         noMatch: Boolean = false,
     ) {
         val viaProxy = streamCount > 0 && runCatching { proxiedNow?.invoke(pluginInternalName) }.getOrNull() == true
+        val batch = currentBatch.get()
+        if (batch != null) {
+            synchronized(batch) {
+                val o = batch.outcomes.getOrPut("$pluginInternalName\u0000$internalName") { Batch.Outcome(pluginInternalName, internalName, pluginName) }
+                o.name = pluginName
+                o.streams += streamCount
+                if (viaProxy) o.proxy = true
+                if (streamCount == 0) {
+                    if (noMatch) o.noMatch = true else { o.failed = true; o.error = error ?: o.error }
+                    if (o.error == null) o.error = error
+                }
+            }
+            return
+        }
         recordSingle(pluginInternalName, pluginName, streamCount, error, viaProxy, noMatch)
         if (internalName.isNotBlank() && internalName != pluginInternalName) {
             recordSingle(internalName, pluginName, streamCount, error, viaProxy, noMatch)
@@ -441,6 +487,10 @@ object StreamTracker {
             }
         }.onFailure { ServerState.warn("Could not read stream_health.json: ${it.message}") }
         Runtime.getRuntime().addShutdownHook(Thread { runCatching { saveNow() } })
+        // Android ends the app without running shutdown hooks: the counts were only written on Reset, so everything the report
+        // card had learnt since was lost when the app was closed or killed, and it seemed never to update. Saved every 30 s now.
+        java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "stream-health-saver").apply { isDaemon = true } }
+            .scheduleWithFixedDelay({ runCatching { saveIfDirty() } }, 30, 30, java.util.concurrent.TimeUnit.SECONDS)
     }
 
     /** Writes if anything changed (called periodically and on shutdown). */

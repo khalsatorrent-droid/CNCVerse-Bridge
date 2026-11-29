@@ -3738,8 +3738,10 @@ object StremioServer {
                 searchPartial["$type:$id"] = accumulated
                 // UNDISPATCHED: every extension queues for its turn (a first-come, first-served queue) right here, in the order above
                 val jobs = activePlugins.map { api ->
-                    streamSearchScope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                        sem.withPermit {
+                    // One request is one ask in the report card, however many paths (own id, other id, Kitsu entries) it took
+                    val batch = StreamTracker.Batch()
+                    streamSearchScope.launch(StreamTracker.batchElement(batch), start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                        try { sem.withPermit {
                             val limitMs = providerLimitMs(api)
                             val res = withTimeoutOrNull(limitMs) {
                                 try {
@@ -3801,7 +3803,7 @@ object StremioServer {
                                 ServerState.debug("[STREAM_TIMEOUT] [${api.name}] Provider timed out after ${limitMs}ms")
                                 StreamTracker.record(api.pluginInternalName, api.internalName, api.name, 0, "Timed out after ${limitMs}ms")
                             }
-                        }
+                        } } finally { StreamTracker.flush(batch) }
                         if (answered.get() && accumulated.isNotEmpty()) publish()
                     }
                 } + UpstreamAddons.active().map { up ->

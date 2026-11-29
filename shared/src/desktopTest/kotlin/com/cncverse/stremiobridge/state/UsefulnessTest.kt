@@ -37,4 +37,21 @@ class UsefulnessTest {
     fun `old numbers without the new counters are not called duplicates`() {
         assertFalse(Usefulness.of(stat { totalRequests = 10; successRequests = 9 }, 30 * day).removable)
     }
+
+    @Test
+    fun `one request is one ask however many paths it took`() {
+        val b = StreamTracker.Batch()
+        kotlinx.coroutines.runBlocking(StreamTracker.batchElement(b)) {
+            StreamTracker.record("TestExtA", "TestExtA", "Test A", 4)
+            StreamTracker.record("TestExtA", "TestExtA", "Test A", 0, "No result matches", noMatch = true)
+            StreamTracker.record("TestExtB", "TestExtB", "Test B", 0, "No result matches", noMatch = true)
+            StreamTracker.record("TestExtB", "TestExtB", "Test B", 0, "No page", noMatch = true)
+        }
+        assertEquals(null, StreamTracker.totalsOf("TestExtA")?.takeIf { it.totalRequests > 0 })
+        StreamTracker.flush(b)
+        val a = StreamTracker.totalsOf("TestExtA")!!
+        assertEquals(1, a.totalRequests); assertEquals(1, a.successRequests); assertEquals(4, a.totalStreams)
+        val bb = StreamTracker.totalsOf("TestExtB")!!
+        assertEquals(1, bb.totalRequests); assertEquals(1, bb.noMatch)
+    }
 }

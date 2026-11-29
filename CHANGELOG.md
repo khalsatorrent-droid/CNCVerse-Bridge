@@ -3,7 +3,10 @@
 ## Unreleased
 
 - **Extensions › Report card: see which extensions you do not need, and remove them there.** Every answer sent now records what each extension added: whether it was the only extension with links (without it nothing would have played), whether its link was first in the list, and how many of its links were sent, dropped as duplicates of another extension's link, or hidden by your stream settings. Each extension gets a verdict with the reason: **Needed**, **Backup**, **Useful**, **New** (too early to judge) or one that can go: **Duplicate** (others always had links too and its link was never first), **Dead**, **Weak**, **No titles** (never had what it was asked for), **Unused** (not asked once in a week or more) and **All hidden**. "Can be removed" lists only those, each with **Switch off** and **Remove** (tap twice) buttons. Music extensions are not judged here. The new counts start from this version, so an extension is called a duplicate only after 5 answers.
-- **Report card: "Switch off N dead" is kept after a restart** (it was forgotten when the app restarted).
+- **Report card fixes.**
+  - **It now keeps what it learnt.** The numbers were saved only when you pressed Reset or when the app shut down cleanly. Android usually ends the app without that, so after every close the card went back to its old numbers and seemed never to update. They are saved every 30 seconds now.
+  - **One request counts as one ask.** An extension was counted once for every path a request took (its own id, the other id, each Kitsu entry). One that found links one way and nothing the other way had "2 asks, 1 with links", so its hit rate and grade came out too low. That also slowed it down, since a D or F extension gets a shorter time limit and is searched later. A request that timed out after its links were already in no longer counts as a failure either.
+  - **"Switched off" is shown correctly.** It used the wrong check, so an extension switched off from the Extensions list could still look switched on in the card.
 
 ## 1.10.22
 

@@ -72,7 +72,8 @@ private fun buildRows(plugins: List<LoadedPluginInfo>): List<CardRow> =
             lastError = st?.lastError,
             grade = StreamTracker.gradeOf(st),
             noMatch = nm,
-            off = com.cncverse.stremiobridge.server.StremioServer.disabledPlugins.contains(p.internalName),
+            // the same check as the Extensions list (it also knows the per-source and alias entries)
+            off = com.cncverse.stremiobridge.server.StremioServer.isIdGloballyDisabled(p.internalName),
             msSearch = st?.avgSearchMs() ?: -1L, msLoad = st?.avgLoadMs() ?: -1L, msLinks = st?.avgLinksMs() ?: -1L,
             lastSearch = st?.lastSearchMs ?: -1L, lastLoad = st?.lastLoadMs ?: -1L, lastLinks = st?.lastLinksMs ?: -1L,
             verdict = if (com.cncverse.stremiobridge.server.StremioServer.loadedApis.any { it.isMusic && it.pluginInternalName == p.internalName })
