@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Series and movies opened from an IMDb id are also searched under TMDB's name.** Their name comes from Cinemeta, which uses IMDb's title. When TMDB knows the show by another name (IMDb "Chilling Romance" = TMDB "Spooky in Love"), that name was never searched, because TMDB does not repeat its own name in its list of other titles. Sites that list it only under TMDB's name gave nothing, so the answer had very few links. TMDB's own name (and original name) is now the first other name tried.
+
 ## 1.10.23
 
 - **Extensions › Report card: see which extensions you do not need, and remove them there.** Every answer sent now records what each extension added: whether it was the only extension with links (without it nothing would have played), whether its link was first in the list, and how many of its links were sent, dropped as duplicates of another extension's link, or hidden by your stream settings. Each extension gets a verdict with the reason: **Needed**, **Backup**, **Useful**, **New** (too early to judge) or one that can go: **Duplicate** (others always had links too and its link was never first), **Dead**, **Weak**, **No titles** (never had what it was asked for), **Unused** (not asked once in a week or more) and **All hidden**. "Can be removed" lists only those, each with **Switch off** and **Remove** (tap twice) buttons. Music extensions are not judged here. The new counts start from this version, so an extension is called a duplicate only after 5 answers.
