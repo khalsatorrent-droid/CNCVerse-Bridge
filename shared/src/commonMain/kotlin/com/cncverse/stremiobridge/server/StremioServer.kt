@@ -2704,6 +2704,20 @@ object StremioServer {
         } catch (e: Throwable) { null }
     }
 
+    /**
+     * The English names TMDB has for every region (US, GB, IN, AU...), India's and the UK's first. A show's English name can
+     * differ by region or have changed since it was announced, and the sites use any of them.
+     */
+    private fun englishTranslations(details: JsonObject?, field: String): List<String> {
+        val list = ((details?.get("translations") as? kotlinx.serialization.json.JsonObject)?.get("translations")
+            as? kotlinx.serialization.json.JsonArray).orEmpty()
+            .filter { (it as? kotlinx.serialization.json.JsonObject)?.get("iso_639_1")?.jsonPrimitive?.contentOrNull == "en" }
+        return byRegion(list).mapNotNull { t ->
+            ((t as? kotlinx.serialization.json.JsonObject)?.get("data") as? kotlinx.serialization.json.JsonObject)
+                ?.get(field)?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        }
+    }
+
     private val tmdbAltTitles = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
 
     /**
@@ -2723,10 +2737,12 @@ object StremioServer {
             } ?: return emptyList()
             // TMDB's own name first: an IMDb id is named by Cinemeta (IMDb's title, "Chilling Romance"), and TMDB's name of the
             // same show ("Spooky in Love") is not in its alternative titles - so it was never searched
-            val details = fetchTmdbJson("tv/$tvId")
+            // one request: the details, the alternative titles and the translations
+            val details = fetchTmdbJson("tv/$tvId?append_to_response=alternative_titles,translations")
             val own = listOfNotNull(details?.get("name")?.jsonPrimitive?.contentOrNull, details?.get("original_name")?.jsonPrimitive?.contentOrNull)
-            val results = fetchTmdbJson("tv/$tvId/alternative_titles")?.get("results") as? kotlinx.serialization.json.JsonArray
-            val names = (own + byRegion(results.orEmpty()).mapNotNull { (it as? kotlinx.serialization.json.JsonObject)?.get("title")?.jsonPrimitive?.contentOrNull })
+            val results = (details?.get("alternative_titles") as? kotlinx.serialization.json.JsonObject)?.get("results") as? kotlinx.serialization.json.JsonArray
+            val names = (own + englishTranslations(details, "name") +
+                byRegion(results.orEmpty()).mapNotNull { (it as? kotlinx.serialization.json.JsonObject)?.get("title")?.jsonPrimitive?.contentOrNull })
                 .map { it.trim() }
                 .filter { n -> n.length >= 3 && n.count { c -> c.code < 0x250 } * 10 >= n.length * 8 }
                 .distinctBy { AnimeMatcher.normalize(it) }
@@ -4117,13 +4133,13 @@ object StremioServer {
                 ?.get("id")?.jsonPrimitive?.contentOrNull
             else -> null
         } ?: return emptyList()
-        val details = fetchTmdbJson("movie/$movieId")
+        val details = fetchTmdbJson("movie/$movieId?append_to_response=alternative_titles,translations")
         val original = details?.get("original_title")?.jsonPrimitive?.contentOrNull
         // TMDB's own title first (Cinemeta names an IMDb id by IMDb's title, which can differ; TMDB's is not in its alternatives)
         val own = details?.get("title")?.jsonPrimitive?.contentOrNull
-        val results = fetchTmdbJson("movie/$movieId/alternative_titles")?.get("titles") as? kotlinx.serialization.json.JsonArray
+        val results = (details?.get("alternative_titles") as? kotlinx.serialization.json.JsonObject)?.get("titles") as? kotlinx.serialization.json.JsonArray
         // India / UK titles first: the Indian and UK sites list "Philosopher's Stone" where TMDB says "Sorcerer's Stone" (upstream)
-        val names = (listOfNotNull(own) + byRegion(results.orEmpty()).mapNotNull { (it as? kotlinx.serialization.json.JsonObject)?.get("title")?.jsonPrimitive?.contentOrNull } + listOfNotNull(original))
+        val names = (listOfNotNull(own) + englishTranslations(details, "title") + byRegion(results.orEmpty()).mapNotNull { (it as? kotlinx.serialization.json.JsonObject)?.get("title")?.jsonPrimitive?.contentOrNull } + listOfNotNull(original))
             .map { it.trim() }
             .filter { n -> n.length >= 3 && n.count { c -> c.code < 0x250 } * 10 >= n.length * 8 }
             .distinctBy { AnimeMatcher.normalize(it) }

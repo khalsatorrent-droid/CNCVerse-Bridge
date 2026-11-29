@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Series and movies opened from an IMDb id are also searched under TMDB's name.** Their name comes from Cinemeta, which uses IMDb's title. When TMDB knows the show by another name (IMDb "Chilling Romance" = TMDB "Spooky in Love"), that name was never searched, because TMDB does not repeat its own name in its list of other titles. Sites that list it only under TMDB's name gave nothing, so the answer had very few links. TMDB's own name (and original name) is now the first other name tried.
+- **Series and movies are searched under all their English names.** Their name comes from Cinemeta, which uses IMDb's title. When TMDB knows the show by another name (IMDb "Chilling Romance" = TMDB "Spooky in Love"), that name was never searched, because TMDB does not repeat its own name in its list of other titles. Sites that list it only under TMDB's name gave nothing, so the answer had very few links. TMDB's own name, its original name and its English name in every region (US, UK, India...) are now tried before the other alternative titles, all fetched in one request to TMDB. A show TMDB names differently by region, or that was renamed after it was announced, is found under any of its English names.
 
 ## 1.10.23
 
