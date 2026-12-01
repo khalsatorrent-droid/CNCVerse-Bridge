@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.25
 
 - **Remove several extensions at once.** Extensions › **Select**: tick the extensions to remove (tap a card or its box; "All shown" ticks every installed one the current search / repository / Installed filter shows), then **Remove N**. A dialog lists them before anything is deleted. They are all removed with one reload; removing them one by one reloaded every extension after each, so the list kept refreshing and each removal took a while.
 - **Report card › Can be removed › Remove all N** (tap twice) removes every extension the card found unneeded, with one reload.
