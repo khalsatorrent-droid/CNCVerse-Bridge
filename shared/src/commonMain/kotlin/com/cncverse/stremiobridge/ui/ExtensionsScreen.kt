@@ -389,7 +389,7 @@ fun ExtensionsScreen(
 
     if (confirmBulkRemove) {
         val names = installedPlugins.filter { it.internalName in selected }
-            .map { p -> globalLoadedPlugins.find { it.internalName == p.internalName }?.name ?: p.internalName }.sorted()
+            .map { p -> globalLoadedPlugins.find { it.internalName == p.internalName }?.displayName ?: p.internalName }.sorted()
         AlertDialog(
             onDismissRequest = { confirmBulkRemove = false },
             containerColor = AmoledCard,
