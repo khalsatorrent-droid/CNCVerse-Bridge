@@ -53,6 +53,10 @@ fun ExtensionsScreen(
     var showOnlyInstalled by remember { mutableStateOf(false) }
     // Bumped when an extension is switched on/off (the disabled set is not observable)
     var enabledTick by remember { mutableStateOf(0) }
+    // Select mode: tick several installed extensions and remove them with one reload (one by one reloaded every time)
+    var selecting by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(setOf<String>()) }
+    var confirmBulkRemove by remember { mutableStateOf(false) }
 
     // NSFW extensions are listed only when "Show NSFW extensions" is on (Settings → NSFW)
     val nsfw by com.cncverse.stremiobridge.server.Profiles.nsfwPrefs.collectAsState()
@@ -289,6 +293,46 @@ fun ExtensionsScreen(
             }
         }
 
+        // ── Select & remove several ────────────────────────────────────────
+        val installedNames = installedPlugins.map { it.internalName }.toSet()
+        val shownInstalled = filteredPlugins.map { it.plugin.internalName }.filter { it in installedNames }.distinct()
+        if (installedNames.isNotEmpty()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (!selecting) {
+                    Text("Tap Select to remove several at once", color = TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                    OutlinedButton(
+                        onClick = { selecting = true; selected = emptySet() },
+                        modifier = Modifier.height(32.dp), shape = RoundedCornerShape(16.dp),
+                        border = BorderStroke(1.dp, Red400.copy(alpha = 0.6f)), contentPadding = PaddingValues(horizontal = 12.dp),
+                    ) {
+                        Icon(Icons.Filled.Checklist, contentDescription = null, tint = Red400, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Select", color = Red400, fontSize = 11.sp)
+                    }
+                } else {
+                    Text("${selected.size} selected", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    val allShown = shownInstalled.isNotEmpty() && selected.containsAll(shownInstalled)
+                    TextButton(onClick = { selected = if (allShown) selected - shownInstalled.toSet() else selected + shownInstalled },
+                        contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text(if (allShown) "Unselect shown" else "All shown (${shownInstalled.size})", color = Violet400, fontSize = 11.sp)
+                    }
+                    Button(
+                        onClick = { confirmBulkRemove = true }, enabled = selected.isNotEmpty(),
+                        modifier = Modifier.height(32.dp), shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Red400.copy(alpha = 0.85f)),
+                        contentPadding = PaddingValues(horizontal = 10.dp),
+                    ) { Text("Remove ${selected.size}", color = Color.White, fontSize = 11.sp) }
+                    TextButton(onClick = { selecting = false; selected = emptySet() }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text("Done", color = TextSecondary, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
         // ── Plugin List ────────────────────────────────────────────────────
         if (availablePlugins.isEmpty() && installedPlugins.isEmpty() && !isRefreshing) {
             EmptyExtensionsState(onAddRepo = { showAddRepoDialog = true })
@@ -326,6 +370,9 @@ fun ExtensionsScreen(
                         onInstall = { scope.launch { onInstallPlugin(ap) } },
                         onUninstall = { scope.launch { onUninstallPlugin(ap.plugin.internalName) } },
                         onOpenSettings = { onOpenSettings(ap.plugin.internalName) },
+                        selecting = selecting && name in installedNames,
+                        checked = name in selected,
+                        onCheck = { on -> selected = if (on) selected + name else selected - name },
                     )
                 }
                 item { Spacer(Modifier.height(20.dp)) }
@@ -334,7 +381,40 @@ fun ExtensionsScreen(
     }
 
     // ── Add Repo Dialog ────────────────────────────────────────────────────
-    if (showReportCard) ReportCardDialog(onDismiss = { showReportCard = false }, onUninstall = { id -> scope.launch { onUninstallPlugin(id) } })
+    if (showReportCard) ReportCardDialog(
+        onDismiss = { showReportCard = false },
+        onUninstall = { id -> scope.launch { onUninstallPlugin(id) } },
+        onUninstallMany = { ids -> launchBackground { com.cncverse.stremiobridge.server.BridgeRuntime.uninstallPlugins(ids) } },
+    )
+
+    if (confirmBulkRemove) {
+        val names = installedPlugins.filter { it.internalName in selected }
+            .map { p -> globalLoadedPlugins.find { it.internalName == p.internalName }?.name ?: p.internalName }.sorted()
+        AlertDialog(
+            onDismissRequest = { confirmBulkRemove = false },
+            containerColor = AmoledCard,
+            title = { Text("Remove ${selected.size} extension(s)?", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
+                    Text("Their files are deleted and the extensions are reloaded once. You can install them again from their repository.",
+                        color = TextSecondary, fontSize = 12.sp)
+                    Spacer(Modifier.height(8.dp))
+                    names.forEach { Text("• $it", color = TextPrimary, fontSize = 12.sp) }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val ids = selected.toList()
+                    confirmBulkRemove = false; selecting = false; selected = emptySet()
+                    launchBackground {
+                        com.cncverse.stremiobridge.server.BridgeRuntime.uninstallPlugins(ids)
+                        ServerState.info("Removed ${ids.size} extension(s)")
+                    }
+                }) { Text("Remove", color = Red400, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = { TextButton(onClick = { confirmBulkRemove = false }) { Text("Cancel", color = TextSecondary) } },
+        )
+    }
 
     if (showAddRepoDialog) {
         AddRepoDialog(
@@ -361,6 +441,9 @@ private fun PluginCard(
     onInstall: () -> Unit,
     onUninstall: () -> Unit,
     onOpenSettings: () -> Unit,
+    selecting: Boolean = false,
+    checked: Boolean = false,
+    onCheck: (Boolean) -> Unit = {},
 ) {
     val plugin = ap.plugin
     val isInstalled = installState is PluginInstallState.Installed || installState is PluginInstallState.UpdateAvailable
@@ -374,9 +457,10 @@ private fun PluginCard(
             .background(AmoledCard)
             .border(
                 1.dp,
-                if (isInstalled) Violet600.copy(alpha = 0.4f) else CardBorder,
+                if (selecting && checked) Red400 else if (isInstalled) Violet600.copy(alpha = 0.4f) else CardBorder,
                 RoundedCornerShape(14.dp)
             )
+            .then(if (selecting) Modifier.clickable { onCheck(!checked) } else Modifier)
             .padding(12.dp),
         verticalAlignment = Alignment.Top,
     ) {
@@ -510,8 +594,13 @@ private fun PluginCard(
 
         Spacer(Modifier.width(8.dp))
 
-        // Install / Uninstall Button
-        Column(
+        // Install / Uninstall Button (a tick box instead while selecting)
+        if (selecting) {
+            Checkbox(
+                checked = checked, onCheckedChange = onCheck,
+                colors = CheckboxDefaults.colors(checkedColor = Red400, uncheckedColor = TextMuted),
+            )
+        } else Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {

@@ -103,7 +103,7 @@ private fun gradeColor(g: String): Color = when (g) {
 
 /** Which extensions give links, how often, how many and how fast. */
 @Composable
-fun ReportCardDialog(onDismiss: () -> Unit, onUninstall: (String) -> Unit = {}) {
+fun ReportCardDialog(onDismiss: () -> Unit, onUninstall: (String) -> Unit = {}, onUninstallMany: (List<String>) -> Unit = {}) {
     val plugins by ServerState.globalLoadedPlugins.collectAsState()
     var tick by remember { mutableStateOf(0) }
     var confirmReset by remember { mutableStateOf(false) }
@@ -145,6 +145,12 @@ fun ReportCardDialog(onDismiss: () -> Unit, onUninstall: (String) -> Unit = {}) 
                             ),
                         )
                     }
+                }
+                var confirmAll by remember { mutableStateOf(false) }
+                if (onlyRemovable && removable.isNotEmpty()) TextButton(onClick = {
+                    if (confirmAll) { confirmAll = false; onUninstallMany(removable.map { it.id }); tick++ } else confirmAll = true
+                }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                    Text(if (confirmAll) "Tap again to remove all ${removable.size}" else "Remove all ${removable.size}", color = Red400, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 if (onlyRemovable) Text(
                     "Not needed: never the only extension with links for what you played, rarely or never first, dead, never asked, or every link hidden. Switch one off first if you are unsure - it can be switched back on.",
