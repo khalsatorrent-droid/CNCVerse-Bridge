@@ -767,6 +767,15 @@ fun CatalogsCard() {
                     } else "Use letters, digits, spaces, - or _ (up to 24), not movie, series, tv, channel, music or anime."
                 }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Cloudstream", "other").forEach { quick ->
+                    ActionButton(if (quick == "other") "Back to Other" else quick, primary = CatalogTypeName.name != quick) {
+                        CatalogTypeName.set(if (quick == "other") "" else quick)
+                        typeText = CatalogTypeName.name.takeIf { it != CatalogTypeName.DEFAULT }.orEmpty()
+                        typeMsg = "Saved: \"${CatalogTypeName.name}\". Refresh the add-on in the player."
+                    }
+                }
+            }
             typeMsg?.let { Text(it, color = Violet400, fontSize = 10.sp) }
             Spacer(Modifier.height(6.dp))
         }

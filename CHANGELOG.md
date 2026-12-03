@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Choose the type name the extensions' catalogs and search results are listed under (Settings › Catalogs).** They were always under "Other" in Stremio / Nuvio. Type any name ("Extensions", "Bridge", "Dramas"...; letters, digits, spaces, - and _, up to 24) and refresh or reinstall the add-on in the player. Leave it empty for "other". Live TV stays under "tv". Titles saved in the player's library under "other" still open.
+- **Choose the type name the extensions' catalogs and search results are listed under (Settings › Catalogs).** They were always under "Other" in Stremio / Nuvio. Tap **Cloudstream** to list them under "Cloudstream", or type any name ("Extensions", "Bridge", "Dramas"...; letters, digits, spaces, - and _, up to 24) and refresh or reinstall the add-on in the player. Leave it empty for "other". Live TV stays under "tv". Titles saved in the player's library under "other" still open.
 
 ## 1.10.25
 
