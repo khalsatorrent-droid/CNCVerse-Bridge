@@ -28,6 +28,7 @@ import com.cncverse.stremiobridge.format.TemplateException
 import com.cncverse.stremiobridge.server.MediaServer
 import com.cncverse.stremiobridge.server.Relay
 import com.cncverse.stremiobridge.server.MediaServerPrefs
+import com.cncverse.stremiobridge.server.CatalogTypeName
 import com.cncverse.stremiobridge.server.StremioServer
 import com.cncverse.stremiobridge.server.WebSite
 import com.cncverse.stremiobridge.settings.FileTransferHost
@@ -743,6 +744,32 @@ fun CatalogsCard() {
 
     AmoledCard(Modifier.fillMaxWidth()) {
         SectionTitle("Catalogs", "Home-page rows shown in Stremio / Nuvio. Genres come from each extension's home page.")
+        run {
+            var typeText by remember { mutableStateOf(CatalogTypeName.name.takeIf { it != CatalogTypeName.DEFAULT }.orEmpty()) }
+            var typeMsg by remember { mutableStateOf<String?>(null) }
+            Text("Type name for the extensions' catalogs and search results", color = TextPrimary, fontSize = 12.sp)
+            Text("The player lists them under this type (now \"${CatalogTypeName.name}\"). Live TV stays under \"tv\". Install the add-on again (or refresh it) in the player to see the new name.",
+                color = TextMuted, fontSize = 10.sp)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = typeText,
+                    onValueChange = { typeText = it.take(24) },
+                    label = { Text("Type name (empty = other)") },
+                    placeholder = { Text("Extensions", color = TextMuted) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                    colors = amoledFieldColors(),
+                )
+                ActionButton("Save", enabled = typeText.isBlank() || CatalogTypeName.clean(typeText) != null) {
+                    typeMsg = if (CatalogTypeName.set(typeText)) {
+                        typeText = CatalogTypeName.name.takeIf { it != CatalogTypeName.DEFAULT }.orEmpty()
+                        "Saved: \"${CatalogTypeName.name}\". Refresh the add-on in the player."
+                    } else "Use letters, digits, spaces, - or _ (up to 24), not movie, series, tv, channel, music or anime."
+                }
+            }
+            typeMsg?.let { Text(it, color = Violet400, fontSize = 10.sp) }
+            Spacer(Modifier.height(6.dp))
+        }
         SwitchRow(
             title = "Hide all catalogs",
             description = "Streams and search only",

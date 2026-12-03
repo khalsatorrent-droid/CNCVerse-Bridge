@@ -931,7 +931,7 @@ object StremioServer {
             return
         }
 
-        val type = pathSegments[0]
+        val type = CatalogTypeName.inward(pathSegments[0])
 
         if (pathSegments.size == 2) {
             val idWithExt = pathSegments[1]
@@ -986,7 +986,7 @@ object StremioServer {
 
     private suspend fun ApplicationCall.respondCatalogJson(metas: List<StremioMeta>, cacheable: Boolean) {
         if (!cacheable || metas.size < ENCODE_CACHE_MIN_ITEMS) {
-            respond(StremioCatalogResponse(metas))
+            respond(StremioCatalogResponse(metas.map { it.copy(type = CatalogTypeName.outward(it.type)) }))
             return
         }
         val key = System.identityHashCode(metas)
@@ -998,7 +998,7 @@ object StremioServer {
                 val out = java.io.ByteArrayOutputStream(256 * 1024)
                 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
                 java.util.zip.GZIPOutputStream(out, 64 * 1024).use { gz ->
-                    serverJson.encodeToStream(StremioCatalogResponse.serializer(), StremioCatalogResponse(metas), gz)
+                    serverJson.encodeToStream(StremioCatalogResponse.serializer(), StremioCatalogResponse(metas.map { it.copy(type = CatalogTypeName.outward(it.type)) }), gz)
                 }
                 EncodedCatalog(metas, out.toByteArray())
             }.also {
@@ -1020,12 +1020,12 @@ object StremioServer {
     }
 
     private suspend fun ApplicationCall.respondMeta() {
-        val type = parameters["type"] ?: return respond(HttpStatusCode.BadRequest)
+        val type = parameters["type"]?.let { CatalogTypeName.inward(it) } ?: return respond(HttpStatusCode.BadRequest)
         val id   = parameters["id"]   ?: return respond(HttpStatusCode.BadRequest)
 
         val meta = withContext(pluginDispatcher) { buildMeta(type, id) }
         if (meta != null) {
-            respond(StremioMetaResponse(meta))
+            respond(StremioMetaResponse(meta.copy(type = CatalogTypeName.outward(meta.type))))
         } else {
             respond(HttpStatusCode.NotFound)
         }
@@ -1080,7 +1080,7 @@ object StremioServer {
     }
 
     private suspend fun ApplicationCall.respondStreams() {
-        val type = parameters["type"] ?: return respond(HttpStatusCode.BadRequest)
+        val type = parameters["type"]?.let { CatalogTypeName.inward(it) } ?: return respond(HttpStatusCode.BadRequest)
         val id   = parameters["id"]   ?: return respond(HttpStatusCode.BadRequest)
         val requestStart = System.currentTimeMillis()
         // the address this player reached us on: its own links must point back at it
@@ -1769,7 +1769,7 @@ object StremioServer {
 
     /** Removes everything saved for this title (lists, extension searches) and starts a complete new search that fills the cache again. */
     private suspend fun ApplicationCall.respondRefresh() {
-        val type = parameters["type"] ?: return respond(HttpStatusCode.BadRequest)
+        val type = parameters["type"]?.let { CatalogTypeName.inward(it) } ?: return respond(HttpStatusCode.BadRequest)
         val id = parameters["id"] ?: return respond(HttpStatusCode.BadRequest)
         // players ask the same address more than once (probe, retry): one refresh per title in 20 s
         val key = "$type:$id"
@@ -1827,7 +1827,7 @@ object StremioServer {
     }
 
     private suspend fun ApplicationCall.respondSubtitles() {
-        val type = parameters["type"] ?: return respond(HttpStatusCode.BadRequest)
+        val type = parameters["type"]?.let { CatalogTypeName.inward(it) } ?: return respond(HttpStatusCode.BadRequest)
         val id   = parameters["id"]   ?: return respond(HttpStatusCode.BadRequest)
 
         if (streamPrefs.hideSubtitles) {
@@ -2279,7 +2279,8 @@ object StremioServer {
 
     private fun buildManifestFrom(catalogs: List<StremioCatalogDef>, hasCatalogs: Boolean, types: List<String>): StremioManifest {
         // Changes whenever the catalog list does, so players drop their cached manifest
-        val configHash = (catalogs.joinToString(",") { it.id + it.extra.size }.hashCode() xor catalogs.size)
+        // (the catalogue type's name too: renaming it must reach the player)
+        val configHash = ((catalogs.joinToString(",") { it.id + it.extra.size } + CatalogTypeName.name).hashCode() xor catalogs.size)
             .let { kotlin.math.abs(it) % 10000 }
 
         return StremioManifest(
@@ -2288,9 +2289,9 @@ object StremioServer {
             name        = "CNCVerse Bridge" + (Profiles.current.get()?.let { " - " + it.name } ?: ""),
             description = "Cloudstream plugin bridge for Stremio \u2014 Developed by NivinCNC",
             logo        = "https://raw.githubusercontent.com/NivinCNC/CNCVerse-Bridge/refs/heads/main/logo.png",
-            types       = types,
+            types       = types.map { CatalogTypeName.outward(it) }.distinct(),
             resources   = if (hasCatalogs) listOf("catalog", "meta", "stream", "subtitles") else listOf("meta", "stream", "subtitles"),
-            catalogs    = catalogs,
+            catalogs    = catalogs.map { if (it.type == CatalogTypeName.DEFAULT) it.copy(type = CatalogTypeName.outward(it.type)) else it },
             behaviorHints = BehaviorHints(configurable = false),
         )
     }

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Choose the type name the extensions' catalogs and search results are listed under (Settings › Catalogs).** They were always under "Other" in Stremio / Nuvio. Type any name ("Extensions", "Bridge", "Dramas"...; letters, digits, spaces, - and _, up to 24) and refresh or reinstall the add-on in the player. Leave it empty for "other". Live TV stays under "tv". Titles saved in the player's library under "other" still open.
+
 ## 1.10.25
 
 - **Remove several extensions at once.** Extensions › **Select**: tick the extensions to remove (tap a card or its box; "All shown" ticks every installed one the current search / repository / Installed filter shows), then **Remove N**. A dialog lists them before anything is deleted. They are all removed with one reload; removing them one by one reloaded every extension after each, so the list kept refreshing and each removal took a while.
