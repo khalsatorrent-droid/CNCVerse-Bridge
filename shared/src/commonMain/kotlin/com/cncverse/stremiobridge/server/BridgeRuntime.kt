@@ -402,12 +402,17 @@ object BridgeRuntime {
         )
         ServerState.info("🎬 Bridge running at http://$ipAddress:$boundPort/manifest.json")
         // Settings › Keep running › "Start the Stremio link with the bridge": the tunnel (and the fixed link) come up by themselves
+        // In the background: on Android this start-up runs on the main thread, and checking cloudflared (it runs
+        // "cloudflared --version", up to 10 s) and starting it there froze the whole app at every start of the bridge.
         if (com.cncverse.stremiobridge.state.AutoStart.stremioLink && !ServerState.isStremioMode.value) {
-            if (com.cncverse.stremiobridge.tunnel.CloudflaredManager.isInstalled()) {
-                ServerState.isStremioMode.value = true
-                ServerState.info("Starting the Stremio link (set to start with the bridge)")
-                if (!com.cncverse.stremiobridge.tunnel.CloudflaredManager.startTunnel(boundPort)) ServerState.isStremioMode.value = false
-            } else ServerState.warn("The Stremio link is set to start with the bridge, but cloudflared is not downloaded yet - turn on Stremio Mode once")
+            (appScope ?: CoroutineScope(Dispatchers.IO)).launch(Dispatchers.IO) {
+                if (ServerState.isStremioMode.value) return@launch
+                if (com.cncverse.stremiobridge.tunnel.CloudflaredManager.isInstalled()) {
+                    ServerState.isStremioMode.value = true
+                    ServerState.info("Starting the Stremio link (set to start with the bridge)")
+                    if (!com.cncverse.stremiobridge.tunnel.CloudflaredManager.startTunnel(boundPort)) ServerState.isStremioMode.value = false
+                } else ServerState.warn("The Stremio link is set to start with the bridge, but cloudflared is not downloaded yet - turn on Stremio Mode once")
+            }
         }
 
         val afterStart: suspend () -> Unit = {
