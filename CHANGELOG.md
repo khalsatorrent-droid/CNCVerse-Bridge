@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.27
 
 - **The fixed Stremio link heals itself.** Besides the tunnel check every 2 minutes (a tunnel that does not answer twice gets a new trycloudflare link, which is registered with your relay), the **fixed link itself** is now checked every 10 minutes. When it does not lead to this bridge (the relay still points at an old tunnel, so the player gets "Error 1033" although the tunnel is fine), the current tunnel is registered again at once; before, that happened only in the next safety round, up to 6 hours later. About 144 relay calls a day.
 - **Start the Stremio link at start-up (Settings › Keep running).** "Start when the phone starts" starts the bridge after the phone is switched on, even if it was stopped before. "Start the Stremio link with the bridge" turns on Stremio Mode (the tunnel and your fixed link) every time the bridge starts, so after a restart the add-on link works again without opening the app. Starting from the background needs battery optimisation off for the app (the button is in the same card).
