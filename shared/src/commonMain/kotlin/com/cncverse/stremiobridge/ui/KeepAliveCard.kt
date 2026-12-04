@@ -26,6 +26,19 @@ fun KeepAliveCard() {
                 "is tested every minute and restarted if it stops answering. Pressing Stop turns all of this off.",
         )
         Spacer(Modifier.height(8.dp))
+        var onBoot by remember { mutableStateOf(KeepAlivePlatform.startOnBoot()) }
+        var link by remember { mutableStateOf(com.cncverse.stremiobridge.state.AutoStart.stremioLink) }
+        SwitchRow(
+            "Start when the phone starts",
+            "Starts the bridge after the phone is switched on, even if it was stopped before",
+            onBoot,
+        ) { onBoot = it; KeepAlivePlatform.setStartOnBoot(it) }
+        SwitchRow(
+            "Start the Stremio link with the bridge",
+            "Turns on Stremio Mode (the Cloudflare tunnel and your fixed link) every time the bridge starts - after a phone restart too",
+            link,
+        ) { link = it; com.cncverse.stremiobridge.state.AutoStart.stremioLink = it }
+        Spacer(Modifier.height(8.dp))
         Text(
             if (exempt) "✓ Battery optimisation: off for this app (the bridge can restart itself)"
             else "✗ Battery optimisation is on: Android may close the bridge and won't let it start again in the background",

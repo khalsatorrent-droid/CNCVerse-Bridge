@@ -74,6 +74,10 @@ class KeepAliveReceiver : BroadcastReceiver() {
         val ctx = context.applicationContext
         when (intent.action) {
             Intent.ACTION_BOOT_COMPLETED, "android.intent.action.QUICKBOOT_POWERON", Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                val boot = intent.action != Intent.ACTION_MY_PACKAGE_REPLACED
+                val onBoot = boot && ctx.getSharedPreferences("bridge_prefs", Context.MODE_PRIVATE).getBoolean("start_on_boot", false)
+                // "Start when the phone starts": even if the bridge was stopped before the restart
+                if (onBoot && !KeepAlive.wanted(ctx)) KeepAlive.setWanted(ctx, true)
                 if (!KeepAlive.wanted(ctx)) return
                 KeepAlive.schedule(ctx)
                 KeepAlive.startIfNeeded(ctx, if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) "after the app update" else "after the phone restarted")

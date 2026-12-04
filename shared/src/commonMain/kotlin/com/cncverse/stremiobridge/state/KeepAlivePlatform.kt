@@ -9,4 +9,7 @@ expect object KeepAlivePlatform {
     /** The phone maker's "auto-start" / "background activity" screen (Xiaomi, Oppo, Vivo, Huawei...); false when there is none. */
     fun openAutostartSettings(): Boolean
     fun openAppSettings()
+    /** Start the bridge when the phone has started, even if it was not running before. */
+    fun startOnBoot(): Boolean
+    fun setStartOnBoot(on: Boolean)
 }

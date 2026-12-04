@@ -401,6 +401,14 @@ object BridgeRuntime {
             )
         )
         ServerState.info("🎬 Bridge running at http://$ipAddress:$boundPort/manifest.json")
+        // Settings › Keep running › "Start the Stremio link with the bridge": the tunnel (and the fixed link) come up by themselves
+        if (com.cncverse.stremiobridge.state.AutoStart.stremioLink && !ServerState.isStremioMode.value) {
+            if (com.cncverse.stremiobridge.tunnel.CloudflaredManager.isInstalled()) {
+                ServerState.isStremioMode.value = true
+                ServerState.info("Starting the Stremio link (set to start with the bridge)")
+                if (!com.cncverse.stremiobridge.tunnel.CloudflaredManager.startTunnel(boundPort)) ServerState.isStremioMode.value = false
+            } else ServerState.warn("The Stremio link is set to start with the bridge, but cloudflared is not downloaded yet - turn on Stremio Mode once")
+        }
 
         val afterStart: suspend () -> Unit = {
             runCatching { ensurePluginsLoaded() }
