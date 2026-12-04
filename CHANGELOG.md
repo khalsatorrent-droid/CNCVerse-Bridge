@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.28
 
 - **Fixed: the app froze with "Start the Stremio link with the bridge" on.** Starting the link checked cloudflared (it runs `cloudflared --version`, up to 10 seconds) and started it on Android's main thread. The app hung at every start of the bridge, including the keep-alive restarts, and screens such as Settings would not open. This now happens in the background. Turning Stremio Mode on or off on the Server screen no longer blocks the screen either.
 
