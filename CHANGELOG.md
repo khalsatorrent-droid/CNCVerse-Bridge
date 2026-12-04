@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **The fixed Stremio link heals itself.** Besides the tunnel check every 2 minutes (a tunnel that does not answer twice gets a new trycloudflare link, which is registered with your relay), the **fixed link itself** is now checked every 10 minutes. When it does not lead to this bridge (the relay still points at an old tunnel, so the player gets "Error 1033" although the tunnel is fine), the current tunnel is registered again at once; before, that happened only in the next safety round, up to 6 hours later. About 144 relay calls a day.
+- **After the phone slept, a dead tunnel is replaced at once**: one failed check is enough (it used to wait for a second one, 2 minutes later), and the fixed link is checked right away too.
+
 ## 1.10.26
 
 - **Choose the type name the extensions' catalogs and search results are listed under (Settings › Catalogs).** They were always under "Other" in Stremio / Nuvio. Tap **Cloudstream** to list them under "Cloudstream", or type any name ("Extensions", "Bridge", "Dramas"...; letters, digits, spaces, - and _, up to 24) and refresh or reinstall the add-on in the player. Leave it empty for "other". Live TV stays under "tv". Titles saved in the player's library under "other" still open.
