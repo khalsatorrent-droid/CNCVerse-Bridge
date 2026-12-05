@@ -90,6 +90,13 @@ enum class NavDest(val label: String, val icon: ImageVector) {
 
 // ────────── MainScreen (Navigation Host) ─────────────────────────────────────
 
+/** Latest value at most ~3 times a second (a StateFlow already keeps only the newest), for state that changes in bursts. */
+@Composable
+private fun <T> StateFlow<T>.throttled(): State<T> {
+    val src = this
+    return remember(src) { src.transform { emit(it); delay(350) } }.collectAsState(src.value)
+}
+
 @Composable
 fun MainScreen(
     statusFlow: StateFlow<ServerStatus>,
@@ -110,13 +117,11 @@ fun MainScreen(
         val status by statusFlow.collectAsState()
         // At most ~3 updates a second: while extensions load or a search runs, dozens of log lines arrive every second and each
         // one recomposed the whole screen on the main thread - the app looked frozen
-        val logs by remember(logsFlow) {
-            logsFlow.transform { emit(it); delay(350) }
-        }.collectAsState(logsFlow.value)
+        val logs by logsFlow.throttled()
         val repos by RepoState.repos.collectAsState()
-        val available by RepoState.availablePlugins.collectAsState()
-        val installed by RepoState.installedPlugins.collectAsState()
-        val installStates by RepoState.pluginInstallStates.collectAsState()
+        val available by RepoState.availablePlugins.throttled()
+        val installed by RepoState.installedPlugins.throttled()
+        val installStates by RepoState.pluginInstallStates.throttled()
         val isRefreshing by RepoState.isRefreshing.collectAsState()
 
         var selectedDest by remember { mutableStateOf(NavDest.Server) }
