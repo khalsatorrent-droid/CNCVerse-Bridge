@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Newer Compose / Material 3 (1.9).** Extension settings screens built with the newer library (for example AnimePahe from phisherrepo, which crashed on `darkColorScheme`) can now be drawn instead of being closed.
+
 ## 1.10.32
 
 - **Fixed: the screen stuck after opening an extension's settings (AnimePahe from phisherrepo).** The log showed that settings screen was built for a newer Compose version than the bridge has (missing `darkColorScheme`), so it broke while drawing and stayed on top of the app taking every touch. The bridge now closes such a broken settings screen at once and shows a short notice instead of freezing.
