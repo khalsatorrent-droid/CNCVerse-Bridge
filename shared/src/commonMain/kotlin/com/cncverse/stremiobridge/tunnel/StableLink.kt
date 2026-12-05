@@ -147,6 +147,9 @@ object StableLink {
     }
 
     /** True when [url]/manifest.json answers. */
+    /** Whether the fixed address leads to this bridge right now (one relay call). Blocking: background thread. */
+    fun fixedLinkHealthy(): Boolean = fixedLinkAnswers()
+
     private fun fixedLinkAnswers(): Boolean = runCatching {
         // a query of its own each time: a relay may cache a redirect per address for a few seconds, and right after a
         // registration that cached answer can still lead to the previous tunnel (the query reaches the bridge, which ignores it)

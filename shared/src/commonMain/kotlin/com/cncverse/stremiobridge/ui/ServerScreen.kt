@@ -170,8 +170,9 @@ fun ServerScreen(
                             if (success) {
                                 showCloudflaredDialog = false
                                 ServerState.isStremioMode.value = true
-                                if (status is ServerStatus.Running) {
-                                    if (!CloudflaredManager.startTunnel(status.port)) ServerState.isStremioMode.value = false
+                                val running = status as? ServerStatus.Running
+                                if (running != null) launch(kotlinx.coroutines.Dispatchers.IO) {
+                                    if (!CloudflaredManager.startTunnel(running.port)) ServerState.isStremioMode.value = false
                                 }
                             }
                         }
@@ -420,19 +421,22 @@ fun ServerScreen(
                                 Switch(
                                     checked = isStremioMode,
                                     onCheckedChange = { enable ->
+                                        // off the main thread: checking cloudflared runs it (up to 10 s) and froze the screen
                                         if (enable) {
-                                            // No token needed: without one the bridge starts a free quick tunnel
-                                            if (!CloudflaredManager.isInstalled()) {
-                                                showCloudflaredDialog = true
-                                            } else {
-                                                ServerState.isStremioMode.value = true
-                                                if (status is ServerStatus.Running) {
-                                                    if (!CloudflaredManager.startTunnel(status.port)) ServerState.isStremioMode.value = false
+                                            val running = status as? ServerStatus.Running
+                                            ServerState.isStremioMode.value = true
+                                            coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                                // No token needed: without one the bridge starts a free quick tunnel
+                                                if (!CloudflaredManager.isInstalled()) {
+                                                    ServerState.isStremioMode.value = false
+                                                    showCloudflaredDialog = true
+                                                } else if (running != null) {
+                                                    if (!CloudflaredManager.startTunnel(running.port)) ServerState.isStremioMode.value = false
                                                 }
                                             }
                                         } else {
                                             ServerState.isStremioMode.value = false
-                                            CloudflaredManager.stopTunnel()
+                                            coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) { CloudflaredManager.stopTunnel() }
                                         }
                                     },
                                     colors = SwitchDefaults.colors(
