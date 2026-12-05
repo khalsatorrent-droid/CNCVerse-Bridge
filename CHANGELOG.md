@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.33
 
 - **Newer Compose / Material 3 (1.9).** Extension settings screens built with the newer library (for example AnimePahe from phisherrepo, which crashed on `darkColorScheme`) can now be drawn instead of being closed.
 
