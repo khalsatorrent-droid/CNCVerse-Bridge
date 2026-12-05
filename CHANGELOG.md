@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- **Extension settings built with newer Compose now open (AnimePahe, StreamPlay from phisherrepo).** Their settings screens use Material 3 1.4's colour table (48 colours; the bridge had Compose 1.8 with 35), so the screen broke while drawing and the app stayed stuck under it. The bridge now ships Compose 1.9 (Material 3 1.4), and if a settings screen still fails, the bridge closes it with a short notice instead of freezing.
+- **Fixed: the app froze when opening the settings of AnimePahe or StreamPlay.** Both extensions draw their settings with a newer Compose / Material 3 (1.4) than the bridge had (1.8), so the screen broke half drawn and covered the app, taking every touch. The bridge now uses Compose Multiplatform 1.9.3 (Material 3 1.4), and if a settings screen still fails it is closed within 20 seconds with a short notice instead of leaving the app stuck.
+- **CloudStream library updated** (the extension API and its 835 extractors) to CloudStream of 28 Nov 2026, with the bridge's own patches applied again. Kotlin 2.4.0 and kotlinx-serialization 1.11.0, the versions CloudStream uses, were needed to read it.
 
 ## 1.10.34
 
