@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.30
 
 - **Fixed: the screen stuck right after opening the app (the add-on link kept working).** Every log line made the whole app screen redraw on the main thread. While extensions load and the bridge starts, dozens of lines arrive each second, so the screen was redrawn without pause and stopped answering touches. The screen now takes at most about 3 log updates a second; nothing is lost, the Logs tab and the log file still get every line. The extension lists and install states are throttled the same way, since hundreds of them change while the extensions load.
 
