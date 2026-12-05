@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: the screen stuck right after opening the app (the add-on link kept working).** Every log line made the whole app screen redraw on the main thread. While extensions load and the bridge starts, dozens of lines arrive each second, so the screen was redrawn without pause and stopped answering touches. The screen now takes at most about 3 log updates a second; nothing is lost, the Logs tab and the log file still get every line.
+
 ## 1.10.29
 
 - **Fixed: the app screen hung (the add-on link and streaming still worked).** The bridge's service ran its whole start - reading the saved state and settings, starting the web server, the stream cache and the tunnel - and its whole stop on Android's main thread, which is the thread that draws the screen. Every start (also each automatic restart by Keep running) and every stop froze the app for as long as that took. Starting and stopping now run in the background, a start waits for a stop that is still ending. (1.10.28 had moved only the cloudflared check out.)
