@@ -44,32 +44,6 @@ object PopupGuard {
         if (activity?.get() === act) { running = false; handler.removeCallbacks(tick) }
     }
 
-    /**
-     * An extension's settings screen that hit a missing method (built for a newer Compose than the one in the bridge) is left
-     * half drawn on top of the app, taking every touch, so the whole screen seems frozen. Called when such an error happens
-     * within 20 s of the user opening settings: closes whatever the extension put on screen. Returns true if it did.
-     */
-    fun abortBrokenPluginUi(): Boolean {
-        if (System.currentTimeMillis() - userUiAt > 20_000L) return false
-        val act = activity?.get() ?: return false
-        var closed = false
-        runCatching {
-            val own = act.window?.decorView
-            for (v in rootViews()) {
-                if (v === own || !v.isAttachedToWindow) continue
-                val d = windowOf(v)?.callback as? Dialog ?: continue
-                runCatching { d.dismiss(); closed = true }
-            }
-        }
-        runCatching {
-            (act as? androidx.fragment.app.FragmentActivity)?.supportFragmentManager?.fragments?.forEach { f ->
-                if (f is androidx.fragment.app.DialogFragment) { f.dismissAllowingStateLoss(); closed = true }
-            }
-        }
-        if (closed) android.widget.Toast.makeText(act, "This extension's settings need a newer app version and can't be opened here", android.widget.Toast.LENGTH_LONG).show()
-        return closed
-    }
-
     private val tick = object : Runnable {
         override fun run() {
             if (!running) return

@@ -22,8 +22,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cncverse.stremiobridge.state.*
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.transform
-import kotlinx.coroutines.delay
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.window.DialogProperties
 import com.cncverse.stremiobridge.update.OtaUpdater
@@ -90,13 +88,6 @@ enum class NavDest(val label: String, val icon: ImageVector) {
 
 // ────────── MainScreen (Navigation Host) ─────────────────────────────────────
 
-/** Latest value at most ~3 times a second (a StateFlow already keeps only the newest), for state that changes in bursts. */
-@Composable
-private fun <T> StateFlow<T>.throttled(): State<T> {
-    val src = this
-    return remember(src) { src.transform { emit(it); delay(350) } }.collectAsState(src.value)
-}
-
 @Composable
 fun MainScreen(
     statusFlow: StateFlow<ServerStatus>,
@@ -115,13 +106,11 @@ fun MainScreen(
 ) {
     CNCVerseTheme {
         val status by statusFlow.collectAsState()
-        // At most ~3 updates a second: while extensions load or a search runs, dozens of log lines arrive every second and each
-        // one recomposed the whole screen on the main thread - the app looked frozen
-        val logs by logsFlow.throttled()
+        val logs by logsFlow.collectAsState()
         val repos by RepoState.repos.collectAsState()
-        val available by RepoState.availablePlugins.throttled()
-        val installed by RepoState.installedPlugins.throttled()
-        val installStates by RepoState.pluginInstallStates.throttled()
+        val available by RepoState.availablePlugins.collectAsState()
+        val installed by RepoState.installedPlugins.collectAsState()
+        val installStates by RepoState.pluginInstallStates.collectAsState()
         val isRefreshing by RepoState.isRefreshing.collectAsState()
 
         var selectedDest by remember { mutableStateOf(NavDest.Server) }

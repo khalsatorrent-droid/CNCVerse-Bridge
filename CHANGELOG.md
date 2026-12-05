@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Back to the code of 1.10.26.** Versions 1.10.27 to 1.10.33 are rolled back (their later changes - the screen-freeze diagnosis, the Compose 1.9 update and the log throttling - are not part of this version). On top of 1.10.26 only the items below were added, and everything that starts the tunnel or stops the bridge now runs in the background so the screen cannot freeze while they work.
+- **Start when the phone starts (Settings › Keep running).** Starts the bridge after the phone is switched on, even if it was stopped before. Off until you turn it on.
+- **The Stremio link starts with the bridge, on by default (Settings › Keep running).** Stremio Mode (the Cloudflare tunnel and your fixed link) is turned on every time the bridge starts, also after a phone restart, until you switch it off there. It needs cloudflared to be downloaded once (turn on Stremio Mode by hand the first time).
+- **The fixed link is checked every 10 minutes** (it was registered again only every 6 hours). When it does not lead to this bridge any more (the relay still points at an old tunnel, so the player shows "Error 1033"), the current tunnel is registered again at once. After the phone slept, one failed tunnel check is enough to replace a dead tunnel. The ideas come from pencarimovie-server: the link is kept on by a saved setting, the bridge can start at boot, and a watchdog brings a dead tunnel back with a waiting time between tries.
+- **Fixed: turning Stremio Mode on or off, saving or removing a tunnel token, and starting or stopping the bridge no longer run on the main thread** (checking cloudflared runs it for up to 10 seconds; stopping the server and tunnel took seconds). Starting the bridge waits for a stop that is still under way.
+
 ## 1.10.33
 
 - **Newer Compose / Material 3 (1.9).** Extension settings screens built with the newer library (for example AnimePahe from phisherrepo, which crashed on `darkColorScheme`) can now be drawn instead of being closed.

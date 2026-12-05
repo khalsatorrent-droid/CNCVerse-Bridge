@@ -182,14 +182,18 @@ fun TunnelSettingsCard() {
                 saved = "Saved — your Stremio URL is ${TunnelSettings.publicUrl}/manifest.json"
                 // A running tunnel picks the new token up on restart
                 if (ServerState.isStremioMode.value && status is ServerStatus.Running) {
-                    CloudflaredManager.stopTunnel()
-                    if (!CloudflaredManager.startTunnel((status as ServerStatus.Running).port)) ServerState.isStremioMode.value = false
+                    // off the main thread: stopping and starting the tunnel waits for processes and must never freeze the screen
+                    val port = (status as ServerStatus.Running).port
+                    kotlin.concurrent.thread(isDaemon = true, name = "tunnel-restart") {
+                        CloudflaredManager.stopTunnel()
+                        if (!CloudflaredManager.startTunnel(port)) ServerState.isStremioMode.value = false
+                    }
                 }
             }
             if (TunnelSettings.isConfigured) {
                 ActionButton("Remove", danger = true) {
-                    CloudflaredManager.stopTunnel()
                     ServerState.isStremioMode.value = false
+                    kotlin.concurrent.thread(isDaemon = true, name = "tunnel-stop") { CloudflaredManager.stopTunnel() }
                     TunnelSettings.save("", "")
                     token = ""; hostname = ""
                     saved = "Tunnel removed"

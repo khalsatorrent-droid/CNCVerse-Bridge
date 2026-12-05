@@ -35,7 +35,7 @@ fun KeepAliveCard() {
         ) { onBoot = it; KeepAlivePlatform.setStartOnBoot(it) }
         SwitchRow(
             "Start the Stremio link with the bridge",
-            "Turns on Stremio Mode (the Cloudflare tunnel and your fixed link) every time the bridge starts - after a phone restart too",
+            "On by default: turns on Stremio Mode (the Cloudflare tunnel and your fixed link) every time the bridge starts - after a phone restart too. The fixed link is checked every 10 minutes.",
             link,
         ) { link = it; com.cncverse.stremiobridge.state.AutoStart.stremioLink = it }
         Spacer(Modifier.height(8.dp))
