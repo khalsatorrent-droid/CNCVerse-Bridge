@@ -54,15 +54,6 @@ actual object KeepAlivePlatform {
         return false
     }
 
-    // the same preferences file as the app's KeepAlive (read by its boot receiver before anything else is set up)
-    actual fun startOnBoot(): Boolean = runCatching {
-        ctx.getSharedPreferences("bridge_prefs", Context.MODE_PRIVATE).getBoolean("start_on_boot", false)
-    }.getOrDefault(false)
-
-    actual fun setStartOnBoot(on: Boolean) {
-        runCatching { ctx.getSharedPreferences("bridge_prefs", Context.MODE_PRIVATE).edit().putBoolean("start_on_boot", on).apply() }
-    }
-
     actual fun openAppSettings() {
         launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).setData(Uri.parse("package:${ctx.packageName}")))
     }

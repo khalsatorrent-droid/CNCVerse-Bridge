@@ -161,8 +161,6 @@ object CloudflaredManager {
 
     /** The tunnel check runs this often (it asks the bridge and the tunnel link for the manifest each time). */
     private const val GUARD_EVERY_MS = 120_000L
-    /** The fixed link is checked every this many rounds (5 x 2 min = 10 min): about 144 relay calls a day. */
-    private const val FIXED_CHECK_ROUNDS = 5
 
     private fun startGuard() {
         if (guardJob?.isActive == true) return
@@ -171,7 +169,6 @@ object CloudflaredManager {
             var failedRestarts = 0
             var sinceUrl = 0L
             var lastRound = System.currentTimeMillis()
-            var round = 0
             while (isActive) {
                 delay(GUARD_EVERY_MS)
                 // A round far later than planned: the system held the app (phone asleep, battery saving) and nothing checked the
@@ -179,9 +176,7 @@ object CloudflaredManager {
                 val now = System.currentTimeMillis()
                 val late = now - lastRound - GUARD_EVERY_MS
                 lastRound = now
-                val wokeUp = late > 5 * 60_000L
-                round++
-                if (wokeUp && ServerState.isStremioMode.value) {
+                if (late > 5 * 60_000L && ServerState.isStremioMode.value) {
                     ServerState.warn("Tunnel check: the app was held by the system for ${late / 60_000} min (phone asleep or battery " +
                         "saving) - the tunnel was not checked in that time. Checking now. (Allow the app to run in the background without " +
                         "battery limits to keep the link alive.)")
@@ -201,25 +196,7 @@ object CloudflaredManager {
                     // the tunnel itself, not the fixed link: asking the relay every 2 minutes made ~21,600 relay calls a month
                     // per bridge (the relay is checked by the 15-minute re-registration anyway)
                     val probe = currentQuickUrl?.takeIf { StableLink.enabled && url == StableLink.url } ?: url
-                    // after the phone slept, one failed check is enough: the link has likely been dead for a while
-                    if (local && !reachable("$probe/manifest.json")) { bad++; if (bad >= 2 || wokeUp) why = "the tunnel link does not answer" } else bad = 0
-                    // Every 10 minutes (and on waking up) the fixed link itself: it must lead to this tunnel. When the relay still
-                    // leads to an old tunnel (a registration that was lost or not taken), the player gets "Error 1033" although the
-                    // tunnel is fine - registered again at once instead of in up to 6 hours.
-                    val quickNow = currentQuickUrl
-                    if (why == null && bad == 0 && local && StableLink.enabled && quickNow != null && (round % FIXED_CHECK_ROUNDS == 0 || wokeUp)) {
-                        if (!StableLink.fixedLinkHealthy()) {
-                            delay(10_000)
-                            if (currentQuickUrl == quickNow && !StableLink.fixedLinkHealthy()) {
-                                ServerState.warn("Fixed link check: ${StableLink.url} does not lead to this bridge - registering $quickNow again")
-                                val fixed = StableLink.register(quickNow)
-                                if (fixed != null) {
-                                    if (ServerState.activeTunnelUrl.value == quickNow) ServerState.activeTunnelUrl.value = fixed
-                                    ServerState.info("🔗 Fixed link healed: $fixed/manifest.json leads to $quickNow again")
-                                }
-                            }
-                        }
-                    }
+                    if (local && !reachable("$probe/manifest.json")) { bad++; if (bad >= 2) why = "the tunnel link does not answer" } else bad = 0
                 }
                 if (why == null) { if (alive && url != null) failedRestarts = 0; continue }
                 if (!internetUp()) { ServerState.warn("Tunnel check: $why, but there is no internet right now - waiting"); continue }

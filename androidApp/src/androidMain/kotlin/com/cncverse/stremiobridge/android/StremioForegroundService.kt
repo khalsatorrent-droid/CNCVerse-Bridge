@@ -46,8 +46,6 @@ class StremioForegroundService : Service() {
     companion object {
         /** True while the service runs (the keep-alive checks read it). */
         @Volatile var alive = false
-        /** The stop that is still under way (it runs in the background); a start waits for it. */
-        @Volatile private var stopping: Job? = null
     }
 
     private val binder = LocalBinder()
@@ -138,10 +136,7 @@ class StremioForegroundService : Service() {
         if (startJob?.isActive == true) return START_STICKY
         ServerState.updateStatus(ServerStatus.Starting("Initialising…"))
 
-        // Not on the main thread (serviceScope is the main one): the start loads the saved state, starts the web server, the cache and
-        // the tunnel - disk and process work that made the whole app (this screen too) hang while it ran
-        startJob = serviceScope.launch(Dispatchers.Default) {
-            stopping?.join()
+        startJob = serviceScope.launch {
             runCatching { startBridge() }
                 .onFailure { e ->
                     Log.e(TAG, "Bridge failed", e)
@@ -175,10 +170,7 @@ class StremioForegroundService : Service() {
     }
 
     fun stopServer() {
-        // The web server, the tunnel, the cache and the media server are stopped in the background: stopping them took seconds on
-        // the main thread. A start that follows waits for this to end.
-        val job = CoroutineScope(Dispatchers.IO).launch { runCatching { BridgeRuntime.stopBridge() } }
-        stopping = job
+        BridgeRuntime.stopBridge()
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {

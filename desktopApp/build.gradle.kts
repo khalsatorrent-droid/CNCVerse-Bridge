@@ -29,7 +29,7 @@ kotlin {
                 implementation(compose.material3)
                 implementation(compose.materialIconsExtended)
                 implementation(compose.foundation)
-                implementation("org.jetbrains.compose.material3:material3-window-size-class:1.9.0")
+                implementation("org.jetbrains.compose.material3:material3-window-size-class:1.7.3")
                 implementation(libs.kotlinx.coroutines.swing)
 
                 // dex2jar for converting .cs3 DEX → .jar at runtime

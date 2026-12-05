@@ -6,6 +6,4 @@ actual object KeepAlivePlatform {
     actual fun openBatterySettings() {}
     actual fun openAutostartSettings(): Boolean = false
     actual fun openAppSettings() {}
-    actual fun startOnBoot(): Boolean = false
-    actual fun setStartOnBoot(on: Boolean) {}
 }
