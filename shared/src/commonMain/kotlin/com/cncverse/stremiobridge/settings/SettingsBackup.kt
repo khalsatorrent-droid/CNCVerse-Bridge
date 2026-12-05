@@ -14,6 +14,10 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import java.io.File
 
 /**
@@ -37,6 +41,43 @@ data class BackupFile(
     val installedPlugins: List<String> = emptyList(),
     val includesSecrets: Boolean = true,
 )
+
+/** What the bridge takes from a CloudStream app backup: its repositories and its extension settings. */
+data class CloudStreamBackup(val repos: List<String>, val settings: Map<String, String>)
+
+/**
+ * Reads a backup file made by the CloudStream app (`{"datastore": {"_String": {...}, "_Bool": ...}, "settings": {...}}`).
+ * Returns null when [text] is not one. Only the repository list (`REPOSITORIES_KEY`) and the extension settings are used;
+ * CloudStream's own screens, watch history, accounts and downloads are left out. Extension settings are the datastore
+ * entries named in capital letters (`ANIMEPAHE_CF_COOKIES`), the way extensions save them with `setKey`.
+ */
+internal fun parseCloudStreamBackup(text: String): CloudStreamBackup? {
+    val root = runCatching { Json.parseToJsonElement(text.trim()) }.getOrNull() as? JsonObject ?: return null
+    if ("app" in root) return null
+    val datastore = root["datastore"] as? JsonObject ?: return null
+    if (root["settings"] !is JsonObject) return null
+    val keyShape = Regex("[A-Z][A-Z0-9_]{3,}")
+    val skip = listOf("REPOSITORIES_KEY", "PLUGINS_KEY", "ACCOUNT", "CACHED_LIST", "DOWNLOAD", "RESUME_")
+    val settings = LinkedHashMap<String, String>()
+    var repos = emptyList<String>()
+    for (type in listOf("_String", "_Bool", "_Int", "_Long", "_Float")) {
+        val entries = datastore[type] as? JsonObject ?: continue
+        for ((key, value) in entries) {
+            val text1 = (value as? JsonPrimitive)?.contentOrNull ?: continue
+            if (key == "REPOSITORIES_KEY") {
+                repos = runCatching {
+                    (Json.parseToJsonElement(text1) as JsonArray).mapNotNull { r ->
+                        ((r as? JsonObject)?.get("url") as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    }
+                }.getOrDefault(emptyList())
+                continue
+            }
+            if (!keyShape.matches(key) || skip.any { key.contains(it) }) continue
+            settings[key] = text1
+        }
+    }
+    return CloudStreamBackup(repos.distinct(), settings)
+}
 
 data class ImportOutcome(val ok: Boolean, val message: String, val pluginsToInstall: List<String> = emptyList())
 
@@ -92,10 +133,11 @@ object SettingsBackup {
 
     /** Reads a backup and applies it. Existing settings are replaced by the backup's; nothing is deleted besides that. */
     fun import(text: String): ImportOutcome {
+        parseCloudStreamBackup(text)?.let { return importCloudStream(it) }
         val backup = try {
             json.decodeFromString<BackupFile>(text.trim())
         } catch (e: Exception) {
-            return ImportOutcome(false, "This is not a CNCVerse Bridge backup file.")
+            return ImportOutcome(false, "This is not a CNCVerse Bridge or CloudStream backup file.")
         }
         if (!backup.app.contains("CNCVerse", ignoreCase = true)) return ImportOutcome(false, "This backup belongs to another app.")
         if (backup.format > 1) return ImportOutcome(false, "This backup was made by a newer version of the app. Update the app first.")
@@ -137,6 +179,16 @@ object SettingsBackup {
             if (missing.isNotEmpty()) append(" ${missing.size} extension(s) will be reinstalled.")
         }
         return ImportOutcome(true, msg, missing)
+    }
+
+    private fun importCloudStream(cs: CloudStreamBackup): ImportOutcome {
+        cs.settings.forEach { (k, v) -> runCatching { setExtensionSetting(k, v) } }
+        if (cs.repos.isNotEmpty()) {
+            val merged = (loadRepoUrls() + cs.repos).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            runCatching { saveRepoUrls(merged); RepoManager.loadSavedRepos() }
+        }
+        ServerState.info("CloudStream backup imported: ${cs.repos.size} repo(s), ${cs.settings.size} extension setting(s)")
+        return ImportOutcome(true, "Imported a CloudStream backup: ${cs.repos.size} repository(ies), ${cs.settings.size} extension setting(s). Install the extensions from the repositories.")
     }
 
     /** Refreshes the repositories and installs the extensions a backup listed that are not installed yet. Returns how many. */

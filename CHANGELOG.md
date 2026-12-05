@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **Fixed: the app froze when opening the settings of AnimePahe or StreamPlay.** Both extensions draw their settings with a newer Compose / Material 3 (1.4) than the bridge had (1.8), so the screen broke half drawn and covered the app, taking every touch. The bridge now uses Compose Multiplatform 1.9.3 (Material 3 1.4), and if a settings screen still fails it is closed within 20 seconds with a short notice instead of leaving the app stuck.
+- **Backup import also reads a CloudStream app backup** (Settings › Backup › Import): its repositories are added and the extensions' own settings (logins, switches saved with `setKey`) are restored. CloudStream's own screens, watch history, accounts and downloads are not taken. The bridge's own backup files work as before.
 - **CloudStream library updated** (the extension API and its 835 extractors) to CloudStream of 28 Nov 2026, with the bridge's own patches applied again. Kotlin 2.4.0 and kotlinx-serialization 1.11.0, the versions CloudStream uses, were needed to read it.
 
 ## 1.10.34
