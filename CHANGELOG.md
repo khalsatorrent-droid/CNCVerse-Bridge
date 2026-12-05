@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: the screen stuck after opening an extension's settings (AnimePahe from phisherrepo).** The log showed that settings screen was built for a newer Compose version than the bridge has (missing `darkColorScheme`), so it broke while drawing and stayed on top of the app taking every touch. The bridge now closes such a broken settings screen at once and shows a short notice instead of freezing.
+
 ## 1.10.31
 
 - **Diagnosis for the screen sticking after opening an extension's settings.** When the screen stops answering for 4 seconds the log now records what the main thread is busy doing, and swallowed screen errors are logged with their stack. Send the log after a freeze and the cause can be fixed.
