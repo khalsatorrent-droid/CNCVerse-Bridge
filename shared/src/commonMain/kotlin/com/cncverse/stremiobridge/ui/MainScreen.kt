@@ -22,7 +22,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cncverse.stremiobridge.state.*
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.delay
 import androidx.compose.ui.platform.LocalUriHandler
@@ -112,7 +111,7 @@ fun MainScreen(
         // At most ~3 updates a second: while extensions load or a search runs, dozens of log lines arrive every second and each
         // one recomposed the whole screen on the main thread - the app looked frozen
         val logs by remember(logsFlow) {
-            logsFlow.conflate().transform { emit(it); delay(350) }
+            logsFlow.transform { emit(it); delay(350) }
         }.collectAsState(logsFlow.value)
         val repos by RepoState.repos.collectAsState()
         val available by RepoState.availablePlugins.collectAsState()
