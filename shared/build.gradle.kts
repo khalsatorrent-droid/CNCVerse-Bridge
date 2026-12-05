@@ -62,7 +62,7 @@ kotlin {
                 implementation(compose.ui)
                 implementation(compose.components.resources)
                 // Adaptive window size class for bottom nav vs left rail
-                implementation("org.jetbrains.compose.material3:material3-window-size-class:1.7.3")
+                implementation("org.jetbrains.compose.material3:material3-window-size-class:1.9.0")
 
                 // Ktor Server
                 implementation(libs.ktor.server.core)
