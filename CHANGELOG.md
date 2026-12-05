@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.34
 
 - **Back to the code of 1.10.26.** Versions 1.10.27 to 1.10.33 are rolled back (their later changes - the screen-freeze diagnosis, the Compose 1.9 update and the log throttling - are not part of this version). On top of 1.10.26 only the items below were added, and everything that starts the tunnel or stops the bridge now runs in the background so the screen cannot freeze while they work.
 - **Start when the phone starts (Settings › Keep running).** Starts the bridge after the phone is switched on, even if it was stopped before. Off until you turn it on.
