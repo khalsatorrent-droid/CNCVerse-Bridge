@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: the app screen hung (the add-on link and streaming still worked).** The bridge's service ran its whole start - reading the saved state and settings, starting the web server, the stream cache and the tunnel - and its whole stop on Android's main thread, which is the thread that draws the screen. Every start (also each automatic restart by Keep running) and every stop froze the app for as long as that took. Starting and stopping now run in the background, a start waits for a stop that is still ending. (1.10.28 had moved only the cloudflared check out.)
+
 ## 1.10.28
 
 - **Fixed: the app froze with "Start the Stremio link with the bridge" on.** Starting the link checked cloudflared (it runs `cloudflared --version`, up to 10 seconds) and started it on Android's main thread. The app hung at every start of the bridge, including the keep-alive restarts, and screens such as Settings would not open. This now happens in the background. Turning Stremio Mode on or off on the Server screen no longer blocks the screen either.

@@ -214,7 +214,7 @@ object BridgeRuntime {
 
     /** Uninstall a plugin and hot-reload. */
     suspend fun uninstallPlugin(internalName: String) = pluginMutationMutex.withLock {
-        PluginInstaller.uninstallPlugin(internalName, cacheDir)
+        withContext(Dispatchers.IO) { PluginInstaller.uninstallPlugin(internalName, cacheDir) }
         forceReloadPlugins()
     }
 
@@ -225,7 +225,7 @@ object BridgeRuntime {
      */
     suspend fun uninstallPlugins(internalNames: List<String>) = pluginMutationMutex.withLock {
         if (internalNames.isEmpty()) return
-        internalNames.forEach { PluginInstaller.uninstallPlugin(it, cacheDir) }
+        withContext(Dispatchers.IO) { internalNames.forEach { PluginInstaller.uninstallPlugin(it, cacheDir) } }
         forceReloadPlugins()
     }
 

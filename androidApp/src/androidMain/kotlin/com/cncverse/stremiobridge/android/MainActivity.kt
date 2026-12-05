@@ -212,7 +212,8 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
         KeepAlive.setWanted(applicationContext, false)
         bridgeService?.stopServer()
         stopService(Intent(this, StremioForegroundService::class.java))
-        if (ServerState.status.value !is ServerStatus.Stopped) BridgeRuntime.stopBridge()
+        // in the background: stopping the server, tunnel and cache on the main thread froze the screen
+        if (ServerState.status.value !is ServerStatus.Stopped) activityScope.launch(Dispatchers.IO) { runCatching { BridgeRuntime.stopBridge() } }
     }
 
     /** Asks once to be exempt from battery optimisation, the main reason Android closes the app in the background. */
