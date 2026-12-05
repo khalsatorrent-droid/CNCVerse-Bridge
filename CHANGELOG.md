@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **Extension settings built with newer Compose now open (AnimePahe, StreamPlay from phisherrepo).** Their settings screens use Material 3 1.4's colour table (48 colours; the bridge had Compose 1.8 with 35), so the screen broke while drawing and the app stayed stuck under it. The bridge now ships Compose 1.9 (Material 3 1.4), and if a settings screen still fails, the bridge closes it with a short notice instead of freezing.
+- **Extension settings built with newer Compose now open (AnimePahe, StreamPlay from phisherrepo).** Their settings screens use Material 3 1.4's colour table (48 colours; the bridge had Compose 1.8 with 35), so the screen broke while drawing and the app stayed stuck under it. The bridge now ships Compose 1.12 / Material 3 1.12 (the versions CloudStream itself uses), and if a settings screen still fails, the bridge closes it with a short notice instead of freezing.
 
 ## 1.10.34
 

@@ -26,10 +26,10 @@ kotlin {
             dependencies {
                 implementation(project(":shared"))
                 implementation(compose.desktop.currentOs)
-                implementation(compose.material3)
+                implementation("org.jetbrains.compose.material3:material3:1.12.0-alpha03")
                 implementation(compose.materialIconsExtended)
                 implementation(compose.foundation)
-                implementation("org.jetbrains.compose.material3:material3-window-size-class:1.9.0")
+                implementation("org.jetbrains.compose.material3:material3-window-size-class:1.12.0-alpha03")
                 implementation(libs.kotlinx.coroutines.swing)
 
                 // dex2jar for converting .cs3 DEX → .jar at runtime

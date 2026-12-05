@@ -57,12 +57,12 @@ kotlin {
             dependencies {
                 implementation(compose.runtime)
                 implementation(compose.foundation)
-                implementation(compose.material3)
+                implementation("org.jetbrains.compose.material3:material3:1.12.0-alpha03")
                 implementation(compose.materialIconsExtended)
                 implementation(compose.ui)
                 implementation(compose.components.resources)
                 // Adaptive window size class for bottom nav vs left rail
-                implementation("org.jetbrains.compose.material3:material3-window-size-class:1.9.0")
+                implementation("org.jetbrains.compose.material3:material3-window-size-class:1.12.0-alpha03")
 
                 // Ktor Server
                 implementation(libs.ktor.server.core)

@@ -33,7 +33,7 @@ kotlin {
                 implementation(libs.androidx.appcompat)
                 implementation(libs.androidx.material)
                 implementation(libs.androidx.compose.material3.window.size)
-                implementation(compose.material3)
+                implementation("org.jetbrains.compose.material3:material3:1.12.0-alpha03")
                 implementation(compose.ui)
                 implementation(compose.foundation)
             }
