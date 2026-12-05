@@ -22,6 +22,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.cncverse.stremiobridge.state.*
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.transform
+import kotlinx.coroutines.delay
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.window.DialogProperties
 import com.cncverse.stremiobridge.update.OtaUpdater
@@ -106,7 +108,11 @@ fun MainScreen(
 ) {
     CNCVerseTheme {
         val status by statusFlow.collectAsState()
-        val logs by logsFlow.collectAsState()
+        // At most ~3 updates a second: while extensions load or a search runs, dozens of log lines arrive every second and each
+        // one recomposed the whole screen on the main thread - the app looked frozen
+        val logs by remember(logsFlow) {
+            logsFlow.transform { emit(it); delay(350) }
+        }.collectAsState(logsFlow.value)
         val repos by RepoState.repos.collectAsState()
         val available by RepoState.availablePlugins.collectAsState()
         val installed by RepoState.installedPlugins.collectAsState()
