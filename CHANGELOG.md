@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.31
 
 - **Diagnosis for the screen sticking after opening an extension's settings.** When the screen stops answering for 4 seconds the log now records what the main thread is busy doing, and swallowed screen errors are logged with their stack. Send the log after a freeze and the cause can be fixed.
 
