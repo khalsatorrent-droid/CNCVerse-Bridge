@@ -1089,29 +1089,31 @@ fun BackupCard() {
     var pasted by remember { mutableStateOf("") }
 
     fun runImport(text: String) {
-        val r = SettingsBackup.import(text)
-        if (r.ok) {
-            message = r.message; error = null
-            if (r.pluginsToInstall.isNotEmpty()) {
-                launchBackground {
+        // Writes files and reloads the server's settings: never on the thread that draws the screen
+        launchBackground {
+            val r = SettingsBackup.import(text)
+            if (r.ok) {
+                message = r.message; error = null
+                if (r.pluginsToInstall.isNotEmpty()) {
                     val n = SettingsBackup.reinstall(r.pluginsToInstall)
                     message = r.message + " Reinstalled $n of ${r.pluginsToInstall.size}."
                 }
+            } else {
+                error = r.message; message = null
             }
-        } else {
-            error = r.message; message = null
         }
     }
 
     AmoledCard(Modifier.fillMaxWidth()) {
         SectionTitle(
             "Backup & import",
-            "One file with your stream filters, quality and anime options, catalogs, formatter, cache and media-server settings, " +
-                "repositories, installed and disabled extensions, and extension settings.",
+            "One file with all your settings: stream filters, quality and anime options, catalogs, formatter, cache and media-server settings, " +
+                "website login, profiles, Simkl, repositories, installed and disabled extensions, the extensions' own settings and logins, " +
+                "the tunnel token and fixed link, and \"start when the phone starts\". A CloudStream app backup can be imported too.",
         )
         SwitchRow(
             "Include logins and tokens",
-            "Tunnel token, licence and other extension logins. Keep such a file private.",
+            "Tunnel token, website password, Simkl login, licence and other extension logins. Keep such a file private.",
             includeSecrets,
         ) { includeSecrets = it }
         Spacer(Modifier.height(6.dp))

@@ -2,7 +2,7 @@
 
 ## cloudstream-api.jar (patched)
 
-Built from recloudstream/cloudstream `5024ace2` (2026-10-28), the Android variant of `:library`
+Built from recloudstream/cloudstream `e8331f5d` (2026-11-28), the Android variant of `:library`
 (`classes.jar` of its AAR). The "CloudStream library" workflow (`.github/workflows/cloudstream-lib.yml`,
 run by hand) builds it from any branch / commit, applies the patcher and pushes both jars to the
 `cloudstream-lib` branch to copy from.

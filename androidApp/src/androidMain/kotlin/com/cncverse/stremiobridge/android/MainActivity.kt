@@ -143,9 +143,11 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
                     android.os.Looper.loop()
                 } catch (e: Throwable) {
                     if (e is NoSuchMethodError || e is NoClassDefFoundError || e is LinkageError) {
-                        ServerState.warn("Plugin attempted to use a missing method/class on UI thread: ${e.message}")
+                        ServerState.warn("Plugin attempted to use a missing method/class on UI thread: $e\n" + e.stackTrace.take(12).joinToString("\n") { "    at $it" })
+                        if (runCatching { com.cncverse.stremiobridge.plugin.PopupGuard.abortBrokenPluginUi() }.getOrDefault(false))
+                            ServerState.warn("Closed the extension's broken settings screen")
                     } else {
-                        ServerState.warn("Caught unhandled UI exception: ${e.message}")
+                        ServerState.warn("Caught unhandled UI exception: $e\n" + e.stackTrace.take(12).joinToString("\n") { "    at $it" })
                     }
                 }
             }
