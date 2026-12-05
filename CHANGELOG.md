@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Extension settings built with newer Compose now open (AnimePahe, StreamPlay from phisherrepo).** Their settings screens use Material 3 1.4's colour table (48 colours; the bridge had Compose 1.8 with 35), so the screen broke while drawing and the app stayed stuck under it. The bridge now ships Compose 1.9 (Material 3 1.4), and if a settings screen still fails, the bridge closes it with a short notice instead of freezing.
+
 ## 1.10.34
 
 - **Back to the code of 1.10.26.** Versions 1.10.27 to 1.10.33 are rolled back (their later changes - the screen-freeze diagnosis, the Compose 1.9 update and the log throttling - are not part of this version). On top of 1.10.26 only the items below were added, and everything that starts the tunnel or stops the bridge now runs in the background so the screen cannot freeze while they work.
