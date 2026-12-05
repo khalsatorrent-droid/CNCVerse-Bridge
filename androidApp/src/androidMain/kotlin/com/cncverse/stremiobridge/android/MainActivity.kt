@@ -131,6 +131,9 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
         com.cncverse.stremiobridge.settings.FileTransferHost.saveText = save
         com.cncverse.stremiobridge.settings.FileTransferHost.openText = open
 
+        // Frozen-screen diagnosis: when the main thread does not answer for 4 s, the log gets what it is busy with
+        com.cncverse.stremiobridge.android.UiWatchdog.start()
+
         // Edge-to-edge display for true AMOLED experience
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
@@ -143,9 +146,9 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
                     android.os.Looper.loop()
                 } catch (e: Throwable) {
                     if (e is NoSuchMethodError || e is NoClassDefFoundError || e is LinkageError) {
-                        ServerState.warn("Plugin attempted to use a missing method/class on UI thread: ${e.message}")
+                        ServerState.warn("Plugin attempted to use a missing method/class on UI thread: $e\n" + e.stackTrace.take(12).joinToString("\n") { "    at $it" })
                     } else {
-                        ServerState.warn("Caught unhandled UI exception: ${e.message}")
+                        ServerState.warn("Caught unhandled UI exception: $e\n" + e.stackTrace.take(12).joinToString("\n") { "    at $it" })
                     }
                 }
             }
