@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.35
 
 - **Fixed: the app froze when opening the settings of AnimePahe or StreamPlay.** Both extensions draw their settings with a newer Compose / Material 3 (1.4) than the bridge had (1.8), so the screen broke half drawn and covered the app, taking every touch. The bridge now uses Compose Multiplatform 1.9.3 (Material 3 1.4), and if a settings screen still fails it is closed within 20 seconds with a short notice instead of leaving the app stuck.
 - **Backup now holds everything.** Besides what it had, the file now takes the website password, profiles, the Simkl login, the Cloudflare site settings and "start when the phone starts"; the extensions' own settings and logins and the tunnel token were already in it. Without "Include logins and tokens" the website password and the Simkl login are left out. Downloaded copies of the repository lists are no longer written into the file. Importing reloads the website login and the profiles at once, and no longer runs on the thread that draws the screen. Old backup files still import (what they lack is left as it is, never deleted).
