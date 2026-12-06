@@ -1,0 +1,46 @@
+name: NiceHttp library
+
+# Downloads NiceHttp (the HTTP client CloudStream extensions use) at the given version from JitPack, applies the
+# bridge's patch (shared/libs/patcher) and pushes both jars to the "nicehttp-lib" branch (main is not touched):
+# check them, then copy them into shared/libs/. Run by hand from the Actions tab.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "NiceHttp version"
+        default: "0.4.18"
+
+permissions:
+  contents: write
+
+jobs:
+  library:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Download and patch
+        run: |
+          set -e
+          mkdir -p out
+          v="${{ inputs.version }}"
+          curl -fsSL -o "out/NiceHttp-$v.original.jar" "https://jitpack.io/com/github/Blatzar/NiceHttp/$v/NiceHttp-$v.jar"
+          curl -sSL -o asm.jar https://repo1.maven.org/maven2/org/ow2/asm/asm/9.8/asm-9.8.jar
+          javac -d pcs -cp asm.jar shared/libs/patcher/PatchCloudstreamApi.java
+          java -cp "asm.jar:pcs" PatchCloudstreamApi "out/NiceHttp-$v.original.jar" "out/NiceHttp-$v-patched.jar" | tee out/PATCH.txt
+          ls -l out
+      - name: Push to the nicehttp-lib branch
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898299+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan nicehttp-lib
+          git rm -rq --cached . && git clean -fdq -e out
+          mkdir -p lib && cp out/* lib/
+          git add lib
+          git commit -qm "NiceHttp ${{ inputs.version }}"
+          git push -f origin nicehttp-lib
