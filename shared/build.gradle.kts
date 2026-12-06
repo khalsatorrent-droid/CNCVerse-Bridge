@@ -91,9 +91,9 @@ kotlin {
 
                 // Cloudstream API interfaces to satisfy Dalvik ClassLoader
                 implementation(files("libs/cloudstream-api.jar"))
-                // NiceHttp 0.4.16, vendored with its stack-trace prints routed to PluginErrorLog
+                // NiceHttp 0.4.18, vendored with its stack-trace prints routed to PluginErrorLog
                 // (libs/README.md). Its own dependencies besides okhttp/kotlin: org.json + jsoup.
-                implementation(files("libs/NiceHttp-0.4.16-patched.jar"))
+                implementation(files("libs/NiceHttp-0.4.18-patched.jar"))
                 implementation("org.json:json:20250517")
                 
                 // Plugin runtime dependencies

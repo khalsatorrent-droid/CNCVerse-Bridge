@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Now built with the same Compose, Material 3, Kotlin and Android toolchain as CloudStream** (Compose 1.12, Material 3 1.12, Android Gradle plugin 9, compileSdk 37). AnimePahe's settings (and StreamPlay's) still hit a missing method with Compose 1.9 and were closed with "needs a newer app version"; the extensions' own settings screens are built with these newer versions, so they open now.
+- **Needs Android 6 or newer** (it was Android 5). The new Compose / Material 3 needs it, and CloudStream has the same minimum.
+- **Libraries brought to CloudStream's versions:** NiceHttp 0.4.18 (the bridge's patch applied again), jsoup 1.22.1, ksoup 0.2.6, ktor 3.5.0, Coil 3.3, Material Components 1.14, AppCompat 1.7.1, AndroidX core 1.18 and lifecycle 2.10.
+- The CloudStream and desktop checks on every change now also build the release app, so a build problem shows before a release.
+
 ## 1.10.35
 
 - **Fixed: the app froze when opening the settings of AnimePahe or StreamPlay.** Both extensions draw their settings with a newer Compose / Material 3 (1.4) than the bridge had (1.8), so the screen broke half drawn and covered the app, taking every touch. The bridge now uses Compose Multiplatform 1.9.3 (Material 3 1.4), and if a settings screen still fails it is closed within 20 seconds with a short notice instead of leaving the app stuck.
