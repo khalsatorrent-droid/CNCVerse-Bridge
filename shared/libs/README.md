@@ -24,12 +24,12 @@ It also routes `logError`'s `printStackTrace()` (ArchComponentExtKt) to
 `PluginErrorLog.printStackTrace`: one line per distinct error per minute instead of a full trace
 for every episode with an empty date / cancelled request (~35k journal lines a minute).
 
-## NiceHttp-0.4.16-patched.jar
+## NiceHttp-0.4.18-patched.jar
 
-NiceHttp 0.4.16 (`NiceHttp-0.4.16.original.jar`, from Maven) with its `printStackTrace()` calls
+NiceHttp 0.4.18 (`NiceHttp-0.4.18.original.jar`, from Maven) with its `printStackTrace()` calls
 (ContinuationCallback, NiceResponse, OkioHelper) routed to `PluginErrorLog` the same way. Vendored
 because of that; its own dependencies (org.json, jsoup 1.21.2) are declared in shared/build.gradle.kts.
-Patch it with the same patcher: `PatchCloudstreamApi NiceHttp-0.4.16.original.jar NiceHttp-0.4.16-patched.jar`.
+Patch it with the same patcher: `PatchCloudstreamApi NiceHttp-0.4.18.original.jar NiceHttp-0.4.18-patched.jar`.
 
 ### Updating the jar
 
