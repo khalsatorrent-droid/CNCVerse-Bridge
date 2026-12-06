@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: after the tablet restarts the bridge started its link but showed 0 extensions.** The part that loads extensions was only created when the app screen was opened, so a start by itself (Start on boot, the keep-alive restart) ran with no extensions loaded ("loader is not initialized" in the log). It is now created as soon as the app process starts.
+
 ## 1.10.36
 
 - **Now built with the same Compose, Material 3, Kotlin and Android toolchain as CloudStream** (Compose 1.12, Material 3 1.12, Android Gradle plugin 9, compileSdk 37). AnimePahe's settings (and StreamPlay's) still hit a missing method with Compose 1.9 and were closed with "needs a newer app version"; the extensions' own settings screens are built with these newer versions, so they open now.
