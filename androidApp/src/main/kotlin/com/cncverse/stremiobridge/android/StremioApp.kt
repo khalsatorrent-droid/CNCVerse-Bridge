@@ -29,6 +29,13 @@ class StremioApp : Application() {
         com.cncverse.stremiobridge.server.BridgeRuntime.cacheDir = filesDir.absolutePath
         com.cncverse.stremiobridge.server.BridgeRuntime.appScope =
             kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        // The extension loader must exist in every start of the process: when the phone starts the bridge by itself
+        // (Start on boot, the keep-alive restart) no screen is ever opened, and it was only created there - the bridge
+        // ran with its link up but no extension loaded ("loader is not initialized", 0 extensions)
+        runCatching {
+            if (com.cncverse.stremiobridge.plugin.GlobalPluginManager.loader == null)
+                com.cncverse.stremiobridge.plugin.GlobalPluginManager.loader = com.cncverse.stremiobridge.plugin.PluginLoader(this)
+        }
         createNotificationChannel()
         installCrashLog()
     }
