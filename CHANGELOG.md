@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.36
 
 - **Now built with the same Compose, Material 3, Kotlin and Android toolchain as CloudStream** (Compose 1.12, Material 3 1.12, Android Gradle plugin 9, compileSdk 37). AnimePahe's settings (and StreamPlay's) still hit a missing method with Compose 1.9 and were closed with "needs a newer app version"; the extensions' own settings screens are built with these newer versions, so they open now.
 - **Needs Android 6 or newer** (it was Android 5). The new Compose / Material 3 needs it, and CloudStream has the same minimum.
