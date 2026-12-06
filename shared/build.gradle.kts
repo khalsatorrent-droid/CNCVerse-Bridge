@@ -5,7 +5,7 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
     alias(libs.plugins.compose.multiplatform)
     alias(libs.plugins.compose.compiler)
-    alias(libs.plugins.android.library)
+    alias(libs.plugins.android.kmp.library)
 }
 
 // The running app's own version (used by the update check) is generated from version.properties,
@@ -35,12 +35,19 @@ val generateBuildVersion by tasks.registering {
 }
 
 kotlin {
-    androidTarget {
+    androidLibrary {
+        namespace = "com.cncverse.stremiobridge"
+        compileSdk = 37
+        minSdk = 21
+        enableCoreLibraryDesugaring = true
+        androidResources { enable = true }
         compilerOptions {
             jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_11)
             freeCompilerArgs.add("-Xskip-metadata-version-check")
             freeCompilerArgs.add("-Xexpect-actual-classes")
         }
+        // Release builds merge Java resources: several jars ship the same generic module file
+        packaging { resources.pickFirsts += setOf("META-INF/library.kotlin_module") }
     }
 
     jvm("desktop") {
@@ -57,7 +64,7 @@ kotlin {
             dependencies {
                 implementation(compose.runtime)
                 implementation(compose.foundation)
-                implementation(compose.material3)
+                implementation(libs.compose.material3)
                 implementation(compose.materialIconsExtended)
                 implementation(compose.ui)
                 implementation(compose.components.resources)
@@ -122,7 +129,7 @@ kotlin {
         val androidMain by getting {
             dependsOn(jvmCommon)
             dependencies {
-                implementation("androidx.appcompat:appcompat:1.6.1")
+                implementation(libs.androidx.appcompat)
                 implementation(libs.kotlinx.coroutines.android)
                 implementation(libs.androidx.core.ktx)
                 implementation(libs.androidx.lifecycle.runtime)
@@ -150,28 +157,6 @@ kotlin {
     }
 }
 
-android {
-    namespace = "com.cncverse.stremiobridge"
-    compileSdk = 35
-
-    defaultConfig {
-        minSdk = 21
-    }
-
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_11
-        targetCompatibility = JavaVersion.VERSION_11
-        isCoreLibraryDesugaringEnabled = true
-    }
-
-    dependencies {
-        coreLibraryDesugaring(libs.desugar.jdk.libs)
-    }
-
-    // Release builds merge Java resources: several jars ship the same generic module file
-    packaging {
-        resources.pickFirsts += setOf("META-INF/library.kotlin_module")
-    }
+dependencies {
+    coreLibraryDesugaring(libs.desugar.jdk.libs)
 }
-
-

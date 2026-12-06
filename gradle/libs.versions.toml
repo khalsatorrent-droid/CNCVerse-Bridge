@@ -1,20 +1,21 @@
 [versions]
 kotlin = "2.4.0"
-agp = "8.13.2"
-compose = "1.9.3"
-ktor = "3.1.3"
+agp = "9.1.1"
+compose = "1.12.0"
+compose-material3 = "1.12.0-alpha03"
+ktor = "3.5.0"
 coroutines = "1.11.0"
 serialization = "1.11.0"
-coil = "3.2.0"
+coil = "3.3.0"
 desugar_jdk_libs = "2.1.5"
 dex2jar = "2.4.37"
 asm = "9.7.1"
 okhttp = "5.0.0-alpha.14"
-jsoup = "1.21.2" # was resolved to 1.21.2 through NiceHttp; kept when NiceHttp was vendored
-ksoup = "0.2.2" # runtime dependency of some .cs3 extensions (AnimePahe...)
+jsoup = "1.22.1" # CloudStream's version (NiceHttp is vendored)
+ksoup = "0.2.6" # runtime dependency of some .cs3 extensions (AnimePahe...)
 jackson = "2.16.1"
-appcompat = "1.6.1"
-material = "1.12.0"
+appcompat = "1.7.1"
+material = "1.14.0"
 
 [libraries]
 # Ktor Server
@@ -44,12 +45,13 @@ coil-network-ktor = { module = "io.coil-kt.coil3:coil-network-ktor3", version.re
 
 # Android
 desugar-jdk-libs = { module = "com.android.tools:desugar_jdk_libs", version.ref = "desugar_jdk_libs" }
-androidx-core-ktx = { module = "androidx.core:core-ktx", version = "1.16.0" }
+androidx-core-ktx = { module = "androidx.core:core-ktx", version = "1.18.0" }
 androidx-activity-compose = { module = "androidx.activity:activity-compose", version = "1.10.1" }
-androidx-lifecycle-runtime = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version = "2.9.1" }
+androidx-lifecycle-runtime = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version = "2.10.0" }
 androidx-appcompat = { module = "androidx.appcompat:appcompat", version.ref = "appcompat" }
 androidx-material = { module = "com.google.android.material:material", version.ref = "material" }
-androidx-compose-material3-window-size = { module = "androidx.compose.material3:material3-window-size-class", version = "1.4.0" }
+androidx-compose-material3-window-size = { module = "org.jetbrains.compose.material3:material3-window-size-class", version.ref = "compose-material3" }
+compose-material3 = { module = "org.jetbrains.compose.material3:material3", version.ref = "compose-material3" }
 
 # dex2jar (JVM desktop â€” converts .cs3 DEX â†’ .jar for URLClassLoader)
 # Umbrella artifact that brings in dex-tools (contains Dex2jarCmd)
@@ -73,5 +75,5 @@ kotlin-multiplatform = { id = "org.jetbrains.kotlin.multiplatform", version.ref 
 kotlin-serialization = { id = "org.jetbrains.kotlin.plugin.serialization", version.ref = "kotlin" }
 compose-multiplatform = { id = "org.jetbrains.compose", version.ref = "compose" }
 compose-compiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }
-android-library = { id = "com.android.library", version.ref = "agp" }
+android-kmp-library = { id = "com.android.kotlin.multiplatform.library", version.ref = "agp" }
 android-application = { id = "com.android.application", version.ref = "agp" }
