@@ -15,7 +15,7 @@ jsoup = "1.22.1" # CloudStream's version (NiceHttp is vendored)
 ksoup = "0.2.6" # runtime dependency of some .cs3 extensions (AnimePahe...)
 jackson = "2.16.1"
 appcompat = "1.7.1"
-material = "1.14.0"
+material = "1.13.0" # 1.14 needs minSdk 23; the bridge keeps 21
 
 [libraries]
 # Ktor Server
