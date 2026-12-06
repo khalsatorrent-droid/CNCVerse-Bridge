@@ -1,0 +1,3 @@
+com/lagradost/nicehttp/ContinuationCallback.class: *.printStackTrace -> com/cncverse/stremiobridge/plugin/PluginErrorLog.printStackTrace x1
+com/lagradost/nicehttp/NiceResponse.class: *.printStackTrace -> com/cncverse/stremiobridge/plugin/PluginErrorLog.printStackTrace x2
+com/lagradost/nicehttp/OkioHelper.class: *.printStackTrace -> com/cncverse/stremiobridge/plugin/PluginErrorLog.printStackTrace x1
