@@ -39,7 +39,7 @@ android {
 
     defaultConfig {
         applicationId = "com.cncverse.stremiobridge"
-        minSdk = 21
+        minSdk = 23
         targetSdk = 35
         versionCode = versionProps.getProperty("android.versionCode", "1").toInt()
         versionName = versionProps.getProperty("android.versionName", "0.0.22")
