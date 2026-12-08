@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Manifest URL in addon description** — moved manifest URL from a text setting (not rendered by Eclipse) into the addon description and top-level `manifestUrl` JSON field, so it's always visible.
+
 ## 1.10.43
 
 - **Manifest URL in addon settings** — both CyanDL and Fantastic addons now show their full manifest URL as a copyable text field in settings, so users can easily find and share the link to install the addon.

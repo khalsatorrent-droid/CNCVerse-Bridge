@@ -99,7 +99,7 @@ object CyanDlAddon {
         put("id", ADDON_ID)
         put("name", "CyanDL Music")
         put("version", VERSION)
-        put("description", "Lossless music from Amazon Music via cyan-dl")
+        put("description", "Lossless music from Amazon Music via cyan-dl\n\nManifest URL: $baseUrl/cyan/manifest.json")
         put("icon", "$BASE_URL/favicon.ico")
         put("manifestUrl", "$baseUrl/cyan/manifest.json")
         putJsonArray("resources") {
@@ -110,13 +110,6 @@ object CyanDlAddon {
         putJsonArray("types") { add("track"); add("album") }
         put("contentType", "audio")
         putJsonArray("settings") {
-            addJsonObject {
-                put("key", "manifestUrl")
-                put("type", "text")
-                put("label", "Manifest URL (copy this to add addon)")
-                put("default", "$baseUrl/cyan/manifest.json")
-                put("disabled", true)
-            }
             addJsonObject {
                 put("key", "region")
                 put("type", "select")
