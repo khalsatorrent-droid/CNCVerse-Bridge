@@ -1,6 +1,9 @@
 package com.cncverse.stremiobridge.server
 
 import com.cncverse.stremiobridge.state.ServerState
+import com.cncverse.stremiobridge.state.ServerState.info
+import com.cncverse.stremiobridge.state.ServerState.warn
+import com.cncverse.stremiobridge.state.ServerState.error
 import io.ktor.client.HttpClient
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -73,6 +76,7 @@ object FantasticAddon {
         if (decryptReady && decryptProcess?.isAlive == true) return
         synchronized(decryptLock) {
             if (decryptReady && decryptProcess?.isAlive == true) return
+            info("[Fantastic] decrypt server not running, starting…")
 
             // Extract resources to temp dir
             val dir = decryptDir ?: run {
@@ -87,8 +91,12 @@ object FantasticAddon {
                 val target = File(dir, name)
                 // Always overwrite to ensure latest version
                 val stream = FantasticAddon::class.java.getResourceAsStream("/fantastic/$name")
-                    ?: throw IllegalStateException("Missing resource: fantastic/$name")
+                if (stream == null) {
+                    error("[Fantastic] Missing resource: fantastic/$name")
+                    throw IllegalStateException("Missing resource: fantastic/$name")
+                }
                 stream.use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+                info("[Fantastic] extracted $name (${target.length()} bytes) to ${dir.absolutePath}")
             }
 
             // Create cache subdirectory
@@ -101,6 +109,7 @@ object FantasticAddon {
             }
 
             // Start Node.js decrypt server
+            info("[Fantastic] starting node process: node ${File(dir, "decrypt-server.mjs").absolutePath} --port $DECRYPT_PORT --server $BASE_URL")
             val pb = ProcessBuilder(
                 "node", File(dir, "decrypt-server.mjs").absolutePath,
                 "--port", DECRYPT_PORT.toString(),
@@ -111,8 +120,14 @@ object FantasticAddon {
             pb.directory(dir)
             pb.redirectErrorStream(true)
 
-            val process = pb.start()
+            val process = try {
+                pb.start()
+            } catch (e: Exception) {
+                error("[Fantastic] failed to start node process: ${e.message}. Is Node.js installed?")
+                throw IllegalStateException("Failed to start Node.js: ${e.message}. Make sure Node.js is installed.", e)
+            }
             decryptProcess = process
+            info("[Fantastic] node process started (pid=${process.pid()})")
 
             // Read output in background, wait for readiness
             val reader = BufferedReader(InputStreamReader(process.inputStream))
@@ -135,15 +150,18 @@ object FantasticAddon {
             // Wait for server to become ready
             while (!decryptReady && System.currentTimeMillis() - startTime < timeout) {
                 if (!process.isAlive) {
+                    error("[Fantastic] decrypt server process died with exit code ${process.exitValue()}")
                     throw IllegalStateException("Decrypt server exited with code ${process.exitValue()}")
                 }
                 Thread.sleep(200)
             }
             if (!decryptReady) {
+                error("[Fantastic] decrypt server timed out after ${timeout / 1000}s")
                 process.destroyForcibly()
                 throw IllegalStateException("Decrypt server failed to start within ${timeout / 1000}s")
             }
 
+            info("[Fantastic] decrypt server ready on port $DECRYPT_PORT")
             // Verify health endpoint
             Thread.sleep(500)  // give the HTTP server a moment
         }
@@ -166,34 +184,43 @@ object FantasticAddon {
             val base = ServerState.publicBaseUrl.ifBlank {
                 "http://127.0.0.1:${ServerState.serverPort}"
             }
+            info("[Fantastic] manifest.json requested (base=$base)")
             call.respondText(manifestJson(base), ContentType.Application.Json)
         }
         // Search
         get("/fantastic/search") {
             val q = call.request.queryParameters["q"] ?: ""
             if (q.isBlank()) {
+                info("[Fantastic] search called with empty query")
                 call.respondText("""{"tracks":[],"albums":[]}""", ContentType.Application.Json)
                 return@get
             }
+            info("[Fantastic] search q='$q' storefront=$storefront lang=$language")
             val result = search(q)
+            info("[Fantastic] search result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
         // Stream metadata — returns URL pointing to the audio endpoint
         get("/fantastic/stream/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+            info("[Fantastic] stream id=$id")
             val result = stream(id, call)
+            info("[Fantastic] stream result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
         // Album detail
         get("/fantastic/album/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+            info("[Fantastic] album id=$id")
             val result = album(id)
+            info("[Fantastic] album result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
         // Audio serving — proxies decrypted M4A from the Node.js decrypt server
         get("/fantastic/audio/{id}.m4a") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
             val appleId = id.removePrefix("track:")
+            info("[Fantastic] audio request id=$id appleId=$appleId")
             serveAudio(call, appleId)
         }
     }
@@ -263,6 +290,7 @@ object FantasticAddon {
         val cc = storefront
         val lang = language
         return try {
+            info("[Fantastic] search: GET $BASE_URL/amp/v1/catalog/$cc/search?term=$query&l=$lang")
             val resp = client.get("$BASE_URL/amp/v1/catalog/$cc/search") {
                 parameter("term", query)
                 parameter("l", lang)
@@ -277,8 +305,13 @@ object FantasticAddon {
                 header(HttpHeaders.Accept, "*/*")
             }
             val body = resp.bodyAsText()
+            info("[Fantastic] search response status=${resp.status} body=${body.take(300)}")
             val parsed = json.parseToJsonElement(body).jsonObject
-            val results = parsed["results"]?.jsonObject ?: return """{"tracks":[],"albums":[]}"""
+            val results = parsed["results"]?.jsonObject
+            if (results == null) {
+                warn("[Fantastic] search: no 'results' key in response. Keys: ${parsed.keys}")
+                return """{"tracks":[],"albums":[]}"""
+            }
 
             // Extract albums from results.album.data[]
             val albums = results["album"]?.jsonObject?.get("data")?.jsonArray?.map { a ->
@@ -306,11 +339,13 @@ object FantasticAddon {
                 }
             }?.filterNotNull() ?: emptyList()
 
+            info("[Fantastic] search: found ${tracks.size} tracks, ${albums.size} albums")
             json.encodeToString(buildJsonObject {
                 putJsonArray("tracks") { tracks.forEach { add(it) } }
                 putJsonArray("albums") { albums.forEach { add(it) } }
             })
         } catch (e: Exception) {
+            error("[Fantastic] search failed: ${e.stackTraceToString().take(500)}")
             """{"tracks":[],"albums":[],"error":"${e.message?.replace("\"", "'")}"}"""
         }
     }
@@ -322,6 +357,7 @@ object FantasticAddon {
         val cc = storefront
         val lang = language
         return try {
+            info("[Fantastic] album: GET $BASE_URL/amp/v1/catalog/$cc/albums/$appleId")
             val resp = client.get("$BASE_URL/amp/v1/catalog/$cc/albums/$appleId") {
                 parameter("include", "songs,artists")
                 parameter("l", lang)
@@ -331,6 +367,7 @@ object FantasticAddon {
                 header(HttpHeaders.Accept, "*/*")
             }
             val body = resp.bodyAsText()
+            info("[Fantastic] album response status=${resp.status} body=${body.take(300)}")
             val parsed = json.parseToJsonElement(body).jsonObject
             val album = parsed["data"]?.jsonArray?.firstOrNull()?.jsonObject
             val attrs = album?.get("attributes")?.jsonObject
@@ -364,6 +401,7 @@ object FantasticAddon {
                 putJsonArray("tracks") { tracks.forEach { add(it) } }
             })
         } catch (e: Exception) {
+            error("[Fantastic] album failed for $rawId: ${e.stackTraceToString().take(500)}")
             json.encodeToString(buildJsonObject {
                 put("id", rawId)
                 put("title", appleId)
@@ -385,11 +423,13 @@ object FantasticAddon {
             "http://$host:$port"
         }
         val audioUrl = "$baseUrl/fantastic/audio/track:$appleId.m4a"
+        info("[Fantastic] stream: audioUrl=$audioUrl")
 
         // Also fetch song metadata from the catalog for display
         val cc = storefront
         val lang = language
         return try {
+            info("[Fantastic] stream: fetching metadata GET $BASE_URL/amp/v1/catalog/$cc/songs/$appleId")
             val resp = client.get("$BASE_URL/amp/v1/catalog/$cc/songs/$appleId") {
                 parameter("include", "albums,artists")
                 parameter("l", lang)
@@ -399,6 +439,7 @@ object FantasticAddon {
                 header(HttpHeaders.Accept, "*/*")
             }
             val body = resp.bodyAsText()
+            info("[Fantastic] stream metadata response status=${resp.status} body=${body.take(300)}")
             val parsed = json.parseToJsonElement(body).jsonObject
             val song = parsed["data"]?.jsonArray?.firstOrNull()?.jsonObject
             val attrs = song?.get("attributes")?.jsonObject
@@ -421,6 +462,7 @@ object FantasticAddon {
                 }
             })
         } catch (e: Exception) {
+            warn("[Fantastic] stream metadata fetch failed (audio still available): ${e.message}")
             // Even if metadata fetch fails, we can still serve audio
             json.encodeToString(buildJsonObject {
                 put("url", audioUrl)
@@ -436,16 +478,20 @@ object FantasticAddon {
     private suspend fun serveAudio(call: ApplicationCall, appleId: String) {
         try {
             // Ensure decrypt server is running
+            info("[Fantastic] audio: ensuring decrypt server for appleId=$appleId")
             withContext(Dispatchers.IO) { ensureDecryptServer() }
 
             // Request decrypted audio from the Node.js server
             val quality = "best"  // could be read from settings
             val decryptUrl = "http://127.0.0.1:$DECRYPT_PORT/decrypt/$appleId?quality=$quality"
+            info("[Fantastic] audio: GET $decryptUrl")
 
             val response = client.get(decryptUrl)
+            info("[Fantastic] audio: decrypt server response status=${response.status} contentLength=${response.headers[HttpHeaders.ContentLength]}")
 
             if (response.status != HttpStatusCode.OK) {
                 val errorBody = response.bodyAsText()
+                error("[Fantastic] audio: decrypt server error ${response.status}: $errorBody")
                 call.respondText(
                     """{"error":"Decrypt server returned ${response.status}: $errorBody"}""",
                     ContentType.Application.Json,
@@ -454,6 +500,7 @@ object FantasticAddon {
                 return
             }
 
+            info("[Fantastic] audio: streaming decrypted audio to client")
             // Set headers before starting response body
             val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
             contentLength?.let { call.response.header(HttpHeaders.ContentLength, it.toString()) }
@@ -476,6 +523,7 @@ object FantasticAddon {
                 }
             }
         } catch (e: Exception) {
+            error("[Fantastic] audio failed for $appleId: ${e.stackTraceToString().take(500)}")
             try {
                 call.respondText(
                     """{"error":"${e.message?.replace("\"", "'")}"}""",

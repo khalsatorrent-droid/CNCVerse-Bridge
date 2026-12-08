@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **CyanDL & Fantastic debug logging** — added detailed logs (`[CyanDL]` / `[Fantastic]` prefixed) to all addon endpoints (manifest, search, stream, album, audio) and to the ECDH crypto handshake and Node.js decrypt server lifecycle, to help diagnose addon issues.
+
 ## 1.10.44
 
 - **Eclipse Addons settings card** — new "Eclipse Addons" section in the bridge settings with copyable manifest URLs for CyanDL and Fantastic (shows both internet and local network links, just like the Music card).
