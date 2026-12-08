@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Fantastic addon: full server-side DRM decryption** — streams are now decrypted server-side using a Node.js sidecar with WASM modules (hook.wasm for FairPlay, media.wasm for Widevine). The addon extracts resources, manages the Node.js process lifecycle, and serves decrypted M4A audio to Eclipse. Previously, the addon returned raw DRM-encrypted HLS URLs that players couldn't play.
+- **Added audio quality setting** to the Fantastic addon (Best ALAC Lossless or AAC 256kbps).
+- **Proper Node.js decrypt server** (`decrypt-server.mjs`) bundled as a resource — handles the full pipeline: master m3u8 → variant selection → segment download → WASM decryption → ffmpeg remux → cached M4A serving.
+
 ## 1.10.41
 
 - **New built-in Eclipse addon: Fantastic Music** — lossless Apple Music streaming via music.1412520.xyz. Search, album detail, and HLS stream endpoints at `/fantastic/`. Settings for storefront region and catalog language.
