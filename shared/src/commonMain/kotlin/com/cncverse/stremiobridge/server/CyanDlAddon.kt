@@ -1,6 +1,9 @@
 package com.cncverse.stremiobridge.server
 
 import com.cncverse.stremiobridge.state.ServerState
+import com.cncverse.stremiobridge.state.ServerState.info
+import com.cncverse.stremiobridge.state.ServerState.warn
+import com.cncverse.stremiobridge.state.ServerState.error
 import io.ktor.client.HttpClient
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -67,28 +70,36 @@ object CyanDlAddon {
             val base = ServerState.publicBaseUrl.ifBlank {
                 "http://127.0.0.1:${ServerState.serverPort}"
             }
+            info("[CyanDL] manifest.json requested (base=$base)")
             call.respondText(manifestJson(base), ContentType.Application.Json)
         }
         // Search
         get("/cyan/search") {
             val q = call.request.queryParameters["q"] ?: ""
             if (q.isBlank()) {
+                info("[CyanDL] search called with empty query")
                 call.respondText("{\"tracks\":[],\"albums\":[]}", ContentType.Application.Json)
                 return@get
             }
+            info("[CyanDL] search q='$q' region=$region")
             val result = search(q)
+            info("[CyanDL] search result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
         // Stream
         get("/cyan/stream/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+            info("[CyanDL] stream id=$id")
             val result = stream(id)
+            info("[CyanDL] stream result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
         // Album detail
         get("/cyan/album/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+            info("[CyanDL] album id=$id")
             val result = album(id)
+            info("[CyanDL] album result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
     }
@@ -139,6 +150,7 @@ object CyanDlAddon {
     private suspend fun search(query: String): String {
         val reg = region
         return try {
+            info("[CyanDL] search: GET $API_URL?region=$reg&search=$query")
             val resp = client.get(API_URL) {
                 parameter("region", reg)
                 parameter("search", query)
@@ -151,6 +163,7 @@ object CyanDlAddon {
                 header(HttpHeaders.Origin, BASE_URL)
             }
             val body = resp.bodyAsText()
+            info("[CyanDL] search response status=${resp.status} body=${body.take(300)}")
             val parsed = json.parseToJsonElement(body).jsonObject
 
             // Cyan-dl returns: { region, albums: [{asin, title, artist, thumbnail_url}], songs: [{asin, title, artist, duration, thumbnail_url}] }
@@ -182,6 +195,7 @@ object CyanDlAddon {
                 putJsonArray("albums") { albums.forEach { add(it) } }
             })
         } catch (e: Exception) {
+            error("[CyanDL] search failed: ${e.stackTraceToString().take(500)}")
             """{"tracks":[],"albums":[],"error":"${e.message?.replace("\"", "'")}"}"""
         }
     }
@@ -191,13 +205,16 @@ object CyanDlAddon {
     private suspend fun album(rawId: String): String {
         val asin = rawId.removePrefix("album:")
         return try {
+            info("[CyanDL] album: fetching crypto session for asin=$asin")
             val session = getOrCreateSession()
+            info("[CyanDL] album: crypto session ready, sending encrypted request")
             val payload = buildJsonObject {
                 put("type", "album")
                 put("asin", asin)
                 put("region", region)
             }
             val resp = session.encryptedPost(payload)
+            info("[CyanDL] album: decrypted response=${resp.take(300)}")
             val parsed = json.parseToJsonElement(resp).jsonObject
 
             // Convert to Eclipse format
@@ -224,6 +241,7 @@ object CyanDlAddon {
                 putJsonArray("tracks") { tracks.forEach { add(it) } }
             })
         } catch (e: Exception) {
+            error("[CyanDL] album failed for $rawId: ${e.stackTraceToString().take(500)}")
             // Fallback: return a minimal object so Eclipse doesn't break
             json.encodeToString(buildJsonObject {
                 put("id", rawId)
@@ -239,7 +257,9 @@ object CyanDlAddon {
     private suspend fun stream(rawId: String): String {
         val asin = rawId.removePrefix("track:")
         return try {
+            info("[CyanDL] stream: fetching crypto session for asin=$asin")
             val session = getOrCreateSession()
+            info("[CyanDL] stream: crypto session ready, sending encrypted request")
             val payload = buildJsonObject {
                 put("type", "track")
                 put("asin", asin)
@@ -248,6 +268,7 @@ object CyanDlAddon {
                 put("quality", "best")
             }
             val resp = session.encryptedPost(payload)
+            info("[CyanDL] stream: decrypted response=${resp.take(300)}")
             val parsed = json.parseToJsonElement(resp).jsonObject
 
             // The response should contain a URL for the audio
@@ -255,6 +276,7 @@ object CyanDlAddon {
                 ?: parsed["streamUrl"]?.jsonPrimitive?.contentOrNull
                 ?: parsed["downloadUrl"]?.jsonPrimitive?.contentOrNull
 
+            info("[CyanDL] stream: found url=$url streamUrl=${parsed["streamUrl"]?.jsonPrimitive?.contentOrNull} downloadUrl=${parsed["downloadUrl"]?.jsonPrimitive?.contentOrNull}")
             if (url != null) {
                 json.encodeToString(buildJsonObject {
                     put("url", url)
@@ -287,6 +309,7 @@ object CyanDlAddon {
                 })
             }
         } catch (e: Exception) {
+            error("[CyanDL] stream failed for $rawId: ${e.stackTraceToString().take(500)}")
             """{"error":"${e.message?.replace("\"", "'")}"}"""
         }
     }
@@ -329,6 +352,7 @@ object CyanDlAddon {
 
         /** Step 1–5: exchange keys with the server */
         suspend fun handshake() {
+            info("[CyanDL] crypto: starting ECDH handshake with $API_URL")
             val pubBytes = encodeEcPublicKey(kp.public)
             val pubB64 = Base64.getEncoder().encodeToString(pubBytes)
 
@@ -351,9 +375,10 @@ object CyanDlAddon {
             }
 
             val respBody = resp.bodyAsText()
+            info("[CyanDL] crypto: handshake response status=${resp.status} body=${respBody.take(200)}")
             val respObj = json.parseToJsonElement(respBody).jsonObject
             val serverPubB64 = respObj["publicKey"]?.jsonPrimitive?.contentOrNull
-                ?: throw IllegalStateException("No server public key in handshake response")
+                ?: throw IllegalStateException("No server public key in handshake response: $respBody")
 
             val serverPubBytes = Base64.getDecoder().decode(serverPubB64)
             serverPublicKey = decodeEcPublicKey(serverPubBytes)
@@ -366,6 +391,7 @@ object CyanDlAddon {
 
             // Derive AES-256 key via HKDF-SHA256
             aesKey = hkdfSha256(sharedSecret!!, salt = ByteArray(32), info = "cyan-dl".toByteArray(), length = 32)
+            info("[CyanDL] crypto: handshake complete, AES key derived")
         }
 
         /** Encrypt a JSON payload and POST it, then decrypt the response */
@@ -405,6 +431,7 @@ object CyanDlAddon {
             }
 
             val respBody = resp.bodyAsText()
+            info("[CyanDL] crypto: encrypted POST response status=${resp.status} body=${respBody.take(200)}")
             val respObj = json.parseToJsonElement(respBody).jsonObject
 
             // Decrypt response
