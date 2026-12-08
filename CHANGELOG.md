@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.38
 
 - **The fixed link is registered again every 10 minutes** (was every 6 hours) while the same tunnel runs, in case the relay lost or forgot it. This is about 144 light calls a day; your Worker writes to its storage only when the link really changed.
 
