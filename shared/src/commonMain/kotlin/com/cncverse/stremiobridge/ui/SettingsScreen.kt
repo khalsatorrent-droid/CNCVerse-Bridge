@@ -53,6 +53,7 @@ fun SettingsScreen() {
             ProfilesCard()
             NsfwCard()
             MusicCard()
+            EclipseAddonsCard()
             FormatterCard()
             StreamCacheCard()
             MediaServerCard()

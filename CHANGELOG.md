@@ -2,7 +2,7 @@
 
 ## 1.10.44
 
-- **Manifest URL in addon description** — moved manifest URL from a text setting (not rendered by Eclipse) into the addon description and top-level `manifestUrl` JSON field, so it's always visible.
+- **Eclipse Addons settings card** — new "Eclipse Addons" section in the bridge settings with copyable manifest URLs for CyanDL and Fantastic (shows both internet and local network links, just like the Music card).
 
 ## 1.10.43
 
