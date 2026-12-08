@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.40
 
 - **Fixed: cyan-dl Eclipse music addon failed to build** (`inner` modifier not applicable inside a standalone object). Removed `inner` from `CryptoSession`; it accesses the object's members directly which works without it.
 
