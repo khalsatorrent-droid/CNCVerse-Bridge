@@ -204,7 +204,7 @@ object FantasticAddon {
         put("id", ADDON_ID)
         put("name", "Fantastic Music")
         put("version", VERSION)
-        put("description", "Lossless music from Apple Music via Fantastic (music.1412520.xyz)\n\nManifest URL: $baseUrl/fantastic/manifest.json")
+        put("description", "Lossless music from Apple Music via Fantastic (music.1412520.xyz)")
         put("icon", "$BASE_URL/assets/h/icons/icon-192.808105ee50e25880.png")
         put("manifestUrl", "$baseUrl/fantastic/manifest.json")
         putJsonArray("resources") {

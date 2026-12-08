@@ -99,7 +99,7 @@ object CyanDlAddon {
         put("id", ADDON_ID)
         put("name", "CyanDL Music")
         put("version", VERSION)
-        put("description", "Lossless music from Amazon Music via cyan-dl\n\nManifest URL: $baseUrl/cyan/manifest.json")
+        put("description", "Lossless music from Amazon Music via cyan-dl")
         put("icon", "$BASE_URL/favicon.ico")
         put("manifestUrl", "$baseUrl/cyan/manifest.json")
         putJsonArray("resources") {
