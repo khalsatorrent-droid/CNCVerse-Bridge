@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.39
 
 - **The fixed link is registered again every 5 minutes** (was 10) while the same tunnel runs. This is about 288 light calls a day; your Worker writes only when the link really changed.
 
