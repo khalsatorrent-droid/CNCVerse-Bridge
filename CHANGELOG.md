@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.43
 
 - **Manifest URL in addon settings** — both CyanDL and Fantastic addons now show their full manifest URL as a copyable text field in settings, so users can easily find and share the link to install the addon.
 
