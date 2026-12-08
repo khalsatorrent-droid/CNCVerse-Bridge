@@ -307,7 +307,7 @@ object CyanDlAddon {
      * 5. Derive AES key via HKDF(SHA-256)
      * 6. For each request: encrypt payload with AES-GCM, send, decrypt response
      */
-    private inner class CryptoSession {
+    private class CryptoSession {
         private val kp: KeyPair
         private var serverPublicKey: PublicKey? = null
         private var sharedSecret: ByteArray? = null

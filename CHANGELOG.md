@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Fixed: cyan-dl Eclipse music addon failed to build** (`inner` modifier not applicable inside a standalone object). Removed `inner` from `CryptoSession`; it accesses the object's members directly which works without it.
+
 ## 1.10.39
 
 - **The fixed link is registered again every 5 minutes** (was 10) while the same tunnel runs. This is about 288 light calls a day; your Worker writes only when the link really changed.
