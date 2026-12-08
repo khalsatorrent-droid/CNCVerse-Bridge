@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **The fixed link is registered again every 10 minutes** (was every 6 hours) while the same tunnel runs, in case the relay lost or forgot it. This is about 144 light calls a day; your Worker writes to its storage only when the link really changed.
+
 ## 1.10.37
 
 - **Fixed: after the tablet restarts the bridge started its link but showed 0 extensions.** The part that loads extensions was only created when the app screen was opened, so a start by itself (Start on boot, the keep-alive restart) ran with no extensions loaded ("loader is not initialized" in the log). It is now created as soon as the app process starts.

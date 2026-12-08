@@ -22,11 +22,12 @@ import java.util.concurrent.TimeUnit
 object StableLink {
     /** [refreshEveryMs]: how often a link the relay already took is registered again while the same tunnel runs. */
     enum class Relay(val label: String, val refreshEveryMs: Long) {
-        // all: a new tunnel link is registered at once, the same one again only every 6 hours (a safety round in case
-        // the relay lost or forgot the entry); a refused registration is retried every 15 minutes
+        // all: a new tunnel link is registered at once, the same one again every 10 minutes (in case the relay lost or
+        // forgot the entry: about 144 light calls a day; the Worker writes only when the link changed); a refused
+        // registration is retried every 15 minutes
         /** The Rockon relay on the user's own Cloudflare Worker (Rockon repo, worker/rockon-worker.js): no wake-up delay. */
-        WORKER("Your Worker", 6 * 3_600_000L),
-        PENCARIMOVIE("pencarimovie", 6 * 3_600_000L);
+        WORKER("Your Worker", 10 * 60_000L),
+        PENCARIMOVIE("pencarimovie", 10 * 60_000L);
 
         val endpoints: List<String>
             get() = when (this) {
