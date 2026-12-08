@@ -528,6 +528,7 @@ object StremioServer {
         stopPeriodicRefreshJob()
         com.cncverse.stremiobridge.tunnel.CloudflaredManager.stopTunnel()
         com.cncverse.stremiobridge.cache.StreamCacheManager.shutdown()
+        FantasticAddon.shutdown()
         MediaServer.shutdown()
         engine?.stop(0, 500)
         engine = null

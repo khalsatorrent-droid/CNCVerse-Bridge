@@ -1,38 +1,46 @@
 package com.cncverse.stremiobridge.server
 
+import com.cncverse.stremiobridge.state.ServerState
 import io.ktor.client.HttpClient
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.server.application.*
 import io.ktor.server.response.*
+import io.ktor.server.response.respondOutputStream
 import io.ktor.server.routing.*
+import io.ktor.utils.io.readAvailable
+import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
 
 /**
- * Built-in Eclipse Music addon that serves music from music.1412520.xyz (Fantastic),
- * an Apple Music catalog browser with HLS streaming.
- * Completely separate from any other Eclipse addon in the bridge.
+ * Built-in Eclipse Music addon that serves decrypted lossless music from Apple Music
+ * via Fantastic (music.1412520.xyz).
  *
- * API (proxied Apple Music catalog):
- *   Search:      GET /amp/v1/catalog/{cc}/search?term=...&types=songs,albums&l=en-GB&limit=25&platform=web
- *   Song detail:  GET /amp/v1/catalog/{cc}/songs/{id}?extend=extendedAssetUrls&include=albums,artists&l=en-GB
- *   Album detail: GET /amp/v1/catalog/{cc}/albums/{id}?include=songs&l=en-GB
- *
- * Streams come as HLS m3u8 URLs from aod.itunes.apple.com (extendedAssetUrls.enhancedHls).
+ * Architecture:
+ *   - Search & album detail: proxied through the Fantastic server's amp-api endpoints
+ *   - Streaming: a Node.js sidecar (decrypt-server.mjs) handles the full DRM decrypt
+ *     pipeline — fetches encrypted HLS segments from Apple CDN, decrypts them with
+ *     hook.wasm (FairPlay) or media.wasm (Widevine), and remuxes to plain M4A via ffmpeg.
+ *   - The Kotlin addon manages the Node.js process lifecycle and proxies decrypted audio.
  *
  * Eclipse protocol:
  *   GET /fantastic/manifest.json        → addon manifest
  *   GET /fantastic/search?q=…           → {tracks, albums}
- *   GET /fantastic/stream/{id}          → {url, format, quality}
+ *   GET /fantastic/stream/{id}          → {url, format, quality}  (url points to /fantastic/audio/{id}.m4a)
  *   GET /fantastic/album/{id}           → {id, title, artist, tracks}
+ *   GET /fantastic/audio/{id}.m4a       → decrypted audio stream (proxied from Node.js decrypt server)
  */
 object FantasticAddon {
 
     // ── Constants ────────────────────────────────────────────────────────────
     private const val BASE_URL = "https://music.1412520.xyz"
     private const val ADDON_ID = "com.cncverse.fantastic"
-    private const val VERSION  = "1.0.0"
+    private const val VERSION  = "1.1.0"
+    private const val DECRYPT_PORT = 17395
 
     @Volatile var storefront: String = "in"
     @Volatile var language: String = "en-GB"
@@ -43,11 +51,111 @@ object FantasticAddon {
     private val client by lazy {
         HttpClient(io.ktor.client.engine.cio.CIO) {
             install(io.ktor.client.plugins.HttpTimeout) {
-                requestTimeoutMillis = 30_000
+                requestTimeoutMillis = 120_000  // decryption can take a while
                 connectTimeoutMillis = 15_000
-                socketTimeoutMillis  = 30_000
+                socketTimeoutMillis  = 120_000
             }
         }
+    }
+
+    // ── Node.js decrypt server lifecycle ─────────────────────────────────────
+
+    @Volatile private var decryptProcess: Process? = null
+    @Volatile private var decryptDir: File? = null
+    @Volatile private var decryptReady = false
+    private val decryptLock = Any()
+
+    /**
+     * Extracts decrypt-server.mjs + WASM files from resources to a temp directory,
+     * then starts the Node.js decrypt server process.
+     */
+    private fun ensureDecryptServer() {
+        if (decryptReady && decryptProcess?.isAlive == true) return
+        synchronized(decryptLock) {
+            if (decryptReady && decryptProcess?.isAlive == true) return
+
+            // Extract resources to temp dir
+            val dir = decryptDir ?: run {
+                val d = File(System.getProperty("java.io.tmpdir"), "fantastic-decrypt")
+                d.mkdirs()
+                d
+            }
+            decryptDir = dir
+
+            val resources = listOf("decrypt-server.mjs", "hook.wasm", "media.wasm")
+            for (name in resources) {
+                val target = File(dir, name)
+                // Always overwrite to ensure latest version
+                val stream = FantasticAddon::class.java.getResourceAsStream("/fantastic/$name")
+                    ?: throw IllegalStateException("Missing resource: fantastic/$name")
+                stream.use { input -> target.outputStream().use { output -> input.copyTo(output) } }
+            }
+
+            // Create cache subdirectory
+            val cacheDir = File(dir, "cache")
+            cacheDir.mkdirs()
+
+            // Kill old process if any
+            decryptProcess?.let { p ->
+                try { p.destroyForcibly(); p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
+            }
+
+            // Start Node.js decrypt server
+            val pb = ProcessBuilder(
+                "node", File(dir, "decrypt-server.mjs").absolutePath,
+                "--port", DECRYPT_PORT.toString(),
+                "--server", BASE_URL,
+                "--cache", cacheDir.absolutePath,
+                "--max-cache", "50"
+            )
+            pb.directory(dir)
+            pb.redirectErrorStream(true)
+
+            val process = pb.start()
+            decryptProcess = process
+
+            // Read output in background, wait for readiness
+            val reader = BufferedReader(InputStreamReader(process.inputStream))
+            val startTime = System.currentTimeMillis()
+            val timeout = 30_000L  // 30 seconds to load WASM and start
+
+            Thread({
+                try {
+                    var line: String?
+                    while (reader.readLine().also { line = it } != null) {
+                        println("[Fantastic] $line")
+                        if (line?.contains("listening on") == true) {
+                            decryptReady = true
+                        }
+                    }
+                } catch (_: Exception) {}
+                decryptReady = false
+            }, "fantastic-decrypt-reader").apply { isDaemon = true; start() }
+
+            // Wait for server to become ready
+            while (!decryptReady && System.currentTimeMillis() - startTime < timeout) {
+                if (!process.isAlive) {
+                    throw IllegalStateException("Decrypt server exited with code ${process.exitValue()}")
+                }
+                Thread.sleep(200)
+            }
+            if (!decryptReady) {
+                process.destroyForcibly()
+                throw IllegalStateException("Decrypt server failed to start within ${timeout / 1000}s")
+            }
+
+            // Verify health endpoint
+            Thread.sleep(500)  // give the HTTP server a moment
+        }
+    }
+
+    /** Stops the decrypt server on shutdown. Called from bridge lifecycle. */
+    fun shutdown() {
+        decryptProcess?.let { p ->
+            try { p.destroyForcibly(); p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
+        }
+        decryptProcess = null
+        decryptReady = false
     }
 
     // ── Eclipse routes ───────────────────────────────────────────────────────
@@ -67,10 +175,10 @@ object FantasticAddon {
             val result = search(q)
             call.respondText(result, ContentType.Application.Json)
         }
-        // Stream
+        // Stream metadata — returns URL pointing to the audio endpoint
         get("/fantastic/stream/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
-            val result = stream(id)
+            val result = stream(id, call)
             call.respondText(result, ContentType.Application.Json)
         }
         // Album detail
@@ -78,6 +186,12 @@ object FantasticAddon {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
             val result = album(id)
             call.respondText(result, ContentType.Application.Json)
+        }
+        // Audio serving — proxies decrypted M4A from the Node.js decrypt server
+        get("/fantastic/audio/{id}.m4a") {
+            val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
+            val appleId = id.removePrefix("track:")
+            serveAudio(call, appleId)
         }
     }
 
@@ -124,6 +238,16 @@ object FantasticAddon {
                         "de-DE" to "German", "fr-FR" to "French", "es-ES" to "Spanish",
                         "pt-BR" to "Portuguese (Brazil)", "it" to "Italian", "ru" to "Russian"
                     )) addJsonObject { put("value", tag); put("label", label) }
+                }
+            }
+            addJsonObject {
+                put("key", "quality")
+                put("type", "select")
+                put("label", "Audio Quality")
+                put("default", "best")
+                putJsonArray("options") {
+                    addJsonObject { put("value", "best"); put("label", "Best (ALAC Lossless)") }
+                    addJsonObject { put("value", "aac"); put("label", "AAC 256kbps") }
                 }
             }
         }
@@ -245,15 +369,24 @@ object FantasticAddon {
         }
     }
 
-    // ── Stream (fetch song detail with extendedAssetUrls) ────────────────────
+    // ── Stream (returns URL to the decrypted audio endpoint) ─────────────────
 
-    private suspend fun stream(rawId: String): String {
+    private suspend fun stream(rawId: String, call: ApplicationCall): String {
         val appleId = rawId.removePrefix("track:")
+
+        // Build the audio URL using the bridge's own base URL so Eclipse can reach it
+        val baseUrl = ServerState.publicBaseUrl.ifBlank {
+            val host = call.request.local.serverHost
+            val port = call.request.local.serverPort
+            "http://$host:$port"
+        }
+        val audioUrl = "$baseUrl/fantastic/audio/track:$appleId.m4a"
+
+        // Also fetch song metadata from the catalog for display
         val cc = storefront
         val lang = language
         return try {
             val resp = client.get("$BASE_URL/amp/v1/catalog/$cc/songs/$appleId") {
-                parameter("extend", "extendedAssetUrls")
                 parameter("include", "albums,artists")
                 parameter("l", lang)
                 header(HttpHeaders.UserAgent, UA)
@@ -265,33 +398,89 @@ object FantasticAddon {
             val parsed = json.parseToJsonElement(body).jsonObject
             val song = parsed["data"]?.jsonArray?.firstOrNull()?.jsonObject
             val attrs = song?.get("attributes")?.jsonObject
-            val extUrls = attrs?.get("extendedAssetUrls")?.jsonObject
 
-            // Try enhancedHls first (lossless HLS), then fall back to preview
-            val hlsUrl = extUrls?.get("enhancedHls")?.jsonPrimitive?.contentOrNull
-            val previewUrl = attrs?.get("previews")?.jsonArray?.firstOrNull()
-                ?.jsonObject?.get("url")?.jsonPrimitive?.contentOrNull
-
-            val streamUrl = hlsUrl ?: previewUrl
-
-            if (streamUrl != null) {
-                val isHls = streamUrl.contains(".m3u8")
-                json.encodeToString(buildJsonObject {
-                    put("url", streamUrl)
-                    put("format", if (isHls) "hls" else "aac")
-                    put("quality", if (hlsUrl != null) "lossless" else "preview")
-                    // Audio traits info
-                    attrs?.get("audioTraits")?.jsonArray?.let { traits ->
-                        putJsonArray("audioTraits") {
-                            traits.forEach { add(it.jsonPrimitive.content) }
-                        }
+            json.encodeToString(buildJsonObject {
+                put("url", audioUrl)
+                put("format", "m4a")
+                put("quality", "lossless")
+                put("mimeType", "audio/mp4")
+                // Include metadata for the player
+                attrs?.str("name")?.takeIf { it.isNotEmpty() }?.let { put("title", it) }
+                attrs?.str("artistName")?.takeIf { it.isNotEmpty() }?.let { put("artist", it) }
+                attrs?.str("albumName")?.takeIf { it.isNotEmpty() }?.let { put("album", it) }
+                attrs?.get("durationInMillis")?.jsonPrimitive?.longOrNull?.let { put("duration", it) }
+                artworkUrl(attrs)?.let { put("artworkURL", it) }
+                attrs?.get("audioTraits")?.jsonArray?.let { traits ->
+                    putJsonArray("audioTraits") {
+                        traits.forEach { add(it.jsonPrimitive.content) }
                     }
-                })
-            } else {
-                """{"error":"No stream URL available for this track"}"""
+                }
+            })
+        } catch (e: Exception) {
+            // Even if metadata fetch fails, we can still serve audio
+            json.encodeToString(buildJsonObject {
+                put("url", audioUrl)
+                put("format", "m4a")
+                put("quality", "lossless")
+                put("mimeType", "audio/mp4")
+            })
+        }
+    }
+
+    // ── Audio serving (proxy from Node.js decrypt server) ────────────────────
+
+    private suspend fun serveAudio(call: ApplicationCall, appleId: String) {
+        try {
+            // Ensure decrypt server is running
+            withContext(Dispatchers.IO) { ensureDecryptServer() }
+
+            // Request decrypted audio from the Node.js server
+            val quality = "best"  // could be read from settings
+            val decryptUrl = "http://127.0.0.1:$DECRYPT_PORT/decrypt/$appleId?quality=$quality"
+
+            val response = client.get(decryptUrl)
+
+            if (response.status != HttpStatusCode.OK) {
+                val errorBody = response.bodyAsText()
+                call.respondText(
+                    """{"error":"Decrypt server returned ${response.status}: $errorBody"}""",
+                    ContentType.Application.Json,
+                    response.status
+                )
+                return
+            }
+
+            // Set headers before starting response body
+            val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+            contentLength?.let { call.response.header(HttpHeaders.ContentLength, it.toString()) }
+            call.response.header(HttpHeaders.AcceptRanges, "bytes")
+            call.response.header(HttpHeaders.CacheControl, "public, max-age=3600")
+
+            // Stream the decrypted audio back to the client
+            call.respondOutputStream(
+                ContentType.parse("audio/mp4"),
+                HttpStatusCode.OK
+            ) {
+                val channel = response.bodyAsChannel()
+                val buffer = ByteArray(8192)
+                while (!channel.isClosedForRead) {
+                    val read = channel.readAvailable(buffer)
+                    if (read > 0) {
+                        write(buffer, 0, read)
+                        flush()
+                    }
+                }
             }
         } catch (e: Exception) {
-            """{"error":"${e.message?.replace("\"", "'")}"}"""
+            try {
+                call.respondText(
+                    """{"error":"${e.message?.replace("\"", "'")}"}""",
+                    ContentType.Application.Json,
+                    HttpStatusCode.InternalServerError
+                )
+            } catch (_: Exception) {
+                // Response already committed, nothing we can do
+            }
         }
     }
 
