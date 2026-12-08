@@ -777,6 +777,8 @@ object StremioServer {
     private fun Application.setupRoutes() {
         setupMpdProxyRoutes()
         routing {
+            // Built-in cyan-dl Eclipse music addon (separate from any other Eclipse addon)
+            with(CyanDlAddon) { cyanDlRoutes() }
             // The website version (off unless switched on in the app): /home and /web/...
             with(WebSite) { webRoutes() }
             // Configuration lives in the app; the root just says the addon is up

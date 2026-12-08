@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Built-in cyan-dl Eclipse music addon.**
+  - Adds a new Eclipse Music addon at `/cyan/` that serves lossless music from Amazon Music via cyan-dl.
+  - Search, album detail, and streaming endpoints following the Eclipse addon protocol.
+  - ECDH (P-256) + HKDF-SHA256 + AES-GCM crypto session for authenticated API requests (album, track, stream).
+  - Region and codec settings (FLAC/AAC/MP3) exposed as Eclipse addon settings.
+  - Completely separate from any other Eclipse addon in the bridge.
+
 - **Memory leaks and crash risks fixed.**
   - **Media server: every link ever listed stayed in memory.** Each link of each result list is registered (address + headers), hundreds per search, and nothing was ever dropped. The list is now emptied when it passes 3,000 entries (each one is also saved on disk and read back when needed).
   - **Decrypted DASH segments stayed in RAM after playback stopped.** Cleaning only ran when the next segment was asked for, so the last minute of video (tens to hundreds of MB) stayed until something else was played. It is now cleaned on a timer, and limited to 96 MB in total instead of 150 segments of any size.
