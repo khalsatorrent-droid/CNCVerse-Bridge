@@ -163,7 +163,10 @@ object FantasticAddon {
     fun Routing.fantasticRoutes() {
         // Manifest
         get("/fantastic/manifest.json") {
-            call.respondText(manifestJson(), ContentType.Application.Json)
+            val base = ServerState.publicBaseUrl.ifBlank {
+                "http://127.0.0.1:${ServerState.serverPort}"
+            }
+            call.respondText(manifestJson(base), ContentType.Application.Json)
         }
         // Search
         get("/fantastic/search") {
@@ -197,18 +200,26 @@ object FantasticAddon {
 
     // ── Manifest ─────────────────────────────────────────────────────────────
 
-    private fun manifestJson(): String = json.encodeToString(buildJsonObject {
+    private fun manifestJson(baseUrl: String): String = json.encodeToString(buildJsonObject {
         put("id", ADDON_ID)
         put("name", "Fantastic Music")
         put("version", VERSION)
         put("description", "Lossless music from Apple Music via Fantastic (music.1412520.xyz)")
         put("icon", "$BASE_URL/assets/h/icons/icon-192.808105ee50e25880.png")
+        put("manifestUrl", "$baseUrl/fantastic/manifest.json")
         putJsonArray("resources") {
             add("search"); add("stream"); add("album")
         }
         putJsonArray("types") { add("track"); add("album") }
         put("contentType", "audio")
         putJsonArray("settings") {
+            addJsonObject {
+                put("key", "manifestUrl")
+                put("type", "text")
+                put("label", "Manifest URL (copy this to add addon)")
+                put("default", "$baseUrl/fantastic/manifest.json")
+                put("disabled", true)
+            }
             addJsonObject {
                 put("key", "storefront")
                 put("type", "select")

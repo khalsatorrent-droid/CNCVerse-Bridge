@@ -1,5 +1,6 @@
 package com.cncverse.stremiobridge.server
 
+import com.cncverse.stremiobridge.state.ServerState
 import io.ktor.client.HttpClient
 import io.ktor.client.request.*
 import io.ktor.client.statement.*
@@ -63,7 +64,10 @@ object CyanDlAddon {
     fun Routing.cyanDlRoutes() {
         // Manifest
         get("/cyan/manifest.json") {
-            call.respondText(manifestJson(), ContentType.Application.Json)
+            val base = ServerState.publicBaseUrl.ifBlank {
+                "http://127.0.0.1:${ServerState.serverPort}"
+            }
+            call.respondText(manifestJson(base), ContentType.Application.Json)
         }
         // Search
         get("/cyan/search") {
@@ -91,12 +95,13 @@ object CyanDlAddon {
 
     // ── Manifest ─────────────────────────────────────────────────────────────
 
-    private fun manifestJson(): String = json.encodeToString(buildJsonObject {
+    private fun manifestJson(baseUrl: String): String = json.encodeToString(buildJsonObject {
         put("id", ADDON_ID)
         put("name", "CyanDL Music")
         put("version", VERSION)
         put("description", "Lossless music from Amazon Music via cyan-dl")
         put("icon", "$BASE_URL/favicon.ico")
+        put("manifestUrl", "$baseUrl/cyan/manifest.json")
         putJsonArray("resources") {
             add("search")
             add("stream")
@@ -105,6 +110,13 @@ object CyanDlAddon {
         putJsonArray("types") { add("track"); add("album") }
         put("contentType", "audio")
         putJsonArray("settings") {
+            addJsonObject {
+                put("key", "manifestUrl")
+                put("type", "text")
+                put("label", "Manifest URL (copy this to add addon)")
+                put("default", "$baseUrl/cyan/manifest.json")
+                put("disabled", true)
+            }
             addJsonObject {
                 put("key", "region")
                 put("type", "select")
