@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.46
 
 - **CyanDL & Fantastic debug logging** — added detailed logs (`[CyanDL]` / `[Fantastic]` prefixed) to all addon endpoints (manifest, search, stream, album, audio) and to the ECDH crypto handshake and Node.js decrypt server lifecycle, to help diagnose addon issues.
 
