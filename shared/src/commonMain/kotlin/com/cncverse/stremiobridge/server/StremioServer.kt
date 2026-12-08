@@ -798,6 +798,8 @@ object StremioServer {
         routing {
             // Built-in cyan-dl Eclipse music addon (separate from any other Eclipse addon)
             with(CyanDlAddon) { cyanDlRoutes() }
+            // Built-in Fantastic (Apple Music) Eclipse music addon
+            with(FantasticAddon) { fantasticRoutes() }
             // The website version (off unless switched on in the app): /home and /web/...
             with(WebSite) { webRoutes() }
             // Configuration lives in the app; the root just says the addon is up
