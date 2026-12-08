@@ -106,7 +106,7 @@ object CyanDlAddon {
         put("contentType", "audio")
         putJsonArray("settings") {
             addJsonObject {
-                put("id", "region")
+                put("key", "region")
                 put("type", "select")
                 put("label", "Region")
                 put("default", "IN")
@@ -116,7 +116,7 @@ object CyanDlAddon {
                 }
             }
             addJsonObject {
-                put("id", "codec")
+                put("key", "codec")
                 put("type", "select")
                 put("label", "Codec")
                 put("default", "flac")
