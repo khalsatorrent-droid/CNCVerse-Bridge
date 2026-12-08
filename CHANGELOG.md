@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.41
 
 - **New built-in Eclipse addon: Fantastic Music** — lossless Apple Music streaming via music.1412520.xyz. Search, album detail, and HLS stream endpoints at `/fantastic/`. Settings for storefront region and catalog language.
 - **Fixed: cyan-dl addon couldn't be installed in Eclipse** — settings used `id` instead of the required `key` field, causing "Required value 'key' missing at $.settings[1]".
