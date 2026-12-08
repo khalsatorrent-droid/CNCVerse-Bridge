@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.42
 
 - **Fantastic addon: full server-side DRM decryption** — streams are now decrypted server-side using a Node.js sidecar with WASM modules (hook.wasm for FairPlay, media.wasm for Widevine). The addon extracts resources, manages the Node.js process lifecycle, and serves decrypted M4A audio to Eclipse. Previously, the addon returned raw DRM-encrypted HLS URLs that players couldn't play.
 - **Added audio quality setting** to the Fantastic addon (Best ALAC Lossless or AAC 256kbps).
