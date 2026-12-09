@@ -157,6 +157,14 @@ object FantasticAddon {
             // Provide ffmpeg path for the Node.js script (Android: bundled via ffmpeg-kit, Desktop: system)
             val ffmpegPath = FfmpegRunner.ffmpegPath()
 
+            // Record which runtimes are actually in play — the first thing worth knowing
+            // when the decrypt path misbehaves on a device.
+            info("[Fantastic] decrypt runtimes: node=${if (NodeRunner.isAvailable()) "available" else "MISSING"}, " +
+                "ffmpeg=${ffmpegPath ?: "MISSING"} (${if (FfmpegRunner.isAvailable()) "available" else "unavailable"})")
+            if (ffmpegPath == null) {
+                warn("[Fantastic] no ffmpeg available — decrypted audio will be served as fMP4 without remuxing")
+            }
+
             // Start Node.js decrypt server via NodeRunner
             val scriptFile = File(dir, "decrypt-server.mjs")
             val args = mutableListOf(
@@ -173,7 +181,14 @@ object FantasticAddon {
 
             val handle = try {
                 NodeRunner.start(scriptFile, args, dir) { line ->
-                    println("[Fantastic] $line")
+                    // Route decrypt-server output into the bridge log. This used to be a
+                    // bare println(), which only reached stdout/logcat — so the entire
+                    // decrypt pipeline left no trace in the logs users can export.
+                    if (line.contains("Error", ignoreCase = true) || line.contains("failed", ignoreCase = true)) {
+                        error("[decrypt] $line")
+                    } else {
+                        info("[decrypt] $line")
+                    }
                     if (line.contains("listening on")) {
                         decryptReady = true
                     }
@@ -236,7 +251,7 @@ object FantasticAddon {
             info("[Fantastic] search q='$q' storefront=$storefront lang=$language")
             // Eclipse repeats the same search several times per user action — serve repeats
             // from cache so the upstream only sees one request.
-            val result = SearchCache.get("fantastic:$storefront:$language:$q") { search(q) }
+            val result = AddonCache.get("fantastic:search:$storefront:$language:$q") { search(q) }
             info("[Fantastic] search result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
@@ -244,7 +259,12 @@ object FantasticAddon {
         get("/fantastic/stream/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
             info("[Fantastic] stream id=$id")
-            val result = stream(id, call)
+            // Key on the resolved base URL: the response embeds an audio URL for whichever
+            // host this request arrived on, so entries must not be shared across hosts.
+            val result = AddonCache.get(
+                "fantastic:stream:${audioBaseUrl(call)}:$storefront:$language:$id",
+                AddonCache.STREAM_TTL_MS,
+            ) { stream(id, call) }
             info("[Fantastic] stream result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
@@ -252,7 +272,7 @@ object FantasticAddon {
         get("/fantastic/album/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
             info("[Fantastic] album id=$id")
-            val result = album(id)
+            val result = AddonCache.get("fantastic:album:$storefront:$language:$id") { album(id) }
             info("[Fantastic] album result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
@@ -454,16 +474,26 @@ object FantasticAddon {
 
     // ── Stream (returns URL to the decrypted audio endpoint) ─────────────────
 
-    private suspend fun stream(rawId: String, call: ApplicationCall): String {
-        val appleId = rawId.removePrefix("track:")
-
-        // Build the audio URL using the bridge's own base URL so Eclipse can reach it
-        val baseUrl = ServerState.publicBaseUrl.ifBlank {
+    /**
+     * The base URL Eclipse should use to reach this bridge's audio endpoint.
+     *
+     * The bridge is reachable on several hosts at once (LAN address, Cloudflare quick
+     * tunnel, fixed-link worker), so this is request-dependent whenever no public base URL
+     * is configured. Any cache keyed on the stream response must include this value, or a
+     * tunnel client could be handed a LAN-only URL.
+     */
+    private fun audioBaseUrl(call: ApplicationCall): String =
+        ServerState.publicBaseUrl.ifBlank {
             val host = call.request.local.serverHost
             val port = call.request.local.serverPort
             "http://$host:$port"
         }
-        val audioUrl = "$baseUrl/fantastic/audio/track:$appleId.m4a"
+
+    private suspend fun stream(rawId: String, call: ApplicationCall): String {
+        val appleId = rawId.removePrefix("track:")
+
+        // Build the audio URL using the bridge's own base URL so Eclipse can reach it
+        val audioUrl = "${audioBaseUrl(call)}/fantastic/audio/track:$appleId.m4a"
         info("[Fantastic] stream: audioUrl=$audioUrl")
 
         // Also fetch song metadata from the catalog for display
@@ -541,26 +571,41 @@ object FantasticAddon {
                 return
             }
 
-            info("[Fantastic] audio: streaming decrypted audio to client")
             // Set headers before starting response body
             val contentLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
             contentLength?.let { call.response.header(HttpHeaders.ContentLength, it.toString()) }
             call.response.header(HttpHeaders.AcceptRanges, "bytes")
             call.response.header(HttpHeaders.CacheControl, "public, max-age=3600")
 
+            info("[Fantastic] audio: streaming ${contentLength ?: -1} bytes to client for $appleId")
+            val startedAt = System.currentTimeMillis()
+            var sent = 0L
+
             // Stream the decrypted audio back to the client
-            call.respondOutputStream(
-                ContentType.parse("audio/mp4"),
-                HttpStatusCode.OK
-            ) {
-                val channel = response.bodyAsChannel()
-                val buffer = ByteArray(8192)
-                while (!channel.isClosedForRead) {
-                    val read = channel.readAvailable(buffer)
-                    if (read > 0) {
-                        write(buffer, 0, read)
-                        flush()
+            try {
+                call.respondOutputStream(
+                    ContentType.parse("audio/mp4"),
+                    HttpStatusCode.OK
+                ) {
+                    val channel = response.bodyAsChannel()
+                    val buffer = ByteArray(8192)
+                    while (!channel.isClosedForRead) {
+                        val read = channel.readAvailable(buffer)
+                        if (read > 0) {
+                            write(buffer, 0, read)
+                            flush()
+                            sent += read
+                        }
                     }
+                }
+            } finally {
+                val ms = System.currentTimeMillis() - startedAt
+                val rate = if (ms > 0) sent * 1000 / ms / 1024 else 0
+                if (contentLength != null && sent < contentLength) {
+                    // Normal when the player seeks or skips; a problem if playback broke.
+                    warn("[Fantastic] audio: stream ended early for $appleId — sent $sent/$contentLength bytes in ${ms}ms (${rate}KB/s)")
+                } else {
+                    info("[Fantastic] audio: streamed $sent bytes for $appleId in ${ms}ms (${rate}KB/s)")
                 }
             }
         } catch (e: Exception) {

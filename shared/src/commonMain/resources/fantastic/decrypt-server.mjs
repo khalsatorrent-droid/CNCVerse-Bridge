@@ -476,14 +476,21 @@ async function decryptSong(adamId, quality = 'best', onProgress) {
     await writeFile(fmp4Path, combined);
 
     // 8. Remux with ffmpeg (fMP4 → regular MP4/M4A)
-    onProgress?.('Remuxing with ffmpeg...');
+    onProgress?.(`Remuxing with ffmpeg (${FFMPEG_BIN})...`);
     try {
       await execFileAsync(FFMPEG_BIN, [
         '-y', '-i', fmp4Path, '-c', 'copy', '-movflags', '+faststart', outputPath,
       ], { timeout: 60_000 });
+      onProgress?.('Remux complete');
     } catch (e) {
-      // If ffmpeg fails, the fMP4 itself is still playable by most players
-      console.error('ffmpeg remux failed, using fMP4 directly:', e.message);
+      // If ffmpeg fails, the fMP4 itself is still playable by most players.
+      // ffmpeg reports the real reason on stderr, so surface that too.
+      const detail = (e.stderr || '').toString().trim().split('\n').slice(-5).join(' | ');
+      console.error(
+        `ffmpeg remux failed (bin=${FFMPEG_BIN}, code=${e.code ?? '?'}): ${e.message}` +
+        (detail ? ` — stderr: ${detail}` : '') +
+        ' — falling back to fMP4'
+      );
       const { rename } = await import('node:fs/promises');
       await rename(fmp4Path, outputPath);
     }
@@ -568,25 +575,33 @@ async function handleRequest(req, res) {
     const adamId = decryptMatch[1];
     const quality = url.searchParams.get('quality') || 'best';
 
+    const startedAt = Date.now();
     try {
       // Check cache
       let filePath = await getCached(adamId);
-      if (!filePath) {
+      if (filePath) {
+        console.log(`[${adamId}] cache hit: ${filePath}`);
+      } else {
+        console.log(`[${adamId}] cache miss, starting decrypt (quality=${quality})`);
         // Deduplicate concurrent requests for same song
         if (!inFlight.has(adamId)) {
           inFlight.set(adamId, decryptSong(adamId, quality, (msg) => {
             console.log(`[${adamId}] ${msg}`);
           }));
+        } else {
+          console.log(`[${adamId}] joining in-flight decrypt`);
         }
         try {
           filePath = await inFlight.get(adamId);
         } finally {
           inFlight.delete(adamId);
         }
+        console.log(`[${adamId}] decrypt finished in ${Date.now() - startedAt}ms`);
         pruneCache().catch(() => {}); // async cleanup
       }
 
       const s = await stat(filePath);
+      console.log(`[${adamId}] serving ${s.size} bytes (total ${Date.now() - startedAt}ms)`);
       res.writeHead(200, {
         'Content-Type': 'audio/mp4',
         'Content-Length': s.size,
@@ -595,7 +610,9 @@ async function handleRequest(req, res) {
       });
       createReadStream(filePath).pipe(res);
     } catch (e) {
-      console.error(`[${adamId}] Error:`, e.message);
+      // Full stack, not just the message — the bridge log is often the only artifact
+      // available when the decrypt pipeline fails on a device.
+      console.error(`[${adamId}] Error after ${Date.now() - startedAt}ms: ${e.stack || e.message}`);
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: e.message }));
     }

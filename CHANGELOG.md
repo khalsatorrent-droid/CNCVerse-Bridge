@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.51
+
+- **The decrypt pipeline now logs to the bridge log.** Output from the Node.js decrypt server was being written with `println()`, which only reaches stdout/logcat — so the entire decrypt path left no trace in the logs you can export from the app. It now goes through the normal logger, with error lines flagged as errors. Also added: which Node and FFmpeg runtimes actually resolved (embedded vs system, and the ffmpeg binary path), cache hit/miss and timing per track, bytes streamed and throughput per request, a warning when a stream ends early, full stack traces on decrypt failure, and ffmpeg's stderr when a remux fails.
+- **Caching now covers stream and album lookups, not just search.** Eclipse repeats every request 3–5 times per user action, so album and stream lookups were hitting upstream just as often as search was. Album metadata is cached for 5 minutes; stream lookups for only 60 seconds, since they resolve to signed CDN URLs that carry their own expiry. Stream entries are keyed on the host the request arrived on, so a client reaching the bridge over the Cloudflare tunnel is never handed a LAN-only audio URL.
+
 ## 1.10.50
 
 - **The APK is now arm64-v8a only, and much smaller.** The embedded Node.js runtime (`libnode.so`) only exists for arm64-v8a, so the bundled ffmpeg builds for armeabi-v7a, x86 and x86_64 — around 40MB each — could never be paired with a working Node runtime. They are no longer packaged. Note this means the APK will not install on 32-bit ARM or x86 devices.

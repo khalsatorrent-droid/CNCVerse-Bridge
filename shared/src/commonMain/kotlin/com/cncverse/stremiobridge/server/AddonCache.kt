@@ -5,24 +5,37 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /**
- * Short-lived cache for addon search results, with in-flight request coalescing.
+ * Short-lived cache for addon JSON responses, with in-flight request coalescing.
  *
- * Eclipse fires the same search 3–5 times in a row for a single user action (confirmed in
- * bridge logs: every query appeared 3× within ~8 seconds, some 5×). Without caching, each
- * repeat hit the upstream API again, which made searches slow and got responses throttled
- * or truncated by the upstream CDN.
+ * Eclipse fires the same request 3–5 times in a row for a single user action (confirmed in
+ * bridge logs: every search query appeared 3× within ~8 seconds, some 5×). Without caching,
+ * each repeat hit the upstream API again, which made lookups slow and got responses
+ * throttled or truncated by the upstream CDN.
  *
  * Two mechanisms:
  *   - **Coalescing**: concurrent callers for the same key await a single upstream call.
- *   - **TTL cache**: sequential repeats within [DEFAULT_TTL_MS] reuse the stored result.
+ *   - **TTL cache**: sequential repeats within the TTL reuse the stored result.
  *
  * Failures are never cached — if the loader throws, or returns a result the `cacheable`
  * predicate rejects, the entry is dropped so the next call retries upstream.
  */
-object SearchCache {
+object AddonCache {
 
-    /** Long enough to absorb a client's retry burst, short enough that results stay fresh. */
-    const val DEFAULT_TTL_MS = 5 * 60 * 1000L
+    /**
+     * For search and album metadata: long enough to absorb a client's retry burst, short
+     * enough that results stay fresh.
+     */
+    const val METADATA_TTL_MS = 5 * 60 * 1000L
+
+    /**
+     * For stream lookups. Deliberately short: these resolve to signed CDN URLs that carry
+     * their own expiry (CyanDL's embed a unix timestamp), so the aim is only to absorb the
+     * immediate retry burst, never to hand back a URL that has since expired.
+     */
+    const val STREAM_TTL_MS = 60 * 1000L
+
+    /** Kept as the default so callers that don't care get metadata behaviour. */
+    const val DEFAULT_TTL_MS = METADATA_TTL_MS
 
     /** Max distinct queries held; oldest are evicted first. */
     private const val MAX_ENTRIES = 200
