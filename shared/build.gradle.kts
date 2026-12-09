@@ -135,11 +135,6 @@ kotlin {
                 implementation(libs.androidx.lifecycle.runtime)
                 implementation(libs.androidx.activity.compose)
                 implementation(compose.preview)
-                // Embedded Node.js runtime for Fantastic decrypt server (arm64-v8a)
-                implementation("io.github.fellow99:node-bridge:0.2.0")
-                implementation("io.github.fellow99:node-runtime:26.13.0")
-                // Embedded FFmpeg for audio remuxing (fMP4 → M4A)
-                implementation("dev.ffmpegkit-maintained:ffmpeg-kit-free:6.0.4")
             }
         }
 
