@@ -25,6 +25,15 @@ expect object NodeRunner {
 
     /** Check if Node.js is available on this platform */
     fun isAvailable(): Boolean
+
+    /**
+     * Directory the JS payload must live in for this platform's runtime to load it.
+     *
+     * On Android this is under `filesDir`, not `cacheDir`: node-bridge resolves its entry
+     * scripts from the app's files directory, and the OS may evict cacheDir contents
+     * underneath a running process.
+     */
+    fun payloadDir(): File
 }
 
 /** Handle to a running Node.js instance */

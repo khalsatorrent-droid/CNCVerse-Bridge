@@ -34,7 +34,14 @@ const PORT = parseInt(arg('port', '17395'), 10);
 const SERVER = arg('server', 'https://music.1412520.xyz').replace(/\/+$/, '');
 const CACHE_DIR = arg('cache', join(__dirname, '.fantastic-cache'));
 const MAX_CACHE = parseInt(arg('max-cache', '50'), 10); // max cached songs
-const FFMPEG_BIN = arg('ffmpeg', 'ffmpeg'); // path to ffmpeg binary (bundled on Android)
+function flag(name) {
+  return args.includes('--' + name);
+}
+// Path to an ffmpeg binary we can exec. On Android there is none: ffmpeg-kit runs
+// FFmpeg in-process via a Java API and ships no executable, so the host passes
+// --no-remux and we skip the remux step rather than failing with ENOENT per track.
+const NO_REMUX = flag('no-remux');
+const FFMPEG_BIN = arg('ffmpeg', 'ffmpeg');
 
 // ── WASM loading ──────────────────────────────────────────────────────────
 let hookWasm = null;   // hook.wasm exports (FairPlay decrypt)
@@ -476,6 +483,15 @@ async function decryptSong(adamId, quality = 'best', onProgress) {
     await writeFile(fmp4Path, combined);
 
     // 8. Remux with ffmpeg (fMP4 → regular MP4/M4A)
+    if (NO_REMUX) {
+      // No ffmpeg binary available to exec (normal on Android, where ffmpeg-kit runs
+      // in-process and ships no executable). The fMP4 is playable as-is by most
+      // players, so promote it rather than attempting a spawn that can only fail.
+      onProgress?.('Skipping remux (no ffmpeg binary); serving fMP4 directly');
+      const { rename } = await import('node:fs/promises');
+      await rename(fmp4Path, outputPath);
+      return outputPath;
+    }
     onProgress?.(`Remuxing with ffmpeg (${FFMPEG_BIN})...`);
     try {
       await execFileAsync(FFMPEG_BIN, [

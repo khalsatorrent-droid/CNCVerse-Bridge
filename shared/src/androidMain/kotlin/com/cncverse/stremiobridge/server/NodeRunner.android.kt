@@ -2,17 +2,51 @@ package com.cncverse.stremiobridge.server
 
 import com.cncverse.stremiobridge.repo.AndroidContextHolder
 import com.cncverse.stremiobridge.state.ServerState.info
-import com.cncverse.stremiobridge.state.ServerState.error
+import com.cncverse.stremiobridge.state.ServerState.warn
 import java.io.File
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.fellow99.nodebridge.NodeRuntime
+import org.fellow99.nodebridge.NodeRuntimeOptions
 
 /**
- * Android implementation: uses node-bridge (io.github.fellow99:node-bridge)
- * which embeds libnode.so directly in the APK — no system Node.js needed.
+ * Android implementation: runs the decrypt server on the Node.js runtime embedded in the
+ * APK by node-bridge (libnode.so from io.github.fellow99:node-runtime, arm64-v8a only).
  *
- * Falls back to system Node.js via ProcessBuilder if node-bridge is unavailable.
+ * These calls are deliberately **direct, not reflective**. An earlier version looked the
+ * node-bridge API up by reflection to avoid a compile-time dependency, and every guess it
+ * made was wrong in a way nothing caught until runtime:
+ *
+ *   - `NodeRuntime.getInstance` was fetched with `getMethod(...)` on the `NodeRuntime`
+ *     class and invoked statically. In Kotlin that call goes through the companion object,
+ *     so the lookup threw NoSuchMethodException —
+ *     "org.fellow99.nodebridge.NodeRuntime.getInstance [class android.content.Context]".
+ *   - `NodeRuntimeOptions` was built from `constructors.first()`, an arbitrary pick among
+ *     the several constructors a Kotlin class with default arguments generates.
+ *   - `start` was looked up as a non-suspend method; a suspend function carries an extra
+ *     Continuation parameter in its JVM signature, so that lookup could not match either.
+ *
+ * Every one of those failures was swallowed and fell through to a system `node` binary,
+ * which does not exist on Android — so playback died with "Cannot run program node:
+ * error=2, No such file or directory" and the real cause never surfaced. The dependency is
+ * declared for androidMain, so calling the API directly costs nothing and lets the
+ * compiler check what reflection could not.
  */
 actual object NodeRunner {
+
+    /**
+     * node::Start can only be called once per process, so the embedded runtime gets exactly
+     * one attempt per app launch. After that there is no second chance without a restart.
+     */
+    @Volatile private var startAttempted = false
+
+    @Volatile private var runtime: NodeRuntime? = null
+
+    @Volatile private var running = false
+
+    private val scope = CoroutineScope(Dispatchers.IO)
 
     actual fun start(
         scriptFile: File,
@@ -20,168 +54,139 @@ actual object NodeRunner {
         workingDir: File,
         onOutput: (String) -> Unit
     ): NodeHandle {
-        // Try embedded Node.js first (node-bridge)
-        val embeddedHandle = tryStartEmbedded(scriptFile, args, workingDir, onOutput)
-        if (embeddedHandle != null) return embeddedHandle
-
-        // Fall back to system Node.js
-        info("[NodeRunner] Embedded Node.js unavailable, trying system node…")
-        return startWithProcessBuilder(scriptFile, args, workingDir, onOutput)
-    }
-
-    actual fun isAvailable(): Boolean {
-        // Embedded Node.js is always available on arm64 devices
-        if (isEmbeddedAvailable()) return true
-        // Check system Node.js as fallback
-        return try {
-            val p = ProcessBuilder("node", "--version").start()
-            p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
-            p.exitValue() == 0
-        } catch (_: Exception) { false }
-    }
-
-    // ── Embedded Node.js (node-bridge) ──────────────────────────────────
-
-    private fun isEmbeddedAvailable(): Boolean {
-        return try {
-            Class.forName("org.fellow99.nodebridge.NodeRuntime")
-            true
-        } catch (_: ClassNotFoundException) { false }
-    }
-
-    private fun tryStartEmbedded(
-        scriptFile: File,
-        args: List<String>,
-        workingDir: File,
-        onOutput: (String) -> Unit
-    ): NodeHandle? {
-        if (!isEmbeddedAvailable()) return null
-        try {
-            info("[NodeRunner] Starting embedded Node.js with node-bridge…")
-            return EmbeddedNodeHandle.start(scriptFile, args, workingDir, onOutput)
-        } catch (e: Exception) {
-            error("[NodeRunner] Embedded Node.js failed: ${e.message}")
-            return null
+        if (startAttempted) {
+            // Re-entering after the one permitted attempt. Say so plainly rather than
+            // quietly retrying something that cannot succeed — the previous build burned
+            // 35 identical attempts in one session without ever explaining why.
+            throw IllegalStateException(
+                "Embedded Node.js has already been started once in this process and cannot " +
+                    "be restarted (node::Start is one-shot). Restart the app to try again."
+            )
         }
-    }
+        startAttempted = true
 
-    // ── System Node.js fallback ─────────────────────────────────────────
+        val context = AndroidContextHolder.appContextOrNull
+            ?: throw IllegalStateException("Android context not available; cannot start Node.js")
 
-    private fun startWithProcessBuilder(
-        scriptFile: File,
-        args: List<String>,
-        workingDir: File,
-        onOutput: (String) -> Unit
-    ): NodeHandle {
-        val cmd = mutableListOf("node", scriptFile.absolutePath)
-        cmd.addAll(args)
-        val pb = ProcessBuilder(cmd)
-        pb.directory(workingDir)
-        pb.redirectErrorStream(true)
-        val process = pb.start()
+        // node-bridge resolves its entry scripts relative to the payload directory, so the
+        // bootstrap must sit alongside the server script and its .wasm files.
+        val payload = scriptFile.parentFile
+            ?: throw IllegalStateException("Script has no parent directory: $scriptFile")
 
-        Thread({
+        val bootstrap = File(payload, BOOTSTRAP_NAME)
+        bootstrap.writeText(buildBootstrap(scriptFile.name, args, workingDir))
+        info("[NodeRunner] wrote bootstrap ${bootstrap.absolutePath} (${bootstrap.length()} bytes)")
+
+        val rt = NodeRuntime.getInstance(context)
+        runtime = rt
+
+        // Surface every lifecycle transition — this is the only window into whether the
+        // embedded runtime actually came up on a device.
+        scope.launch {
             try {
-                java.io.BufferedReader(java.io.InputStreamReader(process.inputStream)).use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        onOutput(line!!)
+                rt.state.collect { state ->
+                    val s = state.toString()
+                    info("[NodeRunner] node state: $s")
+                    when {
+                        s.contains("Running") -> running = true
+                        s.contains("Exited") || s.contains("Failed") -> running = false
                     }
                 }
-            } catch (_: Exception) {}
-        }, "node-output-reader").apply { isDaemon = true; start() }
-
-        return NodeHandle(process = process, embeddedHandle = null)
-    }
-}
-
-/**
- * Wraps org.fellow99.nodebridge.NodeRuntime via reflection to avoid hard compile-time
- * dependency — the library may not be present on all build variants.
- */
-private object EmbeddedNodeHandle {
-    fun start(
-        scriptFile: File,
-        args: List<String>,
-        workingDir: File,
-        onOutput: (String) -> Unit
-    ): NodeHandle {
-        val context = AndroidContextHolder.appContext
-            ?: throw IllegalStateException("Android context not available")
-
-        // Build the script content that node-bridge will execute.
-        // node-bridge uses entry/appEntry pattern, but we need to run our decrypt-server.mjs.
-        // We'll create a bootstrap script that requires our actual script.
-        val bootstrapDir = File(context.filesDir, "node-bridge-bootstrap")
-        bootstrapDir.mkdirs()
-
-        // Build CLI args string for the script
-        val argsStr = args.joinToString(" ") { "\"$it\"" }
-
-        // Create a bootstrap that sets process.argv and loads our script
-        val bootstrap = File(bootstrapDir, "bootstrap.mjs")
-        bootstrap.writeText("""
-            // Bootstrap for node-bridge: load the Fantastic decrypt server
-            process.argv = ['node', '${scriptFile.absolutePath.replace("'", "\\'")}', ${
-                args.joinToString(", ") { "'${it.replace("'", "\\'")}'" }
-            }];
-            process.chdir('${workingDir.absolutePath.replace("'", "\\'")}');
-            await import('${scriptFile.toURI()}');
-        """.trimIndent())
-
-        // Use NodeRuntime API
-        val rtClass = Class.forName("org.fellow99.nodebridge.NodeRuntime")
-        val getInstance = rtClass.getMethod("getInstance", android.content.Context::class.java)
-        val rt = getInstance.invoke(null, context)
-
-        // Build NodeRuntimeOptions
-        val optClass = Class.forName("org.fellow99.nodebridge.NodeRuntimeOptions")
-        val optConstructor = optClass.constructors.first()
-        // NodeRuntimeOptions(entry, appEntry, env)
-        val options = optConstructor.newInstance(
-            bootstrap.absolutePath,     // entry
-            null,                       // appEntry
-            mapOf<String, String>()     // env
-        )
-
-        // Start Node.js runtime
-        val startMethod = rt.javaClass.getMethod("start", optClass)
-        val result = runBlocking { startMethod.invoke(rt, options) }
-
-        onOutput("[Fantastic] Embedded Node.js started via node-bridge")
-
-        return NodeHandle(process = null, embeddedHandle = rt)
-    }
-}
-
-actual class NodeHandle(
-    private val process: Process?,
-    private val embeddedHandle: Any?    // NodeRuntime instance for embedded
-) {
-    actual val isAlive: Boolean
-        get() {
-            if (process != null) return process.isAlive
-            if (embeddedHandle != null) {
-                return try {
-                    // Check NodeRuntime state
-                    val stateField = embeddedHandle.javaClass.getMethod("getState")
-                    val stateFlow = stateField.invoke(embeddedHandle)
-                    // StateFlow.value
-                    val value = stateFlow.javaClass.getMethod("getValue").invoke(stateFlow)
-                    value.toString() == "Running"
-                } catch (_: Exception) { false }
+            } catch (e: Throwable) {
+                warn("[NodeRunner] stopped observing node state: ${e.message}")
             }
-            return false
         }
+
+        info("[NodeRunner] starting embedded Node.js (entry=$BOOTSTRAP_NAME, appEntry=${scriptFile.name})")
+
+        // runBlocking so this compiles and behaves whether or not start() is suspend.
+        val result = runBlocking {
+            rt.start(
+                NodeRuntimeOptions(
+                    entry = BOOTSTRAP_NAME,
+                    appEntry = scriptFile.name,
+                    env = mapOf(
+                        "FANTASTIC_CWD" to workingDir.absolutePath,
+                    ),
+                )
+            )
+        }
+
+        if (!result.ok) {
+            running = false
+            throw IllegalStateException(
+                "Embedded Node.js failed to start: state=${result.state} message=${result.message}"
+            )
+        }
+
+        running = true
+        info("[NodeRunner] embedded Node.js started: state=${result.state}")
+        onOutput("embedded Node.js runtime started")
+
+        return NodeHandle(runtimeRunning = { running })
+    }
+
+    actual fun isAvailable(): Boolean = !startAttempted || running
+
+    actual fun payloadDir(): File {
+        // filesDir, not cacheDir: node-bridge loads its entry from the app's files
+        // directory, and the OS can evict cacheDir contents under a running process.
+        val context = AndroidContextHolder.appContextOrNull
+            ?: return File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp", PAYLOAD_DIR_NAME)
+                .apply { mkdirs() }
+        return File(context.filesDir, PAYLOAD_DIR_NAME).apply { mkdirs() }
+    }
+
+    /**
+     * The entry script node-bridge runs. It restores the argv and working directory the
+     * decrypt server expects from a normal `node script.mjs --flag value` invocation,
+     * then hands over to the server itself.
+     */
+    private fun buildBootstrap(appEntryName: String, args: List<String>, workingDir: File): String {
+        val argvLiterals = (listOf("node", appEntryName) + args)
+            .joinToString(", ") { jsString(it) }
+        return """
+            // Generated by NodeRunner.android.kt — do not edit.
+            // node-bridge runs this file; it recreates the CLI environment that
+            // decrypt-server.mjs parses its options from, then imports it.
+            process.argv = [$argvLiterals];
+            try {
+              process.chdir(${jsString(workingDir.absolutePath)});
+            } catch (e) {
+              console.error('bootstrap: chdir failed: ' + e.message);
+            }
+            await import(${jsString("./$appEntryName")});
+        """.trimIndent() + "\n"
+    }
+
+    /** Quotes a string so it is safe to embed in generated JavaScript. */
+    private fun jsString(value: String): String {
+        val sb = StringBuilder("\"")
+        for (c in value) {
+            when (c) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (c < ' ') sb.append("\\u%04x".format(c.code)) else sb.append(c)
+            }
+        }
+        return sb.append("\"").toString()
+    }
+
+    private const val BOOTSTRAP_NAME = "bootstrap.mjs"
+    private const val PAYLOAD_DIR_NAME = "fantastic-decrypt"
+}
+
+actual class NodeHandle(private val runtimeRunning: () -> Boolean) {
+
+    actual val isAlive: Boolean
+        get() = runtimeRunning()
 
     actual fun stop() {
-        process?.let { p ->
-            try {
-                p.destroyForcibly()
-                p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
-            } catch (_: Exception) {}
-        }
-        // node-bridge doesn't support stopping (node::Start can only run once per process)
-        // The runtime will stop when the script exits or the app process dies
+        // node-bridge cannot stop and restart the runtime: node::Start is one-shot per
+        // process. The runtime goes away when the script exits or the app process dies.
+        info("[NodeRunner] stop() requested; embedded Node.js runs until the app process exits")
     }
 }
