@@ -86,6 +86,9 @@ object CyanDlAddon {
     private const val EXPIRES_MS    = 120_000L
     private const val MIN_PLAINTEXT = 64
 
+    /** Index of the response being opened; always 0 outside the batch endpoint. */
+    private const val RESPONSE_INDEX = 0
+
     private val UA = "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/131.0 Mobile Safari/537.36"
 
@@ -550,10 +553,11 @@ object CyanDlAddon {
                 }
             }
 
-            // binding = base64url(SHA-256(JSON.stringify([aadBase, header, undefined, plain])))
-            // The client calls binding() with three arguments while it declares four
-            // and reorders them, so the absent one lands third and serialises as null.
-            val bindingPayload = "[" + jsonStr(respAad) + "," + headerJson + ",null," +
+            // binding = base64url(SHA-256(JSON.stringify([aadBase, header, index, plain])))
+            // The client declares binding(aadBase, header, plain, index) but serialises
+            // its arguments as [1st, 2nd, 4th, 3rd], so the response index lands third.
+            // It is 0 for a single request; only the batch endpoint sends anything else.
+            val bindingPayload = "[" + jsonStr(respAad) + "," + headerJson + ",$RESPONSE_INDEX," +
                 wireJson.encodeToString(JsonObject.serializer(), plain) + "]"
             val binding = b64UrlEncode(
                 MessageDigest.getInstance("SHA-256").digest(bindingPayload.toByteArray(Charsets.UTF_8))
