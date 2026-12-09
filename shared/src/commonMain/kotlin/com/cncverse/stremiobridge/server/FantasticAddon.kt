@@ -127,7 +127,7 @@ object FantasticAddon {
                 throw IllegalStateException("Failed to start Node.js: ${e.message}. Make sure Node.js is installed.", e)
             }
             decryptProcess = process
-            info("[Fantastic] node process started (pid=${process.pid()})")
+            info("[Fantastic] node process started")
 
             // Read output in background, wait for readiness
             val reader = BufferedReader(InputStreamReader(process.inputStream))
