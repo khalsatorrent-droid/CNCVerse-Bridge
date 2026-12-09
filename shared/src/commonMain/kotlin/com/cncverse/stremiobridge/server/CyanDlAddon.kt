@@ -84,7 +84,7 @@ object CyanDlAddon {
             info("[CyanDL] search q='$q' region=$region")
             // Eclipse repeats the same search several times per user action — serve repeats
             // from cache so the upstream only sees one request.
-            val result = SearchCache.get("cyan:$region:$q") { search(q) }
+            val result = AddonCache.get("cyan:search:$region:$q") { search(q) }
             info("[CyanDL] search result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
@@ -92,7 +92,7 @@ object CyanDlAddon {
         get("/cyan/stream/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
             info("[CyanDL] stream id=$id")
-            val result = stream(id)
+            val result = AddonCache.get("cyan:stream:$region:$id", AddonCache.STREAM_TTL_MS) { stream(id) }
             info("[CyanDL] stream result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
@@ -100,7 +100,7 @@ object CyanDlAddon {
         get("/cyan/album/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
             info("[CyanDL] album id=$id")
-            val result = album(id)
+            val result = AddonCache.get("cyan:album:$region:$id") { album(id) }
             info("[CyanDL] album result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
