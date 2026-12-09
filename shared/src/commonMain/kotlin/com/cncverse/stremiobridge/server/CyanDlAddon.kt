@@ -94,6 +94,9 @@ object CyanDlAddon {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
 
+    /** Plain encoder used where the output has to match `JSON.stringify` byte-for-byte. */
+    private val wireJson = Json { prettyPrint = false }
+
     // ── HTTP client (reuses the bridge's CIO engine) ─────────────────────────
     private val client by lazy {
         HttpClient(io.ktor.client.engine.cio.CIO) {
@@ -322,60 +325,67 @@ object CyanDlAddon {
     private suspend fun stream(rawId: String): String {
         val asin = rawId.removePrefix("track:")
         return try {
-            // Parameter ladder: the server rejects unknown params and some
-            // format combinations, so degrade gracefully. The first entry
-            // matches a known-good capture byte-for-byte.
+            // Two upstream calls at most. The service rate-limits aggressively —
+            // walking a long parameter ladder gets every later request, search
+            // included, answered with INVALID_REQUEST — and a decryption failure
+            // is deterministic, so retrying one is pointless.
             val attempts = listOf(
                 mapOf("region" to region, "codec" to codec, "quality" to "best"),
-                mapOf("region" to region, "codec" to codec, "quality" to "best", "fallback" to "1"),
-                mapOf("region" to region, "codec" to codec),
-                mapOf("region" to region),
-                emptyMap()
+                mapOf("region" to region, "codec" to codec, "quality" to "best", "fallback" to "1")
             )
 
             var lastErr: String? = null
             for ((idx, params) in attempts.withIndex()) {
-                try {
-                    info("[CyanDL] stream: download attempt ${idx + 1} asin=$asin params=$params")
-                    val session = CyanSession()
-                    val respBody = session.sealedPost("$EP_DOWNLOAD/$asin", params)
-                    info("[CyanDL] stream: download response=${respBody.take(300)}")
+                info("[CyanDL] stream: download attempt ${idx + 1} asin=$asin params=$params")
+                val session = CyanSession()
+                val respBody = session.sealedPost("$EP_DOWNLOAD/$asin", params)
+                info("[CyanDL] stream: download response=${respBody.take(300)}")
 
-                    val parsed = json.parseToJsonElement(respBody).jsonObject
-                    val code = parsed["code"]?.jsonPrimitive?.contentOrNull
-                    if (code != null) {
-                        lastErr = "$code: ${parsed["error"]?.jsonPrimitive?.contentOrNull ?: ""}"
-                        warn("[CyanDL] stream: server returned $lastErr")
-                        // e.g. FORMAT_UNAVAILABLE — this combination can't be served, try next.
-                        continue
-                    }
-
-                    val streamObj = parsed["stream"]?.jsonObject
-                        ?: throw IllegalStateException("No stream object in response")
-                    val resource = streamObj["resource"]?.jsonPrimitive?.contentOrNull
-                        ?: throw IllegalStateException("No stream.resource in response")
-
-                    val url = session.openResource(resource)
-                    info("[CyanDL] stream: resolved url=${url.take(120)}…")
-
-                    val tags = parsed["metadata"]?.jsonObject?.get("tags")?.jsonObject
-                    return json.encodeToString(buildJsonObject {
-                        put("url", url)
-                        put("format", streamObj["codec"]?.jsonPrimitive?.contentOrNull ?: codec)
-                        put("quality", "lossless")
-                        streamObj["bit_depth"]?.jsonPrimitive?.intOrNull?.let { put("bitDepth", it) }
-                        streamObj["sample_rate_hz"]?.jsonPrimitive?.intOrNull?.let { put("sampleRate", it) }
-                        tags?.get("title")?.jsonPrimitive?.contentOrNull?.let { put("title", it) }
-                        tags?.get("artist")?.jsonPrimitive?.contentOrNull?.let { put("artist", it) }
-                        tags?.get("album")?.jsonPrimitive?.contentOrNull?.let { put("album", it) }
-                        parsed["metadata"]?.jsonObject?.get("artwork_candidates")
-                            ?.jsonArray?.firstOrNull()?.jsonPrimitive?.contentOrNull
-                            ?.let { put("artworkURL", it) }
-                    })
-                } catch (e: Exception) {
-                    lastErr = e.message
-                    warn("[CyanDL] stream: attempt ${idx + 1} failed: ${e.message}")
+                val parsed = json.parseToJsonElement(respBody).jsonObject
+                val code = parsed["code"]?.jsonPrimitive?.contentOrNull
+                if (code != null) {
+                    lastErr = "$code: ${parsed["error"]?.jsonPrimitive?.contentOrNull ?: ""}"
+                    warn("[CyanDL] stream: server returned $lastErr")
+                    // Only a format problem is worth a second shape; anything else
+                    // (including rate limiting) stops here.
+                    if (code == "FORMAT_UNAVAILABLE" && idx < attempts.lastIndex) continue
+                    throw IllegalStateException(lastErr)
                 }
+
+                val streamObj = parsed["stream"]?.jsonObject
+                    ?: throw IllegalStateException("No stream object in response")
+                val resource = streamObj["resource"]?.jsonPrimitive?.contentOrNull
+                    ?: throw IllegalStateException("No stream.resource in response")
+
+                val opened = session.openResource(resource, parsed)
+                val cdnUrl = opened["cdn_url"]?.jsonPrimitive?.contentOrNull
+                    ?: throw IllegalStateException("No cdn_url in the opened resource: ${opened.keys}")
+                val trackKey = opened["track_key"]?.jsonPrimitive?.contentOrNull
+                info(
+                    "[CyanDL] stream: opened resource keys=${opened.keys} " +
+                        "cdn_url=${cdnUrl.take(140)} " +
+                        "track_key=${if (trackKey.isNullOrBlank()) "absent" else "present(${trackKey.length} chars)"} " +
+                        "init_range=${opened["init_range"]} " +
+                        "media_ranges=${opened["media_ranges"].toString().take(160)}"
+                )
+
+                val tags = parsed["metadata"]?.jsonObject?.get("tags")?.jsonObject
+                return json.encodeToString(buildJsonObject {
+                    put("url", cdnUrl)
+                    put("format", streamObj["codec"]?.jsonPrimitive?.contentOrNull ?: codec)
+                    put("quality", "lossless")
+                    streamObj["bit_depth"]?.jsonPrimitive?.intOrNull?.let { put("bitDepth", it) }
+                    streamObj["sample_rate_hz"]?.jsonPrimitive?.intOrNull?.let { put("sampleRate", it) }
+                    trackKey?.let { put("trackKey", it) }
+                    opened["init_range"]?.let { put("initRange", it) }
+                    opened["media_ranges"]?.let { put("mediaRanges", it) }
+                    tags?.get("title")?.jsonPrimitive?.contentOrNull?.let { put("title", it) }
+                    tags?.get("artist")?.jsonPrimitive?.contentOrNull?.let { put("artist", it) }
+                    tags?.get("album")?.jsonPrimitive?.contentOrNull?.let { put("album", it) }
+                    parsed["metadata"]?.jsonObject?.get("artwork_candidates")
+                        ?.jsonArray?.firstOrNull()?.jsonPrimitive?.contentOrNull
+                        ?.let { put("artworkURL", it) }
+                })
             }
             throw IllegalStateException(lastErr ?: "All download attempts failed")
         } catch (e: Exception) {
@@ -477,8 +487,15 @@ object CyanDlAddon {
             return pack(prefix, suffix, expires, clientPubB64, saltB64, ivB64, ciphertext)
         }
 
-        /** Unpack and peel the 5 AES-GCM layers off `stream.resource`. */
-        fun openResource(resource: String): String {
+        /**
+         * Unpack `stream.resource` and peel its 5 AES-GCM layers, returning the
+         * decrypted descriptor: `{track_key, cdn_url, init_range, media_ranges}`.
+         *
+         * The per-layer AAD is not the request AAD but a *binding* digest over the
+         * request AAD, the resource header and the response with `stream.resource`
+         * removed, which is why the whole response object has to be passed in.
+         */
+        fun openResource(resource: String, response: JsonObject): JsonObject {
             val blob = b64UrlDecode(resource)
             if (blob.size < PREFIX_LEN + FIXED_LEN + 80 + 16) {
                 throw IllegalStateException("resource blob too small (${blob.size})")
@@ -503,59 +520,60 @@ object CyanDlAddon {
             if (parts[0]!![0].toInt() != 1) throw IllegalStateException("bad resource version")
             if (parts[2]!![0].toInt() != 4) throw IllegalStateException("bad resource peer key")
 
-            val peer = decodeEcPublicKey(parts[2]!!)
-            val salt = parts[3]!!
-            val iv   = parts[4]!!
-            val data = parts[5]!!
+            val peerRaw = parts[2]!!
+            val salt    = parts[3]!!
+            val iv      = parts[4]!!
+            val data    = parts[5]!!
+            val suffix  = parts[6]!!
 
+            // Rebuild the resource header exactly as the web client does, because
+            // it is hashed into the binding below.
+            var bits = 0L
+            for (i in 0 until 8) bits = (bits shl 8) or (parts[1]!![i].toLong() and 0xFF)
+            val expires = java.lang.Double.longBitsToDouble(bits)
+            val headerJson = "{\"v\":1,\"expires\":${jsNumber(expires)}," +
+                "\"publicKey\":${jsonStr(b64UrlEncode(peerRaw))}," +
+                "\"salt\":${jsonStr(b64UrlEncode(salt))}," +
+                "\"iv\":${jsonStr(b64UrlEncode(iv))}," +
+                "\"packet\":${jsonStr(b64UrlEncode(prefix + suffix))}}"
+
+            // `plain` is the response with stream.resource dropped, key order intact.
+            val plain = buildJsonObject {
+                for ((k, v) in response) {
+                    if (k == "stream" && v is JsonObject) {
+                        putJsonObject("stream") {
+                            for ((sk, sv) in v) if (sk != "resource") put(sk, sv)
+                        }
+                    } else {
+                        put(k, v)
+                    }
+                }
+            }
+
+            // binding = base64url(SHA-256(JSON.stringify([aadBase, header, undefined, plain])))
+            // The client calls binding() with three arguments while it declares four
+            // and reorders them, so the absent one lands third and serialises as null.
+            val bindingPayload = "[" + jsonStr(respAad) + "," + headerJson + ",null," +
+                wireJson.encodeToString(JsonObject.serializer(), plain) + "]"
+            val binding = b64UrlEncode(
+                MessageDigest.getInstance("SHA-256").digest(bindingPayload.toByteArray(Charsets.UTF_8))
+            )
+
+            val peer = decodeEcPublicKey(peerRaw)
             val keys = (0 until LAYERS).map {
                 deriveKey(peer, salt, "cyan-response-v1-layer-$it")
             }
 
-            // The layer application order isn't observable from the wire; AES-GCM
-            // authenticates each layer, so a wrong order simply fails. Try
-            // outermost-first, then innermost-first.
-            for (descending in listOf(true, false)) {
-                try {
-                    var buf = data
-                    val order = if (descending) (LAYERS - 1) downTo 0 else 0 until LAYERS
-                    for (i in order) {
-                        val c = Cipher.getInstance("AES/GCM/NoPadding")
-                        c.init(Cipher.DECRYPT_MODE, SecretKeySpec(keys[i], "AES"),
-                            GCMParameterSpec(128, iv.copyOfRange(i * 12, i * 12 + 12)))
-                        c.updateAAD(jsonArr(jsonStr(respAad), i.toString()).toByteArray(Charsets.UTF_8))
-                        buf = c.doFinal(buf)
-                    }
-                    return extractUrl(String(buf, Charsets.UTF_8))
-                } catch (e: Exception) {
-                    warn("[CyanDL] resource: ${if (descending) "descending" else "ascending"} " +
-                        "layer order failed: ${e.message}")
-                }
+            // Layers are peeled outermost first: 4, 3, 2, 1, 0.
+            var buf = data
+            for (i in (LAYERS - 1) downTo 0) {
+                val c = Cipher.getInstance("AES/GCM/NoPadding")
+                c.init(Cipher.DECRYPT_MODE, SecretKeySpec(keys[i], "AES"),
+                    GCMParameterSpec(128, iv.copyOfRange(i * 12, i * 12 + 12)))
+                c.updateAAD(jsonArr(jsonStr(binding), i.toString()).toByteArray(Charsets.UTF_8))
+                buf = c.doFinal(buf)
             }
-            throw IllegalStateException("Could not decrypt stream.resource in either layer order")
-        }
-
-        /** Pull the media URL out of the decrypted resource payload. */
-        private fun extractUrl(plain: String): String {
-            val trimmed = plain.trim().trimEnd('\u0000').trim()
-            if (trimmed.startsWith("http")) return trimmed.substringBefore('\n').trim()
-            return try {
-                findUrl(json.parseToJsonElement(trimmed))
-                    ?: throw IllegalStateException("no URL field in resource: ${trimmed.take(200)}")
-            } catch (e: SerializationException) {
-                throw IllegalStateException("resource not JSON/URL: ${trimmed.take(200)}")
-            }
-        }
-
-        private fun findUrl(el: JsonElement): String? = when (el) {
-            is JsonPrimitive -> el.contentOrNull?.takeIf { it.startsWith("http") }
-            is JsonArray     -> el.firstNotNullOfOrNull { findUrl(it) }
-            is JsonObject    -> {
-                val preferred = listOf("url", "uri", "location", "href", "cdn", "stream_url", "download_url")
-                preferred.firstNotNullOfOrNull { k ->
-                    el[k]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }
-                } ?: el.values.firstNotNullOfOrNull { findUrl(it) }
-            }
+            return json.parseToJsonElement(String(buf, Charsets.UTF_8)).jsonObject
         }
 
         /** ECDH(ourPriv, peer) → HKDF-SHA256(salt, info) → 32-byte AES key. */
@@ -667,6 +685,13 @@ object CyanDlAddon {
 
     /** Join pre-rendered JSON fragments into an array literal. */
     private fun jsonArr(vararg items: String): String = items.joinToString(",", "[", "]")
+
+    /** Render a double the way `JSON.stringify` would — integral values without a point. */
+    private fun jsNumber(d: Double): String =
+        if (d.isFinite() && d == Math.floor(d) && Math.abs(d) <= 9.007199254740992E15)
+            d.toLong().toString()
+        else
+            d.toString()
 
     // ── EC key encoding/decoding (uncompressed point format) ─────────────────
 
