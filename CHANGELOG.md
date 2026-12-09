@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.56
 
 - **Went back to the bridge as it was in 1.10.39: the CyanDL and Fantastic Eclipse music addons are removed.** This also removes everything that was added only for them: the bundled Node.js and FFmpeg, the Eclipse Addons settings card and the addon cache. The app is no longer arm64-only, and the minimum is Android 6 again (it was Android 7 for the Node.js runtime). Nothing else from 1.10.40 to 1.10.55 was changed, because those releases only touched the addons.
 
