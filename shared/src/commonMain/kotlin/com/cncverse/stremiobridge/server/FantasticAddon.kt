@@ -18,29 +18,35 @@ import kotlinx.serialization.json.*
 import java.io.File
 
 /**
- * Built-in Eclipse Music addon that serves decrypted lossless music from Apple Music
+ * Built-in Eclipse Music addon that serves lossless music from Apple Music
  * via Fantastic (music.1412520.xyz).
  *
- * Architecture:
+ * Architecture (native DRM — primary path):
  *   - Search & album detail: proxied through the Fantastic server's amp-api endpoints
- *   - Streaming: a Node.js sidecar (decrypt-server.mjs) handles the full DRM decrypt
- *     pipeline — fetches encrypted HLS segments from Apple CDN, decrypts them with
- *     hook.wasm (FairPlay) or media.wasm (Widevine), and remuxes to plain M4A via ffmpeg.
- *   - The Kotlin addon manages the Node.js process lifecycle and proxies decrypted audio.
+ *   - Streaming: returns the encrypted HLS stream URL from Apple CDN along with
+ *     DRM metadata (FairPlay profile + asset key URIs). Eclipse decrypts natively
+ *     using its built-in Apple FairPlay libraries — no Node.js, no WASM.
+ *   - The addon parses the HLS master/media playlists to extract the FairPlay key
+ *     URI (skd://…) and variant codec info, but never touches encrypted content.
+ *
+ * Architecture (legacy fallback):
+ *   - If the native DRM path fails (no master URL, no FairPlay key, etc.), falls back
+ *     to the Node.js sidecar (decrypt-server.mjs) which handles the full decrypt
+ *     pipeline with hook.wasm (FairPlay) / media.wasm (Widevine).
  *
  * Eclipse protocol:
  *   GET /fantastic/manifest.json        → addon manifest
  *   GET /fantastic/search?q=…           → {tracks, albums}
- *   GET /fantastic/stream/{id}          → {url, format, quality}  (url points to /fantastic/audio/{id}.m4a)
+ *   GET /fantastic/stream/{id}          → {url, manifest, drm, format, quality}
  *   GET /fantastic/album/{id}           → {id, title, artist, tracks}
- *   GET /fantastic/audio/{id}.m4a       → decrypted audio stream (proxied from Node.js decrypt server)
+ *   GET /fantastic/audio/{id}.m4a       → decrypted audio (legacy fallback only)
  */
 object FantasticAddon {
 
     // ── Constants ────────────────────────────────────────────────────────────
     private const val BASE_URL = "https://music.1412520.xyz"
     private const val ADDON_ID = "com.cncverse.fantastic"
-    private const val VERSION  = "1.1.0"
+    private const val VERSION  = "1.2.0"
     private const val DECRYPT_PORT = 17395
 
     @Volatile var storefront: String = "in"
@@ -103,7 +109,94 @@ object FantasticAddon {
         throw last ?: IllegalStateException("$label failed")
     }
 
-    // ── Node.js decrypt server lifecycle ─────────────────────────────────────
+    // ── HLS parsing (ported from decrypt-server.mjs) ──────────────────────────
+
+    private data class HlsVariant(
+        val uri: String,
+        val bandwidth: Int,
+        val codecs: String,
+        val audioGroup: String,
+    )
+
+    /** Parse HLS attributes from a tag value like `KEY=VALUE,KEY2="VALUE2"` */
+    private fun parseHlsAttributes(line: String): Map<String, String> {
+        val attrs = mutableMapOf<String, String>()
+        val regex = """([A-Z0-9-]+)=(?:"([^"]*)"|([^,]*))""".toRegex()
+        for (match in regex.findAll(line)) {
+            val key = match.groupValues[1]
+            val value = match.groupValues[2].ifEmpty { match.groupValues[3] }
+            attrs[key] = value
+        }
+        return attrs
+    }
+
+    /** Parse HLS master m3u8 to extract stream variants */
+    private fun parseMasterPlaylist(body: String): List<HlsVariant> {
+        val lines = body.lines()
+        val variants = mutableListOf<HlsVariant>()
+        for (i in lines.indices) {
+            val line = lines[i].trim()
+            if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                val attrs = parseHlsAttributes(line.removePrefix("#EXT-X-STREAM-INF:"))
+                val uri = lines.getOrNull(i + 1)?.trim()
+                if (uri != null && !uri.startsWith("#") && uri.isNotBlank()) {
+                    variants.add(HlsVariant(
+                        uri = uri,
+                        bandwidth = attrs["BANDWIDTH"]?.toIntOrNull() ?: 0,
+                        codecs = attrs["CODECS"] ?: "",
+                        audioGroup = attrs["AUDIO"] ?: "",
+                    ))
+                }
+            }
+        }
+        return variants
+    }
+
+    /**
+     * Extract a FairPlay key URI (`skd://…`) from an HLS playlist.
+     *
+     * Checks both `#EXT-X-SESSION-KEY` (master playlist) and `#EXT-X-KEY` (media
+     * playlist) tags. Apple FairPlay keys use the `skd://itunes.apple.com/…` scheme.
+     */
+    private fun extractFairPlayKeyUri(body: String): String? {
+        for (line in body.lines()) {
+            val trimmed = line.trim()
+            val tagValue = when {
+                trimmed.startsWith("#EXT-X-SESSION-KEY:") -> trimmed.removePrefix("#EXT-X-SESSION-KEY:")
+                trimmed.startsWith("#EXT-X-KEY:") -> trimmed.removePrefix("#EXT-X-KEY:")
+                else -> continue
+            }
+            val attrs = parseHlsAttributes(tagValue)
+            val uri = attrs["URI"]
+            // FairPlay uses skd:// URIs
+            if (uri != null && uri.startsWith("skd://")) return uri
+            // Also match by Apple's key delivery format identifier
+            val keyFormat = attrs["KEYFORMAT"] ?: ""
+            if (uri != null && keyFormat.contains("apple.streamingkeydelivery", ignoreCase = true)) return uri
+        }
+        return null
+    }
+
+    /** Pick the best variant — prefer ALAC/FLAC lossless, then highest bandwidth */
+    private fun pickBestVariant(variants: List<HlsVariant>): HlsVariant? {
+        if (variants.isEmpty()) return null
+        // Prefer lossless codecs
+        val lossless = variants.filter { v ->
+            v.codecs.contains("alac", ignoreCase = true) ||
+                v.codecs.contains("flac", ignoreCase = true)
+        }
+        if (lossless.isNotEmpty()) return lossless.maxByOrNull { it.bandwidth }
+        // Fall back to highest bandwidth
+        return variants.maxByOrNull { it.bandwidth }
+    }
+
+    /** Resolve a potentially relative URL against a base URL */
+    private fun resolveUrl(base: String, relative: String): String {
+        if (relative.startsWith("http://") || relative.startsWith("https://")) return relative
+        return java.net.URI(base).resolve(relative).toString()
+    }
+
+    // ── Node.js decrypt server lifecycle (legacy fallback) ──────────────────
 
     @Volatile private var decryptHandle: NodeHandle? = null
     @Volatile private var decryptDir: File? = null
@@ -281,7 +374,7 @@ object FantasticAddon {
             info("[Fantastic] search result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
-        // Stream metadata — returns URL pointing to the audio endpoint
+        // Stream metadata — returns encrypted HLS URL + DRM info (or legacy audio URL as fallback)
         get("/fantastic/stream/{id}") {
             val id = call.parameters["id"] ?: return@get call.respond(HttpStatusCode.BadRequest)
             info("[Fantastic] stream id=$id")
@@ -498,7 +591,7 @@ object FantasticAddon {
         }
     }
 
-    // ── Stream (returns URL to the decrypted audio endpoint) ─────────────────
+    // ── Stream (native DRM with legacy fallback) ─────────────────────────────
 
     /**
      * The base URL Eclipse should use to reach this bridge's audio endpoint.
@@ -515,59 +608,199 @@ object FantasticAddon {
             "http://$host:$port"
         }
 
+    /**
+     * Primary stream handler: resolves a track to its encrypted HLS stream with DRM
+     * metadata so Eclipse can decrypt natively, falling back to the Node.js sidecar.
+     */
     private suspend fun stream(rawId: String, call: ApplicationCall): String {
         val appleId = rawId.removePrefix("track:")
 
-        // Build the audio URL using the bridge's own base URL so Eclipse can reach it
-        val audioUrl = "${audioBaseUrl(call)}/fantastic/audio/track:$appleId.m4a"
-        info("[Fantastic] stream: audioUrl=$audioUrl")
+        // Try native DRM path first — returns encrypted HLS + FairPlay DRM info
+        // so Eclipse handles decryption with its built-in Apple libraries.
+        try {
+            val drmResult = resolveStreamDrm(appleId)
+            if (drmResult != null) {
+                info("[Fantastic] stream: returning native DRM response for $appleId")
+                return drmResult
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            warn("[Fantastic] stream: native DRM resolution failed for $appleId: ${e.message}")
+        }
 
-        // Also fetch song metadata from the catalog for display
-        val cc = storefront
-        val lang = language
-        return try {
-            info("[Fantastic] stream: fetching metadata GET $BASE_URL/amp/v1/catalog/$cc/songs/$appleId")
-            val resp = client.get("$BASE_URL/amp/v1/catalog/$cc/songs/$appleId") {
+        // Fallback: return URL to local Node.js decrypt server
+        info("[Fantastic] stream: falling back to local decrypt for $appleId")
+        return streamLegacy(appleId, call)
+    }
+
+    /**
+     * Resolve a track to its encrypted HLS stream with DRM metadata.
+     *
+     * Flow:
+     *  1. `GET /parse/song/{id}` → Apple CDN master m3u8 URL
+     *  2. Fetch master m3u8, parse variants (prefer ALAC lossless)
+     *  3. Extract FairPlay key URI (`skd://…`) from session-key or media playlist
+     *  4. Return `{url, manifest:"hls", drm:{nativeFairPlay:{profile, keys}}}` so Eclipse
+     *     handles the entire FairPlay license exchange + decryption natively.
+     *
+     * Returns null if the track can't be resolved to a native-DRM stream (no master URL,
+     * no FairPlay keys, etc.), signalling the caller to fall back to Node.js decryption.
+     */
+    private suspend fun resolveStreamDrm(appleId: String): String? {
+        // 1. Get the master m3u8 URL from Fantastic
+        info("[Fantastic] drm: GET $BASE_URL/parse/song/$appleId")
+        val (parseStatus, parseBody) = withRetry("parse-song") {
+            getText("$BASE_URL/parse/song/$appleId") {
+                header(HttpHeaders.UserAgent, UA)
+                header(HttpHeaders.Accept, "*/*")
+            }
+        }
+        if (!parseStatus.isSuccess()) {
+            warn("[Fantastic] drm: parse/song returned $parseStatus")
+            return null
+        }
+
+        val parseJson = json.parseToJsonElement(parseBody).jsonObject
+        val masterUrl = parseJson["data"]?.jsonObject
+            ?.get("masterUrl")?.jsonPrimitive?.contentOrNull
+        if (masterUrl.isNullOrBlank()) {
+            warn("[Fantastic] drm: no masterUrl in parse response. Keys: ${parseJson["data"]?.jsonObject?.keys}")
+            return null
+        }
+        info("[Fantastic] drm: masterUrl=${masterUrl.take(120)}…")
+
+        // 2. Fetch the master m3u8
+        val masterBody = withRetry("master-m3u8") {
+            client.get(masterUrl) {
+                header(HttpHeaders.UserAgent, UA)
+            }.bodyAsText()
+        }
+
+        // 3. Try to extract FairPlay key URI from master playlist (EXT-X-SESSION-KEY)
+        var fairPlayKeyUri = extractFairPlayKeyUri(masterBody)
+
+        // 4. Parse variants for codec info and best-variant selection
+        val variants = parseMasterPlaylist(masterBody)
+        val bestVariant = pickBestVariant(variants)
+        info("[Fantastic] drm: ${variants.size} variants, best=${bestVariant?.codecs} bw=${bestVariant?.bandwidth}")
+
+        // 5. If no session key in master, fetch the best variant's media playlist
+        if (fairPlayKeyUri == null && bestVariant != null) {
+            val variantUrl = resolveUrl(masterUrl, bestVariant.uri)
+            info("[Fantastic] drm: fetching media playlist for key URI")
+            val mediaBody = withRetry("media-m3u8") {
+                client.get(variantUrl) {
+                    header(HttpHeaders.UserAgent, UA)
+                }.bodyAsText()
+            }
+            fairPlayKeyUri = extractFairPlayKeyUri(mediaBody)
+        }
+
+        if (fairPlayKeyUri == null) {
+            warn("[Fantastic] drm: no FairPlay key URI found in playlists")
+            return null
+        }
+
+        info("[Fantastic] drm: FairPlay keyUri=$fairPlayKeyUri")
+
+        // 6. Fetch song metadata for display in the player UI
+        val metadata = fetchSongMetadata(appleId)
+
+        // 7. Build the EclipseAddonStreamResponse with native FairPlay DRM
+        val codec = when {
+            bestVariant?.codecs?.contains("alac", ignoreCase = true) == true -> "alac"
+            bestVariant?.codecs?.contains("flac", ignoreCase = true) == true -> "flac"
+            bestVariant?.codecs?.contains("mp4a", ignoreCase = true) == true -> "aac"
+            else -> "alac"
+        }
+        // Apple CDN URLs are time-limited; give Eclipse a 5-minute window
+        val expiresAt = System.currentTimeMillis() + 5 * 60 * 1000
+
+        return json.encodeToString(buildJsonObject {
+            put("url", masterUrl)
+            put("manifest", "hls")
+            put("format", codec)
+            put("codec", codec)
+            put("quality", if (codec == "aac") "high" else "lossless")
+            if (codec != "aac") {
+                put("sampleRate", 44100)
+                put("bitDepth", 16)
+            }
+            put("expiresAt", expiresAt)
+
+            // Native FairPlay DRM info — Eclipse handles key exchange via its built-in
+            // Apple libraries and gravity.eclipsemusic.app license server.
+            putJsonObject("drm") {
+                putJsonObject("nativeFairPlay") {
+                    put("profile", "apple-fps-alac-v1")
+                    putJsonArray("keys") {
+                        addJsonObject {
+                            put("pssh", "")  // Eclipse fetches init data from the HLS stream
+                            put("assetId", fairPlayKeyUri)
+                        }
+                    }
+                }
+            }
+
+            // Player-display metadata
+            metadata?.let { attrs ->
+                attrs.str("name").takeIf { it.isNotEmpty() }?.let { put("title", it) }
+                attrs.str("artistName").takeIf { it.isNotEmpty() }?.let { put("artist", it) }
+                attrs.str("albumName").takeIf { it.isNotEmpty() }?.let { put("album", it) }
+                attrs["durationInMillis"]?.jsonPrimitive?.longOrNull?.let { put("duration", it) }
+                artworkUrl(attrs)?.let { put("artworkURL", it) }
+            }
+        })
+    }
+
+    /** Fetch song metadata from the Apple Music catalog API. Returns attributes, or null. */
+    private suspend fun fetchSongMetadata(appleId: String): JsonObject? =
+        try {
+            val resp = client.get("$BASE_URL/amp/v1/catalog/$storefront/songs/$appleId") {
                 parameter("include", "albums,artists")
-                parameter("l", lang)
+                parameter("l", language)
                 header(HttpHeaders.UserAgent, UA)
                 header(HttpHeaders.Referrer, "$BASE_URL/")
                 header(HttpHeaders.Origin, BASE_URL)
                 header(HttpHeaders.Accept, "*/*")
             }
-            val body = resp.bodyAsText()
-            info("[Fantastic] stream metadata response status=${resp.status} body=${body.take(300)}")
-            val parsed = json.parseToJsonElement(body).jsonObject
-            val song = parsed["data"]?.jsonArray?.firstOrNull()?.jsonObject
-            val attrs = song?.get("attributes")?.jsonObject
+            json.parseToJsonElement(resp.bodyAsText()).jsonObject["data"]
+                ?.jsonArray?.firstOrNull()?.jsonObject
+                ?.get("attributes")?.jsonObject
+        } catch (e: Exception) {
+            warn("[Fantastic] metadata fetch failed for $appleId: ${e.message}")
+            null
+        }
 
-            json.encodeToString(buildJsonObject {
-                put("url", audioUrl)
-                put("format", "m4a")
-                put("quality", "lossless")
-                put("mimeType", "audio/mp4")
-                // Include metadata for the player
-                attrs?.str("name")?.takeIf { it.isNotEmpty() }?.let { put("title", it) }
-                attrs?.str("artistName")?.takeIf { it.isNotEmpty() }?.let { put("artist", it) }
-                attrs?.str("albumName")?.takeIf { it.isNotEmpty() }?.let { put("album", it) }
-                attrs?.get("durationInMillis")?.jsonPrimitive?.longOrNull?.let { put("duration", it) }
+    /**
+     * Legacy stream path: returns a URL to the local Node.js decrypt server endpoint.
+     * Used as fallback when native DRM resolution fails.
+     */
+    private suspend fun streamLegacy(appleId: String, call: ApplicationCall): String {
+        val audioUrl = "${audioBaseUrl(call)}/fantastic/audio/track:$appleId.m4a"
+        info("[Fantastic] stream-legacy: audioUrl=$audioUrl")
+
+        val metadata = fetchSongMetadata(appleId)
+
+        return json.encodeToString(buildJsonObject {
+            put("url", audioUrl)
+            put("format", "m4a")
+            put("quality", "lossless")
+            put("mimeType", "audio/mp4")
+            metadata?.let { attrs ->
+                attrs.str("name").takeIf { it.isNotEmpty() }?.let { put("title", it) }
+                attrs.str("artistName").takeIf { it.isNotEmpty() }?.let { put("artist", it) }
+                attrs.str("albumName").takeIf { it.isNotEmpty() }?.let { put("album", it) }
+                attrs["durationInMillis"]?.jsonPrimitive?.longOrNull?.let { put("duration", it) }
                 artworkUrl(attrs)?.let { put("artworkURL", it) }
-                attrs?.get("audioTraits")?.jsonArray?.let { traits ->
+                attrs["audioTraits"]?.jsonArray?.let { traits ->
                     putJsonArray("audioTraits") {
                         traits.forEach { add(it.jsonPrimitive.content) }
                     }
                 }
-            })
-        } catch (e: Exception) {
-            warn("[Fantastic] stream metadata fetch failed (audio still available): ${e.message}")
-            // Even if metadata fetch fails, we can still serve audio
-            json.encodeToString(buildJsonObject {
-                put("url", audioUrl)
-                put("format", "m4a")
-                put("quality", "lossless")
-                put("mimeType", "audio/mp4")
-            })
-        }
+            }
+        })
     }
 
     // ── Audio serving (proxy from Node.js decrypt server) ────────────────────
