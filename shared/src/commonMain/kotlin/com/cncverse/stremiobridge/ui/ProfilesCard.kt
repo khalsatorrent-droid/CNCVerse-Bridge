@@ -224,48 +224,6 @@ fun MusicCard() {
     }
 }
 
-/** Eclipse addons (CyanDL, Fantastic) with their manifest URLs and copy buttons. */
-@Composable
-fun EclipseAddonsCard() {
-    val status by ServerState.status.collectAsState()
-    val tunnel by ServerState.activeTunnelUrl.collectAsState()
-    val clipboard = LocalClipboardManager.current
-    var copied by remember { mutableStateOf<String?>(null) }
-    val running = status as? ServerStatus.Running
-    val publicBase = tunnel?.takeIf { it.isNotBlank() } ?: TunnelSettings.publicUrl
-    val localBase = running?.let { "http://${it.ipAddress}:${it.port}" }
-
-    data class Addon(val name: String, val path: String)
-    val addons = listOf(
-        Addon("CyanDL", "/cyan/manifest.json"),
-        Addon("Fantastic", "/fantastic/manifest.json"),
-    )
-
-    AmoledCard(Modifier.fillMaxWidth()) {
-        SectionTitle("Eclipse Addons", "Copy the manifest URL to add CyanDL or Fantastic as an addon in Eclipse.")
-        addons.forEach { addon ->
-            Text(addon.name, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(top = 8.dp))
-            val links = buildList {
-                publicBase?.let { add("Internet" to "$it${addon.path}") }
-                localBase?.let { add("This network" to "$it${addon.path}") }
-            }
-            links.forEach { (label, url) ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) {
-                        Text(label, color = TextMuted, fontSize = 10.sp)
-                        Text(url, color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    TextButton(onClick = { clipboard.setText(AnnotatedString(url)); copied = url }) {
-                        Text(if (copied == url) "Copied" else "Copy", color = Violet400, fontSize = 12.sp)
-                    }
-                }
-            }
-            if (links.isEmpty()) Text("Start the server to get the link", color = TextMuted, fontSize = 11.sp)
-        }
-    }
-}
-
 /** Which music extension is trusted most, and the sound wanted. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

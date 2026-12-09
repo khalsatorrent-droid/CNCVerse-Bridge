@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Went back to the bridge as it was in 1.10.39: the CyanDL and Fantastic Eclipse music addons are removed.** This also removes everything that was added only for them: the bundled Node.js and FFmpeg, the Eclipse Addons settings card and the addon cache. The app is no longer arm64-only, and the minimum is Android 6 again (it was Android 7 for the Node.js runtime). Nothing else from 1.10.40 to 1.10.55 was changed, because those releases only touched the addons.
+
 ## 1.10.52
 
 - **Fixed Fantastic playback: the embedded Node.js runtime never actually started.** The node-bridge API was being called by reflection, and every lookup was wrong — `getInstance` was fetched as a static method when Kotlin routes that call through the companion object, `NodeRuntimeOptions` was built from an arbitrary `constructors.first()`, and `start` was looked up without the `Continuation` parameter a suspend function carries. Each failure was swallowed and fell through to a system `node` binary, which does not exist on Android, so playback died with "Cannot run program node: error=2" and the real cause never surfaced. These are now direct, compile-checked calls.

@@ -528,7 +528,6 @@ object StremioServer {
         stopPeriodicRefreshJob()
         com.cncverse.stremiobridge.tunnel.CloudflaredManager.stopTunnel()
         com.cncverse.stremiobridge.cache.StreamCacheManager.shutdown()
-        FantasticAddon.shutdown()
         MediaServer.shutdown()
         engine?.stop(0, 500)
         engine = null
@@ -797,10 +796,6 @@ object StremioServer {
     private fun Application.setupRoutes() {
         setupMpdProxyRoutes()
         routing {
-            // Built-in cyan-dl Eclipse music addon (separate from any other Eclipse addon)
-            with(CyanDlAddon) { cyanDlRoutes() }
-            // Built-in Fantastic (Apple Music) Eclipse music addon
-            with(FantasticAddon) { fantasticRoutes() }
             // The website version (off unless switched on in the app): /home and /web/...
             with(WebSite) { webRoutes() }
             // Configuration lives in the app; the root just says the addon is up

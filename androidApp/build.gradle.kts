@@ -39,19 +39,10 @@ android {
 
     defaultConfig {
         applicationId = "com.cncverse.stremiobridge"
-        minSdk = 24  // node-bridge requires API 24+ (Android 7.0)
+        minSdk = 23
         targetSdk = 35
         versionCode = versionProps.getProperty("android.versionCode", "1").toInt()
         versionName = versionProps.getProperty("android.versionName", "0.0.22")
-
-        // arm64-v8a only. node-runtime ships libnode.so for arm64-v8a alone, so the
-        // embedded Node.js runtime cannot work on any other ABI — and ffmpeg-kit ships
-        // ~40MB of native libs per ABI. Without this filter the APK carried armeabi-v7a,
-        // x86 and x86_64 ffmpeg builds that could never be paired with a working Node
-        // runtime, tripling packaging work and APK size for nothing.
-        ndk {
-            abiFilters += "arm64-v8a"
-        }
     }
 
     // Release signing: CI passes the keystore through environment variables (GitHub
@@ -88,9 +79,6 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging = true
-            // node-runtime and ffmpeg-kit both bundle libc++_shared.so — pick first.
-            // Only arm64-v8a is packaged (see defaultConfig.ndk.abiFilters).
-            pickFirsts += "lib/arm64-v8a/libc++_shared.so"
         }
         resources.excludes += setOf(
             "META-INF/INDEX.LIST",
