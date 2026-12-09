@@ -59,6 +59,50 @@ object FantasticAddon {
         }
     }
 
+    // ── Robust HTTP reads ────────────────────────────────────────────────────
+
+    /**
+     * Reads a response body as text while streaming it, bypassing Ktor's strict
+     * Content-Length validation.
+     *
+     * The upstream sits behind Cloudflare, which sometimes reports a Content-Length that
+     * doesn't match the bytes actually delivered (seen in logs as
+     * "Content-Length mismatch: expected 150539 bytes, but received 65018 bytes"). That
+     * makes `bodyAsText()` throw and kills the whole search. Draining the channel
+     * ourselves tolerates a short read and returns whatever arrived.
+     */
+    private suspend fun getText(
+        url: String,
+        block: HttpRequestBuilder.() -> Unit,
+    ): Pair<HttpStatusCode, String> =
+        client.prepareGet(url, block).execute { resp ->
+            val channel = resp.bodyAsChannel()
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            while (!channel.isClosedForRead) {
+                val read = channel.readAvailable(buf)
+                if (read > 0) out.write(buf, 0, read)
+            }
+            resp.status to out.toByteArray().toString(Charsets.UTF_8)
+        }
+
+    /** Retries [block] on transient upstream failures, backing off between attempts. */
+    private suspend fun <T> withRetry(label: String, attempts: Int = 3, block: suspend () -> T): T {
+        var last: Throwable? = null
+        for (i in 0 until attempts) {
+            try {
+                return block()
+            } catch (e: CancellationException) {
+                throw e  // never swallow cancellation
+            } catch (e: Throwable) {
+                last = e
+                warn("[Fantastic] $label attempt ${i + 1}/$attempts failed: ${e.message}")
+                if (i < attempts - 1) delay(300L * (i + 1))
+            }
+        }
+        throw last ?: IllegalStateException("$label failed")
+    }
+
     // ── Node.js decrypt server lifecycle ─────────────────────────────────────
 
     @Volatile private var decryptHandle: NodeHandle? = null
@@ -190,7 +234,9 @@ object FantasticAddon {
                 return@get
             }
             info("[Fantastic] search q='$q' storefront=$storefront lang=$language")
-            val result = search(q)
+            // Eclipse repeats the same search several times per user action — serve repeats
+            // from cache so the upstream only sees one request.
+            val result = SearchCache.get("fantastic:$storefront:$language:$q") { search(q) }
             info("[Fantastic] search result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }
@@ -285,21 +331,22 @@ object FantasticAddon {
         val lang = language
         return try {
             info("[Fantastic] search: GET $BASE_URL/amp/v1/catalog/$cc/search?term=$query&l=$lang")
-            val resp = client.get("$BASE_URL/amp/v1/catalog/$cc/search") {
-                parameter("term", query)
-                parameter("l", lang)
-                parameter("types", "songs,albums,music-videos,playlists,artists")
-                parameter("limit", "25")
-                parameter("platform", "web")
-                parameter("with", "serverBubbles")
-                parameter("omit[resource]", "autos")
-                header(HttpHeaders.UserAgent, UA)
-                header(HttpHeaders.Referrer, "$BASE_URL/")
-                header(HttpHeaders.Origin, BASE_URL)
-                header(HttpHeaders.Accept, "*/*")
+            val (status, body) = withRetry("search") {
+                getText("$BASE_URL/amp/v1/catalog/$cc/search") {
+                    parameter("term", query)
+                    parameter("l", lang)
+                    parameter("types", "songs,albums,music-videos,playlists,artists")
+                    parameter("limit", "25")
+                    parameter("platform", "web")
+                    parameter("with", "serverBubbles")
+                    parameter("omit[resource]", "autos")
+                    header(HttpHeaders.UserAgent, UA)
+                    header(HttpHeaders.Referrer, "$BASE_URL/")
+                    header(HttpHeaders.Origin, BASE_URL)
+                    header(HttpHeaders.Accept, "*/*")
+                }
             }
-            val body = resp.bodyAsText()
-            info("[Fantastic] search response status=${resp.status} body=${body.take(300)}")
+            info("[Fantastic] search response status=$status body=${body.take(300)}")
             val parsed = json.parseToJsonElement(body).jsonObject
             val results = parsed["results"]?.jsonObject
             if (results == null) {

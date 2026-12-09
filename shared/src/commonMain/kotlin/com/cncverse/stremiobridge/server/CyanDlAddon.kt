@@ -82,7 +82,9 @@ object CyanDlAddon {
                 return@get
             }
             info("[CyanDL] search q='$q' region=$region")
-            val result = search(q)
+            // Eclipse repeats the same search several times per user action — serve repeats
+            // from cache so the upstream only sees one request.
+            val result = SearchCache.get("cyan:$region:$q") { search(q) }
             info("[CyanDL] search result: ${result.take(200)}…")
             call.respondText(result, ContentType.Application.Json)
         }

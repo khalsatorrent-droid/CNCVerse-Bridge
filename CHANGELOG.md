@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.10.50
+
+- **Fixed Fantastic search failing with "Content-Length mismatch"** — the upstream CDN sometimes reports a body length that doesn't match the bytes it delivers, which made Ktor throw and wiped out the whole search result. Search responses are now streamed and read tolerantly, and transient failures retry up to 3 times with backoff.
+- **Search results are now cached for 5 minutes, with duplicate requests coalesced** — Eclipse fires the same search 3–5 times for a single user action, and every repeat used to hit the upstream API again. That extra load was what got responses throttled and truncated upstream. Repeats are now served from memory, so searches are faster and the upstream sees one request instead of five. Applies to both CyanDL and Fantastic; failed lookups are never cached.
+
 ## 1.10.49
 
 - **Bundled Node.js and FFmpeg into Android APK** — the Fantastic addon no longer requires external Node.js or FFmpeg installations. On Android, the Node.js runtime (arm64) and FFmpeg are embedded in the app via `node-bridge` and `ffmpeg-kit`. Desktop continues to use system-installed Node.js and FFmpeg. Added `NodeRunner` and `FfmpegRunner` platform abstractions for the lifecycle.
