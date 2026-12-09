@@ -39,7 +39,7 @@ android {
 
     defaultConfig {
         applicationId = "com.cncverse.stremiobridge"
-        minSdk = 23
+        minSdk = 24  // node-bridge requires API 24+ (Android 7.0)
         targetSdk = 35
         versionCode = versionProps.getProperty("android.versionCode", "1").toInt()
         versionName = versionProps.getProperty("android.versionName", "0.0.22")
