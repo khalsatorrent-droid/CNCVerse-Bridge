@@ -154,12 +154,10 @@ object CyanDlAddon {
             val resp = client.get(API_URL) {
                 parameter("region", reg)
                 parameter("search", query)
+                header("x-cyan-request", "1")
                 header(HttpHeaders.UserAgent, "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Safari/537.36")
-                header(HttpHeaders.Referrer, BASE_URL)
-                header("Sec-Fetch-Dest", "empty")
-                header("Sec-Fetch-Mode", "cors")
-                header("Sec-Fetch-Site", "same-origin")
-                header(HttpHeaders.Accept, "application/json, text/plain, */*")
+                header(HttpHeaders.Referrer, "$BASE_URL/")
+                header(HttpHeaders.Accept, "*/*")
                 header(HttpHeaders.Origin, BASE_URL)
             }
             val body = resp.bodyAsText()
@@ -365,12 +363,11 @@ object CyanDlAddon {
 
             val resp = client.post(API_URL) {
                 contentType(ContentType.Application.Json)
+                header("x-cyan-request", "1")
                 header(HttpHeaders.UserAgent, "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Safari/537.36")
-                header(HttpHeaders.Referrer, BASE_URL)
+                header(HttpHeaders.Referrer, "$BASE_URL/")
                 header(HttpHeaders.Origin, BASE_URL)
-                header("Sec-Fetch-Dest", "empty")
-                header("Sec-Fetch-Mode", "cors")
-                header("Sec-Fetch-Site", "same-origin")
+                header(HttpHeaders.Accept, "*/*")
                 setBody(body)
             }
 
@@ -421,12 +418,11 @@ object CyanDlAddon {
 
             val resp = client.post(API_URL) {
                 contentType(ContentType.Application.Json)
+                header("x-cyan-request", "1")
                 header(HttpHeaders.UserAgent, "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Safari/537.36")
-                header(HttpHeaders.Referrer, BASE_URL)
+                header(HttpHeaders.Referrer, "$BASE_URL/")
                 header(HttpHeaders.Origin, BASE_URL)
-                header("Sec-Fetch-Dest", "empty")
-                header("Sec-Fetch-Mode", "cors")
-                header("Sec-Fetch-Site", "same-origin")
+                header(HttpHeaders.Accept, "*/*")
                 setBody(reqBody)
             }
 
