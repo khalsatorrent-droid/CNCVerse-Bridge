@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.10.48
+
+- **Fixed CyanDL addon returning 403 on all requests** — added the required `x-cyan-request: 1` header to all API calls (search, crypto handshake, encrypted stream/album). Also cleaned up request headers to match what the site actually sends.
+
 ## 1.10.46
 
 - **CyanDL & Fantastic debug logging** — added detailed logs (`[CyanDL]` / `[Fantastic]` prefixed) to all addon endpoints (manifest, search, stream, album, audio) and to the ECDH crypto handshake and Node.js decrypt server lifecycle, to help diagnose addon issues.
