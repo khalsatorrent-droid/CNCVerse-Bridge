@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.10.49
+
+- **Bundled Node.js and FFmpeg into Android APK** — the Fantastic addon no longer requires external Node.js or FFmpeg installations. On Android, the Node.js runtime (arm64) and FFmpeg are embedded in the app via `node-bridge` and `ffmpeg-kit`. Desktop continues to use system-installed Node.js and FFmpeg. Added `NodeRunner` and `FfmpegRunner` platform abstractions for the lifecycle.
+
 ## 1.10.48
 
 - **Fixed CyanDL addon returning 403 on all requests** — added the required `x-cyan-request: 1` header to all API calls (search, crypto handshake, encrypted stream/album). Also cleaned up request headers to match what the site actually sends.

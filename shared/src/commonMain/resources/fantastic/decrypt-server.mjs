@@ -34,6 +34,7 @@ const PORT = parseInt(arg('port', '17395'), 10);
 const SERVER = arg('server', 'https://music.1412520.xyz').replace(/\/+$/, '');
 const CACHE_DIR = arg('cache', join(__dirname, '.fantastic-cache'));
 const MAX_CACHE = parseInt(arg('max-cache', '50'), 10); // max cached songs
+const FFMPEG_BIN = arg('ffmpeg', 'ffmpeg'); // path to ffmpeg binary (bundled on Android)
 
 // ── WASM loading ──────────────────────────────────────────────────────────
 let hookWasm = null;   // hook.wasm exports (FairPlay decrypt)
@@ -477,7 +478,7 @@ async function decryptSong(adamId, quality = 'best', onProgress) {
     // 8. Remux with ffmpeg (fMP4 → regular MP4/M4A)
     onProgress?.('Remuxing with ffmpeg...');
     try {
-      await execFileAsync('ffmpeg', [
+      await execFileAsync(FFMPEG_BIN, [
         '-y', '-i', fmp4Path, '-c', 'copy', '-movflags', '+faststart', outputPath,
       ], { timeout: 60_000 });
     } catch (e) {

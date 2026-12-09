@@ -15,9 +15,7 @@ import io.ktor.server.routing.*
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
-import java.io.BufferedReader
 import java.io.File
-import java.io.InputStreamReader
 
 /**
  * Built-in Eclipse Music addon that serves decrypted lossless music from Apple Music
@@ -63,20 +61,26 @@ object FantasticAddon {
 
     // ── Node.js decrypt server lifecycle ─────────────────────────────────────
 
-    @Volatile private var decryptProcess: Process? = null
+    @Volatile private var decryptHandle: NodeHandle? = null
     @Volatile private var decryptDir: File? = null
     @Volatile private var decryptReady = false
     private val decryptLock = Any()
 
     /**
      * Extracts decrypt-server.mjs + WASM files from resources to a temp directory,
-     * then starts the Node.js decrypt server process.
+     * then starts the Node.js decrypt server via NodeRunner (embedded on Android,
+     * system node on desktop).
      */
     private fun ensureDecryptServer() {
-        if (decryptReady && decryptProcess?.isAlive == true) return
+        if (decryptReady && decryptHandle?.isAlive == true) return
         synchronized(decryptLock) {
-            if (decryptReady && decryptProcess?.isAlive == true) return
+            if (decryptReady && decryptHandle?.isAlive == true) return
             info("[Fantastic] decrypt server not running, starting…")
+
+            if (!NodeRunner.isAvailable()) {
+                error("[Fantastic] Node.js runtime is not available")
+                throw IllegalStateException("Node.js runtime is not available. On Android it should be bundled; on desktop make sure Node.js is installed.")
+            }
 
             // Extract resources to temp dir
             val dir = decryptDir ?: run {
@@ -103,76 +107,66 @@ object FantasticAddon {
             val cacheDir = File(dir, "cache")
             cacheDir.mkdirs()
 
-            // Kill old process if any
-            decryptProcess?.let { p ->
-                try { p.destroyForcibly(); p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
-            }
+            // Stop old handle if any
+            decryptHandle?.stop()
 
-            // Start Node.js decrypt server
-            info("[Fantastic] starting node process: node ${File(dir, "decrypt-server.mjs").absolutePath} --port $DECRYPT_PORT --server $BASE_URL")
-            val pb = ProcessBuilder(
-                "node", File(dir, "decrypt-server.mjs").absolutePath,
+            // Provide ffmpeg path for the Node.js script (Android: bundled via ffmpeg-kit, Desktop: system)
+            val ffmpegPath = FfmpegRunner.ffmpegPath()
+
+            // Start Node.js decrypt server via NodeRunner
+            val scriptFile = File(dir, "decrypt-server.mjs")
+            val args = mutableListOf(
                 "--port", DECRYPT_PORT.toString(),
                 "--server", BASE_URL,
                 "--cache", cacheDir.absolutePath,
                 "--max-cache", "50"
             )
-            pb.directory(dir)
-            pb.redirectErrorStream(true)
-
-            val process = try {
-                pb.start()
-            } catch (e: Exception) {
-                error("[Fantastic] failed to start node process: ${e.message}. Is Node.js installed?")
-                throw IllegalStateException("Failed to start Node.js: ${e.message}. Make sure Node.js is installed.", e)
+            if (ffmpegPath != null) {
+                args += listOf("--ffmpeg", ffmpegPath)
             }
-            decryptProcess = process
-            info("[Fantastic] node process started")
 
-            // Read output in background, wait for readiness
-            val reader = BufferedReader(InputStreamReader(process.inputStream))
+            info("[Fantastic] starting node via NodeRunner: ${scriptFile.absolutePath} ${args.joinToString(" ")}")
+
+            val handle = try {
+                NodeRunner.start(scriptFile, args, dir) { line ->
+                    println("[Fantastic] $line")
+                    if (line.contains("listening on")) {
+                        decryptReady = true
+                    }
+                }
+            } catch (e: Exception) {
+                error("[Fantastic] failed to start node: ${e.message}")
+                throw IllegalStateException("Failed to start Node.js: ${e.message}", e)
+            }
+            decryptHandle = handle
+            info("[Fantastic] node process started via NodeRunner")
+
+            // Wait for server to become ready
             val startTime = System.currentTimeMillis()
             val timeout = 30_000L  // 30 seconds to load WASM and start
 
-            Thread({
-                try {
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        println("[Fantastic] $line")
-                        if (line?.contains("listening on") == true) {
-                            decryptReady = true
-                        }
-                    }
-                } catch (_: Exception) {}
-                decryptReady = false
-            }, "fantastic-decrypt-reader").apply { isDaemon = true; start() }
-
-            // Wait for server to become ready
             while (!decryptReady && System.currentTimeMillis() - startTime < timeout) {
-                if (!process.isAlive) {
-                    error("[Fantastic] decrypt server process died with exit code ${process.exitValue()}")
-                    throw IllegalStateException("Decrypt server exited with code ${process.exitValue()}")
+                if (!handle.isAlive) {
+                    error("[Fantastic] decrypt server process died")
+                    throw IllegalStateException("Decrypt server exited unexpectedly")
                 }
                 Thread.sleep(200)
             }
             if (!decryptReady) {
                 error("[Fantastic] decrypt server timed out after ${timeout / 1000}s")
-                process.destroyForcibly()
+                handle.stop()
                 throw IllegalStateException("Decrypt server failed to start within ${timeout / 1000}s")
             }
 
             info("[Fantastic] decrypt server ready on port $DECRYPT_PORT")
-            // Verify health endpoint
             Thread.sleep(500)  // give the HTTP server a moment
         }
     }
 
     /** Stops the decrypt server on shutdown. Called from bridge lifecycle. */
     fun shutdown() {
-        decryptProcess?.let { p ->
-            try { p.destroyForcibly(); p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Exception) {}
-        }
-        decryptProcess = null
+        decryptHandle?.stop()
+        decryptHandle = null
         decryptReady = false
     }
 
