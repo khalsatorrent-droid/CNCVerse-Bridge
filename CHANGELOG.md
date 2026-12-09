@@ -2,6 +2,7 @@
 
 ## 1.10.50
 
+- **The APK is now arm64-v8a only, and much smaller.** The embedded Node.js runtime (`libnode.so`) only exists for arm64-v8a, so the bundled ffmpeg builds for armeabi-v7a, x86 and x86_64 — around 40MB each — could never be paired with a working Node runtime. They are no longer packaged. Note this means the APK will not install on 32-bit ARM or x86 devices.
 - **Fixed Fantastic search failing with "Content-Length mismatch"** — the upstream CDN sometimes reports a body length that doesn't match the bytes it delivers, which made Ktor throw and wiped out the whole search result. Search responses are now streamed and read tolerantly, and transient failures retry up to 3 times with backoff.
 - **Search results are now cached for 5 minutes, with duplicate requests coalesced** — Eclipse fires the same search 3–5 times for a single user action, and every repeat used to hit the upstream API again. That extra load was what got responses throttled and truncated upstream. Repeats are now served from memory, so searches are faster and the upstream sees one request instead of five. Applies to both CyanDL and Fantastic; failed lookups are never cached.
 
