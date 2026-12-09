@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.10.52
+
+- **Fixed Fantastic playback: the embedded Node.js runtime never actually started.** The node-bridge API was being called by reflection, and every lookup was wrong — `getInstance` was fetched as a static method when Kotlin routes that call through the companion object, `NodeRuntimeOptions` was built from an arbitrary `constructors.first()`, and `start` was looked up without the `Continuation` parameter a suspend function carries. Each failure was swallowed and fell through to a system `node` binary, which does not exist on Android, so playback died with "Cannot run program node: error=2" and the real cause never surfaced. These are now direct, compile-checked calls.
+- **Fixed FFmpeg reporting a binary that does not exist.** ffmpeg-kit runs FFmpeg in-process through a Java API and ships no standalone executable, so `FFmpegKitConfig.getFFmpegPath()` does not exist and the code was falling back to the literal string `"ffmpeg"`. The log claimed `ffmpeg (available)` on a device with no runnable ffmpeg at all. The decrypt server is now told to skip remuxing and serve fMP4 directly, which players handle.
+- **The JS payload now lives in `filesDir` instead of `cacheDir`**, which is where node-bridge resolves its entry script from, and which the OS cannot evict from underneath a running process.
+- **A failed decrypt startup now fails fast with its original cause.** `node::Start` is one-shot per process, so retrying cannot succeed; one earlier session logged 35 identical failed start attempts for a single track.
+
 ## 1.10.51
 
 - **The decrypt pipeline now logs to the bridge log.** Output from the Node.js decrypt server was being written with `println()`, which only reaches stdout/logcat — so the entire decrypt path left no trace in the logs you can export from the app. It now goes through the normal logger, with error lines flagged as errors. Also added: which Node and FFmpeg runtimes actually resolved (embedded vs system, and the ffmpeg binary path), cache hit/miss and timing per track, bytes streamed and throughput per request, a warning when a stream ends early, full stack traces on decrypt failure, and ffmpeg's stderr when a remux fails.

@@ -15,14 +15,16 @@ actual object FfmpegRunner {
         return trySystemFfmpeg(args)
     }
 
-    actual fun isAvailable(): Boolean {
-        if (isFfmpegKitAvailable()) return true
-        return try {
-            val p = ProcessBuilder("ffmpeg", "-version").start()
-            p.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)
-            p.exitValue() == 0
-        } catch (_: Exception) { false }
-    }
+    /**
+     * Whether [execute] can run ffmpeg at all. True when ffmpeg-kit is bundled, which is
+     * the normal case on Android.
+     *
+     * This is a different question from [ffmpegPath], which asks for an executable another
+     * process could invoke and is always null here. The two used to be conflated, so the
+     * log reported "ffmpeg=ffmpeg (available)" on a device that had no runnable ffmpeg
+     * binary whatsoever.
+     */
+    actual fun isAvailable(): Boolean = isFfmpegKitAvailable()
 
     private fun isFfmpegKitAvailable(): Boolean {
         return try {
@@ -51,25 +53,19 @@ actual object FfmpegRunner {
         }
     }
 
-    actual fun ffmpegPath(): String? {
-        // ffmpeg-kit bundles the ffmpeg binary in the app's native lib dir
-        if (isFfmpegKitAvailable()) {
-            try {
-                // FFmpegKitConfig.getFFmpegPath() returns the bundled binary path
-                val configClass = Class.forName("com.arthenica.ffmpegkit.FFmpegKitConfig")
-                val getPath = configClass.getMethod("getFFmpegPath")
-                val path = getPath.invoke(null) as? String
-                if (path != null) {
-                    info("[FfmpegRunner] ffmpeg binary path: $path")
-                    return path
-                }
-            } catch (e: Exception) {
-                error("[FfmpegRunner] failed to get ffmpeg path from ffmpeg-kit: ${e.message}")
-            }
-        }
-        // Fall back to system ffmpeg
-        return if (isAvailable()) "ffmpeg" else null
-    }
+    /**
+     * Always null on Android.
+     *
+     * ffmpeg-kit is a JNI wrapper: it compiles FFmpeg as a shared library and runs it
+     * in-process through a Java API. It does **not** ship a standalone `ffmpeg`
+     * executable, so there is no path for another process to exec — which is why the
+     * previous attempt at `FFmpegKitConfig.getFFmpegPath()` threw NoSuchMethodException.
+     * Android has no system ffmpeg either, so claiming "ffmpeg" here just handed the
+     * decrypt server a command that fails with ENOENT.
+     *
+     * Remuxing on Android therefore has to go through [execute], not through a path.
+     */
+    actual fun ffmpegPath(): String? = null
 
     private fun trySystemFfmpeg(args: Array<out String>): Boolean {
         return try {

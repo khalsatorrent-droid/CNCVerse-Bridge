@@ -39,6 +39,9 @@ actual object NodeRunner {
             p.exitValue() == 0
         } catch (_: Exception) { false }
     }
+
+    actual fun payloadDir(): File =
+        File(System.getProperty("java.io.tmpdir"), "fantastic-decrypt").apply { mkdirs() }
 }
 
 actual class NodeHandle(private val process: Process) {

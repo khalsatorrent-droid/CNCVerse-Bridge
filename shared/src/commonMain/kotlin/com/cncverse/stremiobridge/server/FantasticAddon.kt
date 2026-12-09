@@ -108,30 +108,46 @@ object FantasticAddon {
     @Volatile private var decryptHandle: NodeHandle? = null
     @Volatile private var decryptDir: File? = null
     @Volatile private var decryptReady = false
+
+    /**
+     * Why startup failed, once it has failed unrecoverably.
+     *
+     * On Android the embedded runtime gets one attempt per process (node::Start is
+     * one-shot), so retrying is pointless. Remembering the reason lets every later request
+     * fail fast with the original cause instead of repeating the whole extract-and-start
+     * dance — a single session previously logged 35 identical failed attempts.
+     */
+    @Volatile private var decryptFatalError: String? = null
     private val decryptLock = Any()
 
     /**
-     * Extracts decrypt-server.mjs + WASM files from resources to a temp directory,
+     * Extracts decrypt-server.mjs + WASM files into the platform's payload directory,
      * then starts the Node.js decrypt server via NodeRunner (embedded on Android,
      * system node on desktop).
      */
     private fun ensureDecryptServer() {
         if (decryptReady && decryptHandle?.isAlive == true) return
+        decryptFatalError?.let {
+            throw IllegalStateException("Decrypt server unavailable: $it")
+        }
         synchronized(decryptLock) {
             if (decryptReady && decryptHandle?.isAlive == true) return
+            decryptFatalError?.let {
+                throw IllegalStateException("Decrypt server unavailable: $it")
+            }
             info("[Fantastic] decrypt server not running, starting…")
 
             if (!NodeRunner.isAvailable()) {
-                error("[Fantastic] Node.js runtime is not available")
-                throw IllegalStateException("Node.js runtime is not available. On Android it should be bundled; on desktop make sure Node.js is installed.")
+                val why = "Node.js runtime is not available. On Android it should be bundled " +
+                    "(arm64-v8a only); on desktop make sure Node.js is installed."
+                decryptFatalError = why
+                error("[Fantastic] $why")
+                throw IllegalStateException(why)
             }
 
-            // Extract resources to temp dir
-            val dir = decryptDir ?: run {
-                val d = File(System.getProperty("java.io.tmpdir"), "fantastic-decrypt")
-                d.mkdirs()
-                d
-            }
+            // Platform-chosen payload directory: filesDir on Android (node-bridge resolves
+            // its entry there, and cacheDir can be evicted), tmpdir on desktop.
+            val dir = decryptDir ?: NodeRunner.payloadDir().apply { mkdirs() }
             decryptDir = dir
 
             val resources = listOf("decrypt-server.mjs", "hook.wasm", "media.wasm")
@@ -154,15 +170,19 @@ object FantasticAddon {
             // Stop old handle if any
             decryptHandle?.stop()
 
-            // Provide ffmpeg path for the Node.js script (Android: bundled via ffmpeg-kit, Desktop: system)
+            // An ffmpeg *binary path* the Node script can exec. Null on Android, where
+            // ffmpeg-kit runs FFmpeg in-process through a Java API and ships no executable.
             val ffmpegPath = FfmpegRunner.ffmpegPath()
 
             // Record which runtimes are actually in play — the first thing worth knowing
             // when the decrypt path misbehaves on a device.
-            info("[Fantastic] decrypt runtimes: node=${if (NodeRunner.isAvailable()) "available" else "MISSING"}, " +
-                "ffmpeg=${ffmpegPath ?: "MISSING"} (${if (FfmpegRunner.isAvailable()) "available" else "unavailable"})")
+            info(
+                "[Fantastic] decrypt runtimes: node=${if (NodeRunner.isAvailable()) "available" else "MISSING"}, " +
+                    "ffmpeg-exec=${ffmpegPath ?: "none"}, " +
+                    "ffmpeg-inprocess=${if (FfmpegRunner.isAvailable()) "available" else "unavailable"}"
+            )
             if (ffmpegPath == null) {
-                warn("[Fantastic] no ffmpeg available — decrypted audio will be served as fMP4 without remuxing")
+                warn("[Fantastic] no ffmpeg binary to exec — audio will be served as fMP4 without remuxing")
             }
 
             // Start Node.js decrypt server via NodeRunner
@@ -175,6 +195,10 @@ object FantasticAddon {
             )
             if (ffmpegPath != null) {
                 args += listOf("--ffmpeg", ffmpegPath)
+            } else {
+                // Skip the remux attempt entirely rather than letting execFile fail with
+                // ENOENT on every single track.
+                args += "--no-remux"
             }
 
             info("[Fantastic] starting node via NodeRunner: ${scriptFile.absolutePath} ${args.joinToString(" ")}")
@@ -194,6 +218,8 @@ object FantasticAddon {
                     }
                 }
             } catch (e: Exception) {
+                // Unrecoverable: on Android the embedded runtime cannot be started twice.
+                decryptFatalError = "failed to start Node.js: ${e.message}"
                 error("[Fantastic] failed to start node: ${e.message}")
                 throw IllegalStateException("Failed to start Node.js: ${e.message}", e)
             }
