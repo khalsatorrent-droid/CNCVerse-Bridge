@@ -65,11 +65,8 @@ actual object NodeRunner {
         }
         startAttempted = true
 
-        val context = if (AndroidContextHolder::appContext.isInitialized) {
-            AndroidContextHolder.appContext
-        } else {
-            throw IllegalStateException("Android context not available; cannot start Node.js")
-        }
+        val context = AndroidContextHolder.appContextOrNull
+            ?: throw IllegalStateException("Android context not available; cannot start Node.js")
 
         // node-bridge resolves its entry scripts relative to the payload directory, so the
         // bootstrap must sit alongside the server script and its .wasm files.
@@ -134,11 +131,10 @@ actual object NodeRunner {
     actual fun payloadDir(): File {
         // filesDir, not cacheDir: node-bridge loads its entry from the app's files
         // directory, and the OS can evict cacheDir contents under a running process.
-        if (!AndroidContextHolder::appContext.isInitialized) {
-            return File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp", PAYLOAD_DIR_NAME)
+        val context = AndroidContextHolder.appContextOrNull
+            ?: return File(System.getProperty("java.io.tmpdir") ?: "/data/local/tmp", PAYLOAD_DIR_NAME)
                 .apply { mkdirs() }
-        }
-        return File(AndroidContextHolder.appContext.filesDir, PAYLOAD_DIR_NAME).apply { mkdirs() }
+        return File(context.filesDir, PAYLOAD_DIR_NAME).apply { mkdirs() }
     }
 
     /**
