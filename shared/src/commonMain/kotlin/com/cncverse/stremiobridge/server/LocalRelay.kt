@@ -124,6 +124,9 @@ object LocalRelay {
         true // unknown: keep the link rather than hide a source
     }
 
+    /** Lets a port be relayed (a local add-on's answer pointed at it). */
+    fun allow(port: Int) { if (port != ServerState.serverPort) allowed[port] = System.currentTimeMillis() }
+
     private fun isAllowed(port: Int): Boolean {
         val at = allowed[port] ?: return false
         if (System.currentTimeMillis() - at > PORT_TTL_MS) { allowed.remove(port); return false }

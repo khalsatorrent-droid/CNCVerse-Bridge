@@ -220,7 +220,53 @@ fun MusicCard() {
             }
         }
         if (links.isEmpty()) Text("Start the server to get the link", color = TextMuted, fontSize = 11.sp)
+        LocalMusicLinks(publicBase, localBase, running != null)
         MusicTrustSettings()
+    }
+}
+
+/**
+ * Another Eclipse music add-on on this device (http://127.0.0.1:8088/music/manifest.json): when it answers, the bridge forwards
+ * it as /local-music/..., so it also works through the Cloudflare tunnel.
+ */
+@Composable
+private fun LocalMusicLinks(publicBase: String?, localBase: String?, running: Boolean) {
+    val available by com.cncverse.stremiobridge.server.LocalMusicForward.available.collectAsState()
+    val clipboard = LocalClipboardManager.current
+    var copied by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(running) {
+        while (running) {
+            com.cncverse.stremiobridge.server.LocalMusicForward.probe()
+            kotlinx.coroutines.delay(15_000)
+        }
+    }
+    val port = com.cncverse.stremiobridge.server.LocalMusicForward.PORT
+    val path = com.cncverse.stremiobridge.server.LocalMusicForward.MANIFEST_PATH
+    Spacer(Modifier.height(10.dp))
+    Text("Local add-on on port $port", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+    if (available != true) {
+        Text(
+            if (!running) "Start the server to check http://127.0.0.1:$port/music/manifest.json"
+            else "Nothing answers on http://127.0.0.1:$port/music/manifest.json. When it does, its link appears here.",
+            color = TextMuted, fontSize = 10.sp,
+        )
+        return
+    }
+    Text("Found on 127.0.0.1:$port and forwarded through the bridge", color = TextMuted, fontSize = 10.sp)
+    val links = buildList {
+        publicBase?.let { add("Internet" to "$it$path") }
+        localBase?.let { add("This network" to "$it$path") }
+    }
+    links.forEach { (label, url) ->
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(label, color = TextMuted, fontSize = 10.sp)
+                Text(url, color = TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            TextButton(onClick = { clipboard.setText(AnnotatedString(url)); copied = url }) {
+                Text(if (copied == url) "Copied" else "Copy", color = Violet400, fontSize = 12.sp)
+            }
+        }
     }
 }
 
