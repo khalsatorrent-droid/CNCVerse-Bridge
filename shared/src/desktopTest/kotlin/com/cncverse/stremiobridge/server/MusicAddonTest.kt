@@ -41,6 +41,21 @@ class MusicAddonTest {
     }
 
     @Test
+    fun `artist is taken from the search when the extension names only the title`() {
+        assertEquals("Camila Cabello", MusicAddon.artistFromQuery("Camila Cabello Sweet Like Candy", "Sweet Like Candy"))
+        assertEquals("Andy Grammer", MusicAddon.artistFromQuery("Andy Grammer Don't Give Up On Me", "Don't Give Up On Me"))
+        assertEquals("Shawn Mendes", MusicAddon.artistFromQuery("Shawn Mendes There's Nothing Holdin' Me Back", "There's Nothing Holdin' Me Back"))
+        assertEquals("Asim Azhar, Zenab Fatimah", MusicAddon.artistFromQuery("Asim Azhar, Zenab Fatimah Sultan Ghalat Fehmi", "Sultan Ghalat Fehmi"))
+        // brackets in the extension's title do not matter
+        assertEquals("Heize", MusicAddon.artistFromQuery("Heize Can You See My Heart", "Can You See My Heart (Melody Karaoke Version)"))
+        assertEquals("Punch", MusicAddon.artistFromQuery("Punch Done For Me", "Done For Me"))
+        // not in the search, or the search is only the title: nothing to take
+        assertNull(MusicAddon.artistFromQuery("Camila Cabello Sweet Like Candy", "Havana"))
+        assertNull(MusicAddon.artistFromQuery("Sweet Like Candy", "Sweet Like Candy"))
+        assertNull(MusicAddon.artistFromQuery("Katy Perry Firework", ""))
+    }
+
+    @Test
     fun `ids keep the kind and the address`() {
         val id = StremioIds.encode("Monochrome", "t:https://monochrome.st/track/123456")
         val (ext, data) = StremioIds.decode(id)!!
