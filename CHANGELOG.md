@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.58
 
 - **Fixed: music search worked but nothing played in Eclipse when the extension names only the song (Jhoomo).** Eclipse picks the song from the search answer by its title and artist, and plays nothing when none fits. Jhoomo's results have no artist, so the bridge listed every song with the extension's own name ("Sweet Like Candy - Jhoomo") and Eclipse never found "Camila Cabello - Sweet Like Candy" among them (the log showed searches and no "music stream" line after them). When a result has no artist, the bridge now takes it from the search: Eclipse searches "Artist Title", so the words around the song's title are the artist. The same artist is also used when the other music extensions are asked for a better link of the song.
 
