@@ -286,6 +286,23 @@ object MusicAddon {
         return name.trim() to fallbackArtist
     }
 
+    /**
+     * The artist of a result whose extension gave a title only (Jhoomo): the app searches "Artist Title", so when the title is found
+     * inside the searched words, the words around it are the artist. Null when the title is not in the search (or is all of it).
+     * Without an artist the app finds no match for the song in the answer and plays nothing.
+     */
+    internal fun artistFromQuery(query: String, title: String): String? {
+        val wanted = norm(title).split(' ').filter { it.isNotEmpty() }
+        if (wanted.isEmpty()) return null
+        // each searched word with its cleaned form ("Don't" -> dont, "AC/DC" -> ac, dc), the original kept for the answer
+        val entries = ArrayList<Pair<String, String>>()
+        for (m in Regex("""\S+""").findAll(query)) for (w in plain(m.value).split(' ').filter { it.isNotEmpty() }) entries += m.value to w
+        val at = (0..entries.size - wanted.size).firstOrNull { i -> wanted.indices.all { entries[i + it].second == wanted[it] } } ?: return null
+        val rest = ArrayList<String>()
+        for ((i, e) in entries.withIndex()) if (i < at || i >= at + wanted.size) if (rest.lastOrNull() != e.first) rest += e.first
+        return rest.joinToString(" ").trim { it in " ,-–—&/;+" }.ifEmpty { null }
+    }
+
     suspend fun search(call: ApplicationCall) {
         val q = call.request.queryParameters["q"].orEmpty().trim()
         ServerState.info("[Request] music search \"$q\"")
@@ -305,7 +322,9 @@ object MusicAddon {
             if (!seen.add(api.internalName + "|" + r.url)) continue
             when (kindOf(r)) {
                 Kind.TRACK -> {
-                    val (title, artist) = titleAndArtist(r.name, api.name)
+                    val (title, named) = titleAndArtist(r.name, api.name)
+                    // no artist in the name (only the extension's own name stands in): take it from what was searched
+                    val artist = if (named == api.name) artistFromQuery(q, title) ?: named else named
                     trackList += Track(api, r, title, artist, accuracy(q, title, artist), i)
                 }
                 Kind.ALBUM -> {
