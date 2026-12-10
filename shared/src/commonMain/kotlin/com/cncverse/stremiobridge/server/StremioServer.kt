@@ -879,6 +879,8 @@ object StremioServer {
             get("/u/{profileId}/manifest.json") { call.asProfile { call.respond(buildManifest()) } }
 
             // ── Music add-on: Eclipse's add-on protocol, only the music extensions ──
+            // Another Eclipse music add-on on this device (127.0.0.1:8088/music/...), forwarded so it works through the tunnel
+            route("${LocalMusicForward.PREFIX}/{path...}") { handle { LocalMusicForward.handle(call) } }
             get("/music/manifest.json") { MusicAddon.manifest(call) }
             get("/music/search") { MusicAddon.search(call) }
             get("/music/stream/{id}") { MusicAddon.stream(call) }
