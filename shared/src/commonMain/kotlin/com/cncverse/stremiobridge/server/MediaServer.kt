@@ -1219,6 +1219,12 @@ object MediaServer {
     private const val SLOW_PIECE_MS = 4_000L
     /** No byte at all for this long on a download connection: it is dropped and asked again (dead socket, host gone). */
     private const val STALL_READ_S = 4L
+    /** The read-ahead window full this long with the player connected (a pause): the connection to the host is let go. */
+    private const val RELEASE_AFTER_MS = 20_000L
+    /** ...and opened again when this much of the window is free (not for every 128 KB the player reads). */
+    private const val RESUME_ROOM = 16L * 1024 * 1024
+    /** Drops of the host's connection in a row (nothing received in between) before the download is given up. */
+    private const val MAX_DROPS = 8
 
     /** Playback may start with this much on disk; the read-ahead window is filled while it plays. */
     private const val STARTUP_BYTES = 6L * 1024 * 1024
@@ -1536,7 +1542,21 @@ object MediaServer {
             var cursor = 0L
             var sinceSave = 0L
             var probed = false
+            // drops of the host's connection in a row without a byte in between (see the catch below)
+            var drops = 0
+            // the connection was let go during a pause: wait (without one) until the window has room again
+            var released = false
             while (!e.stop) {
+                if (released) {
+                    val ahead = aheadFor(e)
+                    val gap = e.have.firstGapFrom(maxOf(cursor, e.floor))
+                    if (e.focus < 0 && ahead > 0 && e.total > 0 && gap < e.total && gap - playPos(e) > ahead - RESUME_ROOM) {
+                        if (e.readers.isEmpty()) { e.stop = true; break }
+                        Thread.sleep(400)
+                        continue
+                    }
+                    released = false
+                }
                 val want = e.focus
                 if (want >= 0) e.focus = -1
                 // A seek back into a part that was already deleted: it is fetched again
@@ -1563,6 +1583,8 @@ object MediaServer {
                 }) else null
                 if (e.ready && !e.ranges && pos != 0L) { pos = 0L } // origin cannot seek: only a straight download works
                 val t0 = System.currentTimeMillis()
+                val wroteBefore = e.dlBytes.get()
+                try {
                 client.newCall(requestFor(e.src, e.url, range)).execute().use { r ->
                     noteTtfb(e.url, System.currentTimeMillis() - t0)
                     if (r.code != 200 && r.code != 206) { noteRefused(e.url, r.code, 1 + e.boosters.get()); throw IOException("HTTP ${r.code} from the source") }
@@ -1621,6 +1643,7 @@ object MediaServer {
                     val input = body.byteStream()
                     val buf = ByteArray(128 * 1024)
                     var off = startAt
+                    var fullSince = 0L
                     while (!e.stop) {
                         val f = e.focus
                         if (f >= 0 && e.ranges && f != off && e.have.contiguousEnd(f) == f) break // a seek: reconnect there
@@ -1637,9 +1660,16 @@ object MediaServer {
                             // (stop = true is what ends this worker; without it the outer loop would open a new request at once,
                             // hit the same full window and open another, over and over.)
                             if (e.readers.isEmpty()) { e.stop = true; break }
+                            // Full for a while = the player is paused (or its own buffer is full). The connection to the host is let
+                            // go: a host closes a connection that sends nothing for a minute or two, and the dead socket used to be
+                            // found only when the player carried on - the download failed right where the buffered part ended, and
+                            // the video stopped there. It is opened again (from the first missing byte) once the window has room.
+                            if (fullSince == 0L) fullSince = System.currentTimeMillis()
+                            else if (System.currentTimeMillis() - fullSince > RELEASE_AFTER_MS) { released = true; break }
                             Thread.sleep(400)
                             continue
                         }
+                        fullSince = 0L
                         val n = input.read(buf)
                         if (n < 0) break
                         raf.write(off, buf, n)
@@ -1660,6 +1690,20 @@ object MediaServer {
                     }
                     cursor = off
                 }
+                } catch (t: IOException) {
+                    // Once playing, a dropped connection (the host or the network hiccupped, a link that answered 5xx once) is asked
+                    // for again from the byte reached instead of ending the download - that used to stop the video wherever the
+                    // player's buffer ran out. Gives up after [MAX_DROPS] drops in a row with nothing received in between.
+                    if (!e.ready || !e.ranges || e.total <= 0 || e.stop) throw t
+                    if (e.dlBytes.get() > wroteBefore) drops = 0
+                    if (++drops > MAX_DROPS) throw t
+                    // from where this request started: the parts it did write are skipped (the next request starts at the first gap)
+                    cursor = pos
+                    ServerState.info("[MediaServer] ${hostOf(e.url)}: connection lost (${t.message}) - asking again (try $drops)")
+                    Thread.sleep(minOf(500L * drops, 4_000L))
+                    continue
+                }
+                if (e.dlBytes.get() > wroteBefore) drops = 0
                 if (warmDone && e.warmOnly) break
                 if (e.passthrough) break
                 if (!e.stop && e.total >= 0 && !e.ranges && e.have.firstGapFrom(0) < e.total) {
@@ -1759,6 +1803,7 @@ object MediaServer {
                 val buf = ByteArray(512 * 1024)
                 var lastProgress = System.currentTimeMillis()
                 var lastEnsure = 0L
+                var failures = 0
                 while (pos <= end) {
                     e.lastAccess = System.currentTimeMillis()
                     e.lastRead = pos
@@ -1771,7 +1816,13 @@ object MediaServer {
                         // nobody is fetching this spot (the main download is elsewhere and no extra connection has it): send the main one here
                         val near = e.writePos in (pos - 1)..(pos + 8L * 1024 * 1024)
                         if (e.ranges && !near && e.focus < 0 && !isClaimed(e, pos)) e.focus = pos
-                        if (e.error != null && e.worker == null) throw IOException(e.error)
+                        // A failed download is started again (ensureWorker, above); only one that keeps failing ends the answer.
+                        // It used to end at the first failure, which after a pause - the host had dropped the idle connection -
+                        // left the player stuck where its buffer ended.
+                        if (e.error != null && e.worker == null) {
+                            if (++failures >= 3) throw IOException(e.error)
+                            lastEnsure = System.currentTimeMillis(); ensureWorker(e)
+                        }
                         if (System.currentTimeMillis() - lastProgress > 90_000) throw IOException("download stalled")
                         // Short poll: the download writes in 128 KB steps, and 15 ms of sleep per step capped what one response could
                         // hand a player at about 8 MB/s however fast the host and the disk were - a ceiling a direct link never has.
