@@ -204,6 +204,8 @@ object Relay {
     private const val PIPE_CHUNKS = 64
     /** times a dropped connection is asked again in a row (each wait a little longer) */
     private const val MAX_RESUMES = 6
+    /** The player has not taken a byte for this long (a pause): the connection to the host is let go until it does. */
+    private const val RELEASE_AFTER_MS = 20_000L
 
     private val refusedLogged = ConcurrentHashMap.newKeySet<String>()
 
@@ -337,6 +339,10 @@ object Relay {
                 val startAt = resp.header("Content-Range")?.let { CR_START.find(it)?.groupValues?.get(1)?.toLongOrNull() } ?: 0L
                 val rangeEnd = call.request.header("Range")?.let { RANGE_END.find(it)?.groupValues?.get(1)?.toLongOrNull() }
                 val resumable = resp.code == 206 || resp.header("Accept-Ranges")?.contains("bytes", true) == true
+                // where the whole answer ends: its length, else the player's range end, else the file's size (a host that sends no
+                // length used to look finished when its idle connection was closed during a pause, and the player got a cut answer)
+                val fileTotal = resp.header("Content-Range")?.let { CR_TOTAL.find(it)?.groupValues?.get(1)?.toLongOrNull() }
+                val answerEnd = len?.let { startAt + it } ?: rangeEnd?.let { it + 1 } ?: fileTotal
                 val name = linkName(url)
                 call.respondBytesWriter(ct, status, len) {
                     var written = 0L
@@ -353,27 +359,50 @@ object Relay {
                         var curResp: okhttp3.Response? = null
                         var pos = startAt + firstLen
                         var retries = 0
+                        // the connection was let go during a pause: a new one is opened without counting as a failure
+                        var released = false
                         try {
                             while (true) {
-                                val buf = ByteArray(BUF)
-                                val n = try { cur.read(buf) } catch (e: java.io.IOException) { -2 }
-                                if (n > 0) {
-                                    pipe.send(if (n == buf.size) buf else buf.copyOf(n))
-                                    pos += n
-                                    retries = 0
-                                    continue
+                                val n: Int
+                                if (released) {
+                                    n = -3
+                                } else {
+                                    val buf = ByteArray(BUF)
+                                    n = try { cur.read(buf) } catch (e: java.io.IOException) { -2 }
+                                    if (n > 0) {
+                                        val chunk = if (n == buf.size) buf else buf.copyOf(n)
+                                        // The player stopped reading (paused, or its own buffer is full) and the pipe is full. The host's
+                                        // connection is let go after a while: hosts close a connection that sends nothing, and the dead
+                                        // socket was only found when the player carried on. It is opened again from this byte once the
+                                        // player takes this chunk.
+                                        if (!pipe.trySend(chunk).isSuccess) {
+                                            val sent = kotlinx.coroutines.withTimeoutOrNull(RELEASE_AFTER_MS) { pipe.send(chunk); true }
+                                            if (sent == null) {
+                                                if (resumable && (answerEnd == null || pos + n < answerEnd)) {
+                                                    released = true
+                                                    runCatching { curResp?.close() }
+                                                    runCatching { resp.close() }
+                                                }
+                                                pipe.send(chunk)
+                                            }
+                                        }
+                                        pos += n
+                                        retries = 0
+                                        continue
+                                    }
+                                    if (n == 0) continue
                                 }
-                                if (n == 0) continue
-                                val expectedEnd = len?.let { startAt + it }
-                                if (n == -1 && (expectedEnd == null || pos >= expectedEnd)) break // the whole answer is out
-                                // the host dropped the connection (or ended early): ask again from where it stopped
+                                if (n == -1 && (answerEnd == null || pos >= answerEnd)) break // the whole answer is out
+                                if (released && answerEnd != null && pos >= answerEnd) break
+                                // the host dropped the connection (or ended early, or it was let go during a pause): ask again from
+                                // where it stopped
                                 if (!resumable || retries >= MAX_RESUMES) {
                                     ServerState.warn("[Relay] $name: the host stopped sending at ${pos / 1_048_576} MB and could not be resumed")
                                     break
                                 }
-                                retries++
+                                if (released) released = false else retries++
                                 runCatching { curResp?.close() }
-                                kotlinx.coroutines.delay(300L * retries)
+                                if (retries > 0) kotlinx.coroutines.delay(300L * retries)
                                 val again = runCatching {
                                     relayClient(id, src).newCall(
                                         MediaServer.requestFor(src, url, "bytes=$pos-" + (rangeEnd?.toString() ?: ""))
@@ -384,7 +413,8 @@ object Relay {
                                     runCatching { again?.close() }
                                     continue // counted as a try; the next one waits a little longer
                                 }
-                                ServerState.info("[Relay] $name: the host dropped the connection at ${pos / 1_048_576} MB, picked up again (try $retries)")
+                                ServerState.info("[Relay] $name: " + (if (retries == 0) "carried on after a pause" else "the host dropped the connection") +
+                                    " at ${pos / 1_048_576} MB, picked up again" + (if (retries > 0) " (try $retries)" else ""))
                                 curResp = again
                                 live.set(again)
                                 cur = again.body!!.byteStream()
