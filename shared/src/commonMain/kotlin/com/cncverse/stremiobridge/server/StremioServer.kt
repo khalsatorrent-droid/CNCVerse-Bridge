@@ -3405,7 +3405,7 @@ object StremioServer {
         if (StreamTracker.gradeOf(StreamTracker.statOf(api.pluginInternalName)) in setOf("D", "F")) DEAD_PROVIDER_TIMEOUT_MS else PROVIDER_TIMEOUT_MS
     private val RESPONSE_CAP_MS = 38_000L
     /** Time budget for the anime name / episode mapping lookups before the providers are started. */
-    private val ANIME_RESOLVE_BUDGET_MS = 9_000L
+    private val ANIME_RESOLVE_BUDGET_MS = 25_000L
     /** The providers are always given at least this long before the answer cap can end the wait. */
     private val STREAM_MIN_WINDOW_MS = 12_000L
     private val PROVIDER_TIMEOUT_MS = 150_000L
@@ -3895,7 +3895,9 @@ object StremioServer {
                         // when the first links were 4 s old - with 7 of 101 extensions done, so the player showed a handful of
                         // links (or none) while hundreds more arrived a minute later, only into the cache. Now: 4 extensions with
                         // links after 8 s, 2 after 15 s, any after 22 s; otherwise the wait runs to the answer cap below.
+                        // (movies and series only: anime keeps its earlier rule)
                         if (!waitAll && firstFoundAt != 0L && t >= STREAM_SOFT_DEADLINE_MS && now - firstFoundAt >= 4_000L) {
+                            if (animeForSearch != null) break
                             val withLinks = status.counts.count { it.value > 0 }
                             if (withLinks >= 4 || (t >= 15_000L && withLinks >= 2) || t >= 22_000L) break
                         }
