@@ -3405,7 +3405,7 @@ object StremioServer {
         if (StreamTracker.gradeOf(StreamTracker.statOf(api.pluginInternalName)) in setOf("D", "F")) DEAD_PROVIDER_TIMEOUT_MS else PROVIDER_TIMEOUT_MS
     private val RESPONSE_CAP_MS = 38_000L
     /** Time budget for the anime name / episode mapping lookups before the providers are started. */
-    private val ANIME_RESOLVE_BUDGET_MS = 25_000L
+    private val ANIME_RESOLVE_BUDGET_MS = 9_000L
     /** The providers are always given at least this long before the answer cap can end the wait. */
     private val STREAM_MIN_WINDOW_MS = 12_000L
     private val PROVIDER_TIMEOUT_MS = 150_000L
@@ -3891,9 +3891,14 @@ object StremioServer {
                         val now = System.currentTimeMillis()
                         val t = now - started
                         if (accumulated.isNotEmpty() && firstFoundAt == 0L) firstFoundAt = now
-                        // Something found: answer once 8 s have passed and the first links are 4 s old (others arriving
-                        // right behind it are included); the rest keeps filling the cache for the next reload
-                        if (!waitAll && firstFoundAt != 0L && t >= STREAM_SOFT_DEADLINE_MS && now - firstFoundAt >= 4_000L) break
+                        // Something found: answer early only once enough extensions have given links. It used to answer at 8 s
+                        // when the first links were 4 s old - with 7 of 101 extensions done, so the player showed a handful of
+                        // links (or none) while hundreds more arrived a minute later, only into the cache. Now: 4 extensions with
+                        // links after 8 s, 2 after 15 s, any after 22 s; otherwise the wait runs to the answer cap below.
+                        if (!waitAll && firstFoundAt != 0L && t >= STREAM_SOFT_DEADLINE_MS && now - firstFoundAt >= 4_000L) {
+                            val withLinks = status.counts.count { it.value > 0 }
+                            if (withLinks >= 4 || (t >= 15_000L && withLinks >= 2) || t >= 22_000L) break
+                        }
                         // Never later than ANSWER_CAP after the request arrived (searching the title already took time) -
                         // but the providers always get STREAM_MIN_WINDOW_MS first: when the title lookup used up the
                         // cap, this used to break on the very first pass and answer 0 links with every provider
@@ -4308,7 +4313,10 @@ object StremioServer {
         local?.let { entryTitles += it }
         val variants = TitleMatch.queryVariants(title, year, listOfNotNull(local) + altTitlesFor(type, id), max = if (local != null) 4 else 3)
         for (q in variants) {
-            if (budget <= 0 && tried.isNotEmpty()) break
+            // Each other spelling is still searched when the first search's pages were all wrong (a site whose search box
+            // breaks on the colon or the subtitle answers with other films, and those used up the pages): searches are
+            // cheap, so only the pages are limited - 2 per spelling, at most 11 in all.
+            if (tried.size >= MAX_MATCH_PAGES) break
             val more = try {
                 SearchLoadCache.getSearch(cacheKey, q)
                     ?: api.searchTimed(q).also { SearchLoadCache.putSearch(cacheKey, q, it) }
@@ -4323,7 +4331,7 @@ object StremioServer {
             } else emptyList()
             val cands = (byQuery + candidatesOf(more)).distinctBy { it.url }.filter { it.url !in tried }
             if (cands.isEmpty()) continue
-            tryCandidates(cands, "search '$q'", budget.coerceAtLeast(2))?.let { return it }
+            tryCandidates(cands, "search '$q'", budget.coerceAtLeast(2).coerceAtMost(MAX_MATCH_PAGES - tried.size))?.let { return it }
             budget -= minOf(budget, cands.size)
         }
 
@@ -4347,6 +4355,9 @@ object StremioServer {
         }
         return null
     }
+
+    /** Pages one extension may open while looking for one title (every search and spelling together). */
+    private const val MAX_MATCH_PAGES = 11
 
     /** Lower-cases and strips punctuation/extra spaces so "Spider-Man: No Way Home" == "spider man no way home". */
     private fun normalizeTitle(s: String): String = TitleMatch.fold(s)
