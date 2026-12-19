@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.10.62
 
 - **Website: faster, quieter, easier to use.** hls.js is now loaded only when a video actually needs it (it was ~400 KB on every page), Continue-watching cards, title posters, episode stills and cast photos load as they scroll into view, and a broken poster shows the title instead of a broken-image icon. The links panel no longer keeps its hidden buttons in the keyboard tab order.
 - **Website: one keyboard-shortcuts list.** Press `?` anywhere (or the *Keyboard shortcuts* button in Settings) to see every player key. The list was described in three different, incomplete places before. Escape now also closes the Settings / shortcuts dialog, and a dialog gives the focus back to the button that opened it.
