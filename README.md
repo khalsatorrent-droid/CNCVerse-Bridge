@@ -1,90 +1,174 @@
-# 🌉 CNCVerse Bridge (personal fork)
+<div align="center">
 
-> **In one sentence:** this app turns your phone, tablet or computer into a little **movie-and-TV link finder** that Stremio and Nuvio can use, and this fork makes it faster, tidier and a lot more reliable. 🍿
+<img src="logo.png" alt="CNCVerse Bridge logo" width="110"/>
 
-**New here?** Jump to [🚀 Quick start](#-quick-start-5-minutes). **Curious what changed?** Read [✨ What this fork adds](#-what-this-fork-adds-in-plain-words).
+# 🌉 CNCVerse Bridge
 
-> 🙏 **Personal fork.** All credit for the original app goes to its original developer, **NivinCNC**: without his CNCVerse Bridge, none of the features added here would have been possible. This fork only builds on his work.
->
-> 🤖 **Made with AI, no responsibility.** The changes in this fork were written with AI (Claude) and are provided **as is**, with no warranty of any kind. Expect bugs. The maintainer takes no responsibility for any damage, data loss, account problems or other consequences of using it, or for the content of any extension, add-on or website it connects to. Use it at your own risk and only for content you have the right to access.
+### Your extensions, inside Stremio and Nuvio. 🍿
+
+[![Download](https://img.shields.io/github/v/release/khalsatorrent-droid/CNCVerse-Bridge?label=%E2%AC%87%EF%B8%8F%20Download&style=for-the-badge&color=brightgreen)](https://github.com/khalsatorrent-droid/CNCVerse-Bridge/releases)
+![Android, Windows, Linux](https://img.shields.io/badge/Android%20%7C%20Windows%20%7C%20Linux-blue?style=for-the-badge)
+
+</div>
+
+> 🙏 **This is a personal fork.** The original app was made by **[NivinCNC](https://github.com/NivinCNC/CNCVerse-Bridge)**, and all credit for it goes to him. None of this would exist without his work.
 
 ---
 
-## 🤔 What is this, really?
+## 🤔 What is this?
+
+**Stremio** and **Nuvio** are apps for watching movies and shows. **CloudStream extensions** are small helpers that look for videos on different websites. Normally the two can't talk to each other. This app is the **bridge** between them. 🌉
 
 Think of it as a **waiter** 🧑‍🍳:
 
-1. You tell Stremio or Nuvio "I want to watch *that movie*".
-2. The Bridge (the waiter) runs many small helper programs, called **extensions**, which each go and look on a different website.
-3. It collects all the links they find, throws away the dead and bad ones, puts the best on top, and hands you a **neat menu** 📋.
-4. You tap one and it plays.
+1. 🙋 You pick a movie in Stremio or Nuvio.
+2. 🏃 The waiter sends your extensions off to look for it.
+3. 🧹 It throws away broken links and puts the best ones on top.
+4. 📋 You get a tidy menu. Tap a link and it plays.
 
-The fork adds a **kitchen** 🍳 (the *media server*) that can prepare a link for you in advance so the video starts fast and does not stutter, plus a **website** 🌐 you can open on a laptop, and many small things that make the menu nicer.
-
----
-
-## 🚀 Quick start (5 minutes)
-
-### 📱 On an Android phone or tablet (the easiest way)
-
-1. Open the **[Releases](../../releases)** page and download the `.apk` file. 📥
-2. Install it and open **CNCVerse Bridge**. (Android may ask you to allow installs from your browser: that is normal for apps outside the Play Store.)
-3. Tap **Start**. The app shows an address like `http://127.0.0.1:8080/manifest.json`. That is your "add-on address". 🏠
-4. Add some extensions: open the **Extensions** tab, pick a repository, and install what you like. (Eight repositories are already added for you, including Watchuu.) 🧩
-5. **Using Nuvio?** Just open it. It finds the Bridge by itself, nothing to paste. ✅
-6. **Using Stremio?** It wants a secure (`https`) address. Turn on **Stremio Mode** on the Server tab. With no setup the app gives you a free temporary `https` link. Copy it into Stremio under **Add-ons**, and tap **Install**. ✅
-
-### 💻 On Windows or Linux
-
-Download the `.msi` / `.exe` (Windows) or the `.deb` (Linux) from [Releases](../../releases), install it, and open it. The window shows the address to use. On the same computer, the **Add to Stremio** button does it for you. For a TV or phone on your Wi-Fi, use the computer's local address shown in the app (like `http://192.168.1.100:8080/manifest.json`). 📺
-
-> ⚠️ The desktop version has no built-in web view, so a few things (Cloudflare checks, FebBox / ShowBox logins) use your normal browser instead. For those, the Android app is smoother.
-
-### 🕰️ Keeping it running all day
-
-An old tablet 📱 that stays plugged in is perfect. Turn off battery optimisation for the app, keep it charging, and (if you want to reach it away from home) use the tunnel settings below. The app already asks Android to keep it alive.
+It runs on your own phone, tablet or computer.
 
 ---
 
-## 🌍 Using it away from home: tunnels
+## 🚀 Quick start
 
-A **tunnel** is a private doorway from the internet to your device, so Stremio can reach it anywhere. You have four choices:
+### 📲 Step 1: Install it
 
-| Option | Effort | Link stays the same? |
-|---|---|---|
-| 🆓 **Free temporary tunnel** | none, just turn on *Stremio Mode* | no, it changes every start |
-| 📌 **Free tunnel + fixed link** | one switch | yes, with the relay |
-| 🏷️ **Free tunnel + *your own* name** | one switch and type a name | yes, e.g. `https://rockon.yourname.workers.dev/merimarzi` (your own free Cloudflare Worker) or `https://merimarzi-tunnel.pencarimovie.com` |
-| 🔐 **Your own Cloudflare Tunnel** | a few steps (below) | yes, on your own domain |
+Open the **[Releases page](https://github.com/khalsatorrent-droid/CNCVerse-Bridge/releases)** and download the file for your device from the newest version:
 
-> ℹ️ The fixed-link relay belongs to the pencarimovie-server author and is for **personal use only**. It is shared by everyone, so choose a name nobody can guess.
-
-### 🔐 Your own Cloudflare Tunnel (for people with a domain)
-
-1. Add your domain to Cloudflare (the free plan is enough).
-2. In the Cloudflare dashboard open **Zero Trust → Networks → Tunnels → Create a tunnel** (Cloudflared).
-3. Copy the token from the install command (the long text after `--token`).
-4. Under **Public Hostname** add e.g. `bridge.yourdomain.com` → service **HTTP**, URL `localhost:8080`.
-5. In the app open **Settings → Cloudflare Tunnel**, paste the token and the hostname, and save.
-6. Turn on **Stremio Mode** on the Server tab. Your add-on address is `https://bridge.yourdomain.com/manifest.json`.
-
-The Android app has `cloudflared` built in (kept on a current version); the desktop app downloads it on first use. The fixed link is registered again every 15 minutes while the tunnel runs, and the registration retries by itself when the relay is slow.
-
----
-
-## 🧭 A tour of the app
-
-| Tab | What it is for |
+| Your device | File to pick |
 |---|---|
-| 🖥️ **Server** | Start / stop, your add-on addresses, Stremio Mode |
-| 🧩 **Extensions** | Find, install, update and switch extensions on / off; per-extension settings |
-| 📜 **Logs** | A live diary of what the app is doing (copy it when you need help) |
-| 🕘 **History** | Every request, how long it took and exactly what was sent |
-| ⚙️ **Settings** | Everything else: tunnel, streams, subtitles, media server, website, catalogs, formatter, backup |
+| 📱 Android phone or tablet | the one ending in **`.apk`** |
+| 🪟 Windows | **`setup.exe`** or **`.msi`** |
+| 🐧 Linux (Debian, Ubuntu) | **`.deb`** |
+
+Open the file to install it. If Android asks, allow installs from your browser.
+
+> 💡 An old Android tablet that stays plugged in makes a great bridge. 🔌
+
+### ▶️ Step 2: Start it
+
+Open the app and tap **Start Server** on the **Server** tab.
+
+### 🧩 Step 3: Add some extensions
+
+Open the **Extensions** tab, pick a repository (a list of extensions) and install what you like. Eight repositories are already there for you.
+
+### 🔗 Step 4: Connect your app
+
+The **Server** tab shows your **Connection URLs**. Copy the right one and add it in your app's **Add-ons** screen:
+
+| You use | Copy this |
+|---|---|
+| 🟣 **Nuvio** on the same device | **LOCAL HTTP** |
+| 📺 **Nuvio** on a TV or another phone, same Wi-Fi | **LAN HTTP** |
+| 🔵 **Stremio** | Turn on **Enable Stremio Mode**, then copy **CLOUDFLARE HTTPS** |
+
+🎉 Done! Open a movie and wait for the links to appear.
+
+> 🔁 The first line in the list is **FORCE REFRESH**. Tap it to search again.
 
 ---
 
-## ✨ What this fork adds, in plain words
+## 🌍 Want to use it away from home?
+
+**Stremio Mode** also works outside your home. But its free link **changes every time it starts**, so you'd have to add it again. To keep one link for good, choose one of these in **Settings → Cloudflare Tunnel**:
+
+| Choice | What you need |
+|---|---|
+| ⭐ **Fixed link** with **Your Worker** | A free Cloudflare account. The app shows the steps and has a **Copy Worker code** button |
+| 🤝 **Fixed link** with **pencarimovie** | Nothing. It's someone else's shared service, for personal use only |
+| 🏷️ **Your own domain** | A domain name on Cloudflare |
+
+After setting it up, add the new link to Stremio once.
+
+> 🤫 Treat your link like a house key. Choose a name nobody can guess, and don't post it publicly.
+
+---
+
+## 🔋 Keep it running all day
+
+The app must stay open in the background to answer. On Android, go to **Settings → Keep running** and:
+
+- ✅ tap **Allow running in the background**
+- ✅ turn on **Start when the phone starts**
+
+---
+
+## 🧭 The five tabs
+
+| Tab | In plain words |
+|---|---|
+| ▶️ **Server** | Start, stop and copy your links |
+| 🧩 **Extensions** | Add, update or switch off your helpers |
+| 🕘 **History** | What was searched and what was found |
+| 📜 **Logs** | The app's diary, useful when something breaks |
+| ⚙️ **Settings** | Everything else |
+
+---
+
+## ✨ What this fork adds
+
+- 🥇 **Better lists:** best quality first, broken links hidden
+- 🎯 **Right title, right episode:** smarter matching for movies, series and anime
+- ⚡ **Smoother playback:** a media server that loads videos ahead for you
+- 💻 **A website:** watch in your browser, with a password
+- 📺 **Tidy catalogs:** all TV channels in one A to Z list, all short dramas in another
+- 💬 **Nicer subtitles:** your languages first, without duplicates
+- 🎵 **Music:** a separate link for the Eclipse music app
+- 👥 **Profiles:** separate links, for example one for family and one for you
+- 💾 **Backup:** save all your settings in one file
+
+Want every detail? Open **All features** near the bottom, or read the [changelog](CHANGELOG.md).
+
+---
+
+## ⚙️ Settings worth trying
+
+You don't *have* to change anything. If you're curious:
+
+| You want | Go to **Settings →** |
+|---|---|
+| 🐢 Less buffering | **Media server** (choose links that need headers) |
+| 🚫 No low-quality links | **Streams → Hide links below** |
+| 🗣️ Your language first | **Streams → Audio languages** and **Subtitle languages** |
+| 💻 To watch in a browser | **Website version**: turn it on and set a password |
+| 🪶 Less work for a weak device | **Streams → Search load → Gentle** |
+
+---
+
+## 🆘 Something's not working?
+
+| Problem | Try this |
+|---|---|
+| 📭 The list is empty or short | Wait a little, since some sites are slow, then tap **FORCE REFRESH** |
+| 🧩 One extension finds nothing | Update it, then look in **Logs** for errors |
+| 🔒 Stremio refuses the link | It must start with `https`. Use the **Stremio Mode** link |
+| 📺 The TV can't connect | Check that both devices are on the same Wi-Fi, and use **LAN HTTP** |
+| 🔗 The link stopped working | The free link changes at each start. Copy the new one or set up a fixed link |
+| 😴 It stops after a while | Follow [Keep it running all day](#-keep-it-running-all-day) |
+| 🐌 A video starts slowly or stops | Turn on the **Media server**, or pick another link |
+| 💻 A login or check fails on a computer | Try the Android app, which handles these better |
+
+Still stuck? Copy the lines from **Logs** when you ask for help. Remove your private links first. 🤫
+
+---
+
+## 📖 Tiny dictionary
+
+- **Extension** 🧩: a helper that looks for videos on a website
+- **Repository** 🛒: a list of extensions
+- **Add-on** 🔌: something you connect to Stremio or Nuvio to give it more to play
+- **Server** 🖥️: the part of the app that answers your other apps
+- **Tunnel** 🚇: a private road from the internet to your device
+- **LAN** 🏠: your home network
+
+---
+
+## 🤓 For developers and curious people
+
+<details>
+<summary><b>All features</b></summary>
 
 ### 🍿 Better link lists
 - 🥇 **Sorted by real quality**: the best resolution first, and inside each, the fast kinds of links first. Links that only *claim* to be HD are checked and shown with their real resolution.
@@ -113,7 +197,7 @@ Many links only play with special "headers" or cookies, and many websites are sl
 - 🔐 Links are signed, so it is not an open proxy for strangers.
 - 🔓 In **"Every link"** mode it also serves the bridge's clear-key DASH channels and the links of other Stremio add-ons.
 
-### 🔁 The relay: headers without downloading
+### 🔁 The relay: playing without downloading
 A lighter option for links that need headers (Settings → Media server → **Relay**, off by default):
 - ➡️ The Bridge passes the video through with the right headers as your player asks for it. Nothing is downloaded ahead or saved, and seeking works.
 - 📺 For HLS, only the playlists go through the Bridge. Segments that play without headers come straight from the website; only the ones that need them are relayed.
@@ -166,6 +250,9 @@ Don't want an app on the laptop? The Bridge can host its **own website** 💻:
 - ➕ **Upstream add-ons**: merge another Stremio add-on (like your own Telegram server). Links to a home-network address are served through the Bridge so they also play away from home.
 - 💧 **Pixeldrain** links use the fast mirror and are made seekable.
 
+### 🎵 Music for the Eclipse app
+- A separate add-on link (**Settings → Music**) serves the installed music extensions to the Eclipse music app: search, albums, artists and playback, with lossless links first. Music extensions are never mixed into the main add-on.
+
 ### 🧰 Handy extras
 - 🗂️ **Backup & import**: all settings, repositories and extensions in one file.
 - 🔞 **NSFW extensions** (*Settings → NSFW*, off by default): extensions their repo marks NSFW are hidden in the app and never in the main add-on; switch on "Show NSFW extensions" to see them and "NSFW add-on" for a separate add-on link with only them.
@@ -181,29 +268,28 @@ Don't want an app on the laptop? The Bridge can host its **own website** 💻:
 - 🔋 Android: the server is kept alive (wake locks, battery-optimisation exemption, restarts after swipe-away).
 - 🤖 One-click release workflow and automatic checks for every change (for the maintainer).
 
-> 📚 Want every detail, release by release? See **[CHANGELOG.md](CHANGELOG.md)**.
+</details>
 
----
+<details>
+<summary><b>Set up your own Cloudflare Tunnel (with a domain)</b></summary>
 
-## 🆘 Something is wrong?
+1. Add your domain to Cloudflare (the free plan is enough).
+2. In the Cloudflare dashboard open **Zero Trust → Networks → Tunnels → Create a tunnel** (Cloudflared).
+3. Copy the token from the install command (the long text after `--token`).
+4. Under **Public Hostname** add e.g. `bridge.yourdomain.com` → service **HTTP**, URL `localhost:8080`.
+5. In the app open **Settings → Cloudflare Tunnel**, paste the token and the hostname, and save.
+6. Turn on **Stremio Mode** on the Server tab. Your add-on address is `https://bridge.yourdomain.com/manifest.json`.
 
-| Problem | Try this |
-|---|---|
-| 🟡 List is empty or short | Wait a little (some sites answer late), then tap **FORCE REFRESH** |
-| 🧩 Extension finds nothing | Update extensions; check the **Logs** tab for errors |
-| 🐢 A video starts slowly | Turn on the **media server** in Settings; pick *"links that need headers"* |
-| 🔁 Buffering on a slow source | Raise the read-ahead a bit in the media server settings |
-| 🔒 Stremio refuses the address | It needs `https`: turn on **Stremio Mode** |
-| 🌐 Website won't open | The device must be awake and the tunnel running; use the address shown in *Website version* |
-| 🧯 Anything else | Open **Logs**, copy the lines, and share them when you ask for help |
+If `cloudflared` isn't available on your device, the app offers to download it the first time you turn on Stremio Mode. A fixed link is registered again every 5 minutes while the tunnel runs.
 
----
+</details>
 
-## 🛠️ For developers: building the APK on GitHub
+<details>
+<summary><b>Build and release</b></summary>
 
 Upload the project to a GitHub repository (branch `main`). The *Build APK* workflow (`.github/workflows/build-apk.yml`) builds an installable APK; get it from the run's *Artifacts* or from the *latest* release. To sign with your own key, add the repository secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`; without them the sideload key in `ci/` is used.
 
-## 🛠️ Building from source
+### Building from source
 
 ```bash
 ./gradlew :androidApp:assembleRelease                        # Android apk (signed when a keystore is configured)
@@ -230,12 +316,25 @@ git commit -am "Release v1.6.1" && git tag v1.6.1 && git push origin main v1.6.1
 
 On start the app looks at the releases of this repository. If a newer version with a file for your platform exists, a dialog shows its release notes and offers **Update**, **Later** or **Skip this version**. The rolling *latest* build is not a version and is never offered.
 
+</details>
+
+---
+
+## 🤖 Made with AI
+
+The changes in this fork were written with AI (Claude) and come **as they are**, with no warranty. Expect a bug here and there. The maintainer isn't responsible for damage, lost data or account problems, or for what extensions, add-ons and websites provide. Only use it for content you have the right to access.
+
 ---
 
 ## 📄 License
 
-The original CNCVerse Bridge code is **all rights reserved** by its original author (see the [LICENSE](LICENSE) file). This fork does not change that license and grants no extra rights: it is shared only as a personal project, and any use, copying or redistribution of the original code needs the original author's permission.
+This app is **not open source**. You can read the code here, but that doesn't give you permission to reuse it. In plain words:
 
-Files that come from the Cloudstream project keep their own licenses and copyright notices and are not covered by the license above. Other third-party libraries keep their own licenses too.
+| | |
+|:-:|---|
+| 🔒 | **The original code is "all rights reserved"** and belongs to its original author |
+| ✋ | **Ask him first** before you copy, change, share or reuse it |
+| 🍴 | **This fork changes nothing about that** and can't give you extra rights |
+| 🧩 | **CloudStream files and other libraries** keep their own licenses |
 
-This fork's additions were produced with AI assistance; the AI-generated parts carry no warranty and no promise of fitness for any purpose.
+<sub>This is just a friendly summary. The [LICENSE](LICENSE) file is what counts.</sub>
