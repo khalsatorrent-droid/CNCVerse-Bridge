@@ -169,7 +169,11 @@ object WebSite {
         return body
     }
 
-    private suspend fun ApplicationCall.json(body: String) = respondText(body, ContentType.Application.Json)
+    private suspend fun ApplicationCall.json(body: String) {
+        // private library answers must not sit in a browser or proxy cache
+        response.header(HttpHeaders.CacheControl, "no-store")
+        respondText(body, ContentType.Application.Json)
+    }
 
     private suspend fun ApplicationCall.guard(): Boolean {
         if (authed()) return true

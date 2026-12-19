@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Website: faster, quieter, easier to use.** hls.js is now loaded only when a video actually needs it (it was ~400 KB on every page), Continue-watching cards, title posters, episode stills and cast photos load as they scroll into view, and a broken poster shows the title instead of a broken-image icon. The links panel no longer keeps its hidden buttons in the keyboard tab order.
+- **Website: one keyboard-shortcuts list.** Press `?` anywhere (or the *Keyboard shortcuts* button in Settings) to see every player key. The list was described in three different, incomplete places before. Escape now also closes the Settings / shortcuts dialog, and a dialog gives the focus back to the button that opened it.
+- **Website: screen-reader announcements and phone fixes.** Link-search progress, player messages and toasts are announced, and on touch screens the "remove from Continue watching", favourite and watched buttons are always visible and bigger.
+- **Website: private API answers are never cached.** Every `/web/api/*` JSON answer now carries `Cache-Control: no-store` (only the page itself did before).
+
 ## 1.10.58
 
 - **Fixed: music search worked but nothing played in Eclipse when the extension names only the song (Jhoomo).** Eclipse picks the song from the search answer by its title and artist, and plays nothing when none fits. Jhoomo's results have no artist, so the bridge listed every song with the extension's own name ("Sweet Like Candy - Jhoomo") and Eclipse never found "Camila Cabello - Sweet Like Candy" among them (the log showed searches and no "music stream" line after them). When a result has no artist, the bridge now takes it from the search: Eclipse searches "Artist Title", so the words around the song's title are the artist. The same artist is also used when the other music extensions are asked for a better link of the song.

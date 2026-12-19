@@ -78,7 +78,7 @@ video::cue{color:var(--cc,#fff);background:var(--cb,transparent);font-size:var(-
  <div id="pspin" class="hide"><i></i></div><div id="pflash"></div>
  <div id="ptop"><button class="pb" id="pclose" aria-label="Back" type="button">&#8592;</button><div class="tt"><div id="ptitle"></div><div id="psub"></div></div>
   <div class="pr"><button class="pb tx hide" id="pch" type="button">Channels</button><button class="pb tx hide" id="plinks" type="button">Links</button><button class="pb" id="pstat" aria-label="Stats" type="button">i</button></div></div>
- <div id="pnote"></div><div id="pmsg"></div><div id="pfix" class="hide"></div><div id="ptoast" class="hide"></div><div id="pskipb" class="hide"></div><div id="pstats" class="hide"></div>
+ <div id="pnote"></div><div id="pmsg" role="alert"></div><div id="pfix" class="hide"></div><div id="ptoast" class="hide" role="status" aria-live="polite"></div><div id="pskipb" class="hide"></div><div id="pstats" class="hide"></div>
  <div id="pbar">
   <div id="pseek" role="slider" aria-label="Seek" tabindex="0"><div id="pbuf"></div><div id="pprog"></div><div id="pknob"></div><div id="ptip" class="hide"></div></div>
   <div id="prow">
@@ -134,7 +134,7 @@ function orderList(list){if(!S('compat',true))return list;var by={},keys=[];list
 
 /* libraries that are only needed for some links are loaded when one comes up */
 var libs={};function lib(url,test){if(test())return Promise.resolve();if(libs[url])return libs[url];libs[url]=new Promise(function(ok,no){var s=document.createElement('script');s.src=url;s.onload=ok;s.onerror=function(){delete libs[url];no(new Error('lib'))};document.head.appendChild(s)});return libs[url]}
-var MPEGTS='https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.js',DASH='https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js';
+var MPEGTS='https://cdn.jsdelivr.net/npm/mpegts.js@1.7.3/dist/mpegts.js',DASH='https://cdn.jsdelivr.net/npm/dashjs@4.7.4/dist/dash.all.min.js',HLSURL='https://cdn.jsdelivr.net/npm/hls.js@1.5.17/dist/hls.min.js';
 
 var P={x:null,url:'',kind:'file',live:false,gen:0,key:'',ctx:null,poster:'',sub2:'',title:'',sub:null,subDelay:0,subWant:lsGet('cncSub')||'',startAt:0,fit:'contain',stats:false,localSubs:[]};
 var mp=null,eng=null,dash=null,stallT=null,bufT=null,silT=null,idleT=null,menuKind='',seeking=false,dragFrac=0,lastSave=0,toastT=null;
@@ -423,7 +423,7 @@ function play(x,title){var v=g('v');stopVideo();var gen=++P.gen;P.err='';P.x=x;P
    hls.on(Hls.Events.ERROR,function(_,d){if(!d.fatal||gen!==P.gen)return;P.err=String(d.details||d.type)+(d.response&&d.response.code?' HTTP '+d.response.code:'');if((d.details==='manifestIncompatibleCodecsError'||d.details==='bufferAddCodecError')&&autoSwitch('its format is not supported here'))return;if(d.type===Hls.ErrorTypes.NETWORK_ERROR&&net<(P.live?3:2)){net++;setTimeout(function(){if(hls&&gen===P.gen)hls.startLoad()},net*800);return}if(d.type===Hls.ErrorTypes.MEDIA_ERROR&&med<2){med++;if(med===2)hls.swapAudioCodec();hls.recoverMediaError();return}if(tvMode&&cur&&cur.auto)giveUp();else fail()});
    hls.on(Hls.Events.AUDIO_TRACKS_UPDATED,audRefresh);hls.on(Hls.Events.AUDIO_TRACK_SWITCHED,audRefresh);hls.on(Hls.Events.MANIFEST_PARSED,function(){qApply();audRefresh();ccAuto();updateBtns()});
    hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED,function(){ccAuto();updateBtns()});hls.on(Hls.Events.SUBTITLE_TRACK_SWITCH,updateBtns);hls.on(Hls.Events.LEVEL_SWITCHED,updateBtns);
-   hls.on(Hls.Events.LEVEL_LOADED,function(_,d){if(d&&d.details&&d.details.live&&!P.live){P.live=true;g('psub').textContent='Live';updateBtns()}})}else{v.src=url}};
+   hls.on(Hls.Events.LEVEL_LOADED,function(_,d){if(d&&d.details&&d.details.live&&!P.live){P.live=true;g('psub').textContent='Live';updateBtns()}})}else if(!window.Hls){lib(HLSURL,function(){return window.Hls}).then(function(){startHls()}).catch(function(){v.src=url})}else{v.src=url}};
  var plain=function(){v.src=url;var pr=v.play();if(pr&&pr.catch)pr.catch(function(){})};
  var startFile=function(){v.preload='auto';
   /* a file with several audio tracks goes through the media engine, which can switch them */
@@ -477,8 +477,10 @@ function mediaSession(){if(!('mediaSession' in navigator))return;try{var v=g('v'
 function closePlayer(){posSave();stopVideo();g('player').classList.add('hide');g('pnote').textContent='';cur=null;P.live=false;P.key='';if(fsOn())try{(document.exitFullscreen||document.webkitExitFullscreen).call(document)}catch(e){}try{if(document.pictureInPictureElement)document.exitPictureInPicture()}catch(e){}if(location.hash.indexOf('#/t/')===0||location.hash===''||location.hash==='#/')refreshMarks()}
 g('pclose').onclick=closePlayer;
 document.addEventListener('keydown',function(e){var open=!g('player').classList.contains('hide');
- if(e.key==='Escape'){if(open){var m=g('amenu');if(!m.classList.contains('hide'))m.classList.add('hide');else if(fsOn())toggleFs();else closePlayer()}else closePanel();return}
- var tag=e.target.tagName;if(!open||tag==='INPUT'||tag==='SELECT'||tag==='TEXTAREA'||e.ctrlKey||e.metaKey||e.altKey)return;if(tag==='BUTTON'&&(e.key===' '||e.key==='Enter'))return;var v=g('v'),k=e.key;wake();
+ if(e.key==='Escape'){if(!g('modal').classList.contains('hide')){closeModal();return}if(open){var m=g('amenu');if(!m.classList.contains('hide'))m.classList.add('hide');else if(fsOn())toggleFs();else closePlayer()}else closePanel();return}
+ var tag=e.target.tagName;if(tag==='INPUT'||tag==='SELECT'||tag==='TEXTAREA'||e.ctrlKey||e.metaKey||e.altKey)return;
+ if(e.key==='?'){e.preventDefault();showKeys();return}
+ if(!open)return;if(tag==='BUTTON'&&(e.key===' '||e.key==='Enter'))return;var v=g('v'),k=e.key;wake();
  if(k===' '||k==='k'){e.preventDefault();togglePlay()}else if(k==='ArrowRight'||k==='l'){e.preventDefault();skip(10)}else if(k==='ArrowLeft'||k==='j'){e.preventDefault();skip(-10)}
  else if(k==='ArrowUp'){e.preventDefault();v.muted=false;v.volume=Math.min(1,v.volume+.05)}else if(k==='ArrowDown'){e.preventDefault();v.volume=Math.max(0,v.volume-.05)}
  else if(k==='f'){toggleFs()}else if(k==='m'){v.muted=!v.muted}else if(k==='a'){if(!g('paud').classList.contains('hide'))openMenu('aud')}else if(k==='c'){if(P.sub||(hls&&hls.subtitleTrack>=0)){P.subDone=true;subOff()}else{P.subDone=false;var ks=langOrder();if(ks.length)showSub(ks[0],0)}}
