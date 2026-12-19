@@ -994,7 +994,7 @@ private class DirectMainApiWrapper(
         val seenSubtitleUrls: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val seenStreamUrls: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         try {
-            kotlinx.coroutines.withTimeoutOrNull(20_000) {
+            val finished = kotlinx.coroutines.withTimeoutOrNull(com.cncverse.stremiobridge.server.PluginThreads.LOAD_LINKS_TIMEOUT_MS) {
                 api.loadLinks(dataUrl, false, { sub: SubtitleFile ->
                     val stremioSub = (sub as Any).reflectToSubtitle(plugin.name)
                     if (stremioSub != null && seenSubtitleUrls.add(stremioSub.url)) {
@@ -1012,6 +1012,9 @@ private class DirectMainApiWrapper(
                         }
                     }
                 })
+            }
+            if (finished == null) {
+                ServerState.warn("loadLinks timed out after ${com.cncverse.stremiobridge.server.PluginThreads.LOAD_LINKS_TIMEOUT_MS / 1000}s for ${plugin.name}: kept ${streams.size} stream(s)")
             }
         } catch (e: Throwable) {
             val cause = e.cause?.message ?: e.message

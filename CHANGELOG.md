@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Extensions get their full time to answer.** An extension's link search was cut off after 20 seconds, while the provider around it is allowed 150 seconds. A multi-source extension that runs many scrapers (Eclipsia) was stopped silently and answered with no links at all. The limit is now 120 seconds, and a timeout is written to the log with how many links were kept, instead of passing silently.
+
 ## 1.10.62
 
 - **Website: faster, quieter, easier to use.** hls.js is now loaded only when a video actually needs it (it was ~400 KB on every page), Continue-watching cards, title posters, episode stills and cast photos load as they scroll into view, and a broken poster shows the title instead of a broken-image icon. The links panel no longer keeps its hidden buttons in the keyboard tab order.

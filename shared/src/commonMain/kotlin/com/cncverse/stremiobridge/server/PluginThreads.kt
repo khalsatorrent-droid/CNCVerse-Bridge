@@ -11,4 +11,11 @@ import kotlinx.coroutines.Dispatchers
  */
 object PluginThreads {
     val io: CoroutineDispatcher = Dispatchers.IO.limitedParallelism(96)
+
+    /**
+     * How long one extension's loadLinks may run. It used to be 20 s, while the provider around it is allowed 150 s:
+     * a multi-source extension that runs dozens of scrapers was cut off silently (withTimeoutOrNull logs nothing)
+     * and answered with no links at all.
+     */
+    const val LOAD_LINKS_TIMEOUT_MS = 120_000L
 }
