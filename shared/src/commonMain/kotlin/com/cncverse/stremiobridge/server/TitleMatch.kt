@@ -327,3 +327,94 @@ object MatchMemory {
         }, "match-memory-save").apply { isDaemon = true; start() }
     }
 }
+
+
+/**
+ * Movies and series: links by which an extension built on TMDB (StreamPlay, Eclipsia, ...) opens a title, the same for every
+ * title but its id - learned from matches whose page confirmed the id ("https://x/movie/{tmdb}", "{\"id\":{tmdb},...}").
+ * A link that also carries the title's name, year or poster is never learned (it would bring the old title along).
+ * Kept per extension and kind (movie / series), at most 3 each, on disk.
+ */
+object IdLinks {
+    private const val TTL_MS = 30L * 24 * 3600_000
+    private val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+    @kotlinx.serialization.Serializable
+    private data class Tpl(val tpl: String, val hits: Int, val at: Long)
+    private val map = ConcurrentHashMap<String, List<Tpl>>()
+    @Volatile private var file: File? = null
+    private val lock = Any()
+
+    fun init(cacheDir: String) {
+        val f = File(cacheDir, "id_links.json")
+        file = f
+        runCatching { if (f.exists()) map.putAll(json.decodeFromString<Map<String, List<Tpl>>>(f.readText())) }
+        val now = System.currentTimeMillis()
+        map.replaceAll { _, l -> l.filter { now - it.at < TTL_MS } }
+        map.entries.removeIf { it.value.isEmpty() }
+    }
+
+    private fun kind(type: String) = if (type == "movie") "movie" else "series"
+
+    private fun decoded(u: String) = runCatching { java.net.URLDecoder.decode(u, "UTF-8") }.getOrDefault(u)
+
+    private fun tmdbRx(tmdb: String, type: String): Regex {
+        val path = if (type == "movie") "movie" else "tv"
+        return Regex("(?:tmdb[a-z_]*|(?<![a-z])id|/$path)[\"'\\s:=/_-]{1,4}" + Regex.escape(tmdb) + "(?![0-9])", RegexOption.IGNORE_CASE)
+    }
+    private fun imdbRx(imdb: String) = Regex("(?<![0-9a-z])" + Regex.escape(imdb) + "(?![0-9])", RegexOption.IGNORE_CASE)
+
+    /** Whether [url] carries the IMDb id, or the TMDB id where it is named as one (not a bare number elsewhere). */
+    fun carriesId(url: String, imdb: String?, tmdb: String?, type: String): Boolean {
+        val u = decoded(url)
+        return (imdb != null && imdbRx(imdb).containsMatchIn(u)) || (tmdb != null && tmdbRx(tmdb, type).containsMatchIn(u))
+    }
+
+    fun learn(api: String, type: String, url: String, imdb: String?, tmdb: String?, title: String, year: Int?) {
+        val tpl = when {
+            imdb != null && imdbRx(imdb).findAll(url).count() == 1 -> url.replace(imdbRx(imdb), "{imdb}")
+            tmdb != null && tmdbRx(tmdb, type).findAll(url).count() == 1 -> {
+                val m = tmdbRx(tmdb, type).find(url)!!
+                url.substring(0, m.range.last + 1 - tmdb.length) + "{tmdb}" + url.substring(m.range.last + 1)
+            }
+            else -> return
+        }
+        val rest = decoded(tpl).lowercase()
+        // the title's own name, year or poster in the link: not a link for every title
+        val words = title.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 4 }
+        if (words.any { rest.contains(it) }) return
+        if (year != null && rest.contains(year.toString())) return
+        if (rest.contains("image.tmdb") || rest.contains("poster") || rest.contains(".jpg") || rest.contains(".png")) return
+        if (rest.length > 600) return
+        val key = "$api|${kind(type)}"
+        val now = System.currentTimeMillis()
+        val old = map[key].orEmpty()
+        val same = old.find { it.tpl == tpl }
+        val next = (listOf(Tpl(tpl, (same?.hits ?: 0) + 1, now)) + old.filter { it.tpl != tpl })
+            .sortedByDescending { it.hits }.take(3)
+        if (same != null && now - same.at < 12 * 3600_000L) { map[key] = next; return }
+        if (map.size > 2_000) map.clear()
+        map[key] = next
+        save()
+    }
+
+    /** The learned links of [api] filled with this title's ids (most used first). */
+    fun linksFor(api: String, type: String, imdb: String?, tmdb: String?): List<String> =
+        map["$api|${kind(type)}"].orEmpty().mapNotNull { t ->
+            when {
+                t.tpl.contains("{imdb}") && imdb != null -> t.tpl.replace("{imdb}", imdb)
+                t.tpl.contains("{tmdb}") && tmdb != null -> t.tpl.replace("{tmdb}", tmdb)
+                else -> null
+            }
+        }.distinct()
+
+    private val savePlanned = java.util.concurrent.atomic.AtomicBoolean(false)
+    private fun save() {
+        if (file == null || !savePlanned.compareAndSet(false, true)) return
+        Thread({
+            runCatching { Thread.sleep(5_000) }
+            savePlanned.set(false)
+            val f = file ?: return@Thread
+            runCatching { synchronized(lock) { f.writeTextAtomic(json.encodeToString(map.toMap())) } }
+        }, "id-links-save").apply { isDaemon = true; start() }
+    }
+}

@@ -439,6 +439,7 @@ object StremioServer {
             MediaServer.init(cacheDir)
             runCatching { NameStore.init(cacheDir) }
             runCatching { MatchMemory.init(cacheDir) }
+            runCatching { IdLinks.init(cacheDir) }
             // settings saved before the store was ready at the first lookup are read now
             runCatching { com.cncverse.stremiobridge.network.DohConfig.reload() }
             runCatching { SubtitleTools.init(cacheDir) }
@@ -4093,6 +4094,34 @@ object StremioServer {
 
     private val localTitleCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
+    private val tmdbOfImdbCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /** TMDB's id of an IMDb movie / series ("tt1160419" -> "438631"), or null. */
+    private suspend fun tmdbIdOfImdb(type: String, tt: String): String? {
+        val mediaType = if (type == "movie") "movie" else "tv"
+        val key = "$mediaType:$tt"
+        tmdbOfImdbCache[key]?.let { return it.ifEmpty { null } }
+        return try {
+            val found = ((fetchTmdbJson("find/$tt?external_source=imdb_id")?.get(if (mediaType == "tv") "tv_results" else "movie_results")
+                as? kotlinx.serialization.json.JsonArray)?.firstOrNull() as? kotlinx.serialization.json.JsonObject)
+                ?.get("id")?.jsonPrimitive?.contentOrNull
+            if (tmdbOfImdbCache.size > 5_000) tmdbOfImdbCache.clear()
+            tmdbOfImdbCache[key] = found.orEmpty()
+            found
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) { null }
+    }
+
+    /**
+     * Search results whose own link carries the title's id: the IMDb id as is, or the TMDB id where a link names it as one
+     * ("tmdb", an "id" field, a /movie/ or /tv/ path) - a bare number elsewhere in a link is not taken for it.
+     */
+    private fun idHitsOf(results: List<SearchResult>, imdb: String?, tmdb: String?, type: String): List<SearchResult> {
+        if (imdb == null && tmdb == null) return emptyList()
+        return results.filter { r -> IdLinks.carriesId(r.url, imdb, tmdb, type) }
+    }
+
     /**
      * TMDB's title of a movie / series in [lang] ("de": "Haus des Geldes" for "Money Heist"): sites in another language list
      * the item under it. Null when TMDB has none other than the main title. (upstream)
@@ -4164,7 +4193,7 @@ object StremioServer {
      * have the episode (the season can come from the entry's title). Nothing fits: up to two other spellings are searched.
      */
     private suspend fun matchGeneric(
-        api: MainApiWrapper, type: String, id: String, title: String, year: Int?, firstResults: List<SearchResult>,
+        api: MainApiWrapper, type: String, id: String, title: String, year: Int?, firstSearch: suspend () -> List<SearchResult>,
     ): GenericMatch? {
         val cacheKey = api.internalName
         val parsed = ExternalIds.parse(id)
@@ -4179,6 +4208,15 @@ object StremioServer {
         val memKey = MatchMemory.key(api.internalName, id, season)
         val tried = HashSet<String>()
         var noEpisode = false
+        // the TMDB id of the title (an IMDb request: looked up once through TMDB, cached)
+        var tmdbLooked = false
+        var tmdbFound: String? = wantTmdb
+        suspend fun tmdbKey(): String? {
+            if (tmdbFound != null || tmdbLooked) return tmdbFound
+            tmdbLooked = true
+            tmdbFound = wantImdb?.let { tmdbIdOfImdb(type, it) }
+            return tmdbFound
+        }
 
         suspend fun loadInfo(url: String): MediaInfo? = try {
             SearchLoadCache.getLoad(cacheKey, url)?.info
@@ -4192,6 +4230,8 @@ object StremioServer {
         fun idVerdict(mi: MediaInfo): Boolean? {
             if (wantImdb != null && mi.imdbId != null) return mi.imdbId.equals(wantImdb, true)
             if (wantTmdb != null && mi.tmdbId != null) return mi.tmdbId == wantTmdb
+            // an IMDb request whose TMDB id is known (looked up for the id checks below): a page with only a TMDB id
+            if (tmdbFound != null && mi.tmdbId != null) return mi.tmdbId == tmdbFound
             return null
         }
 
@@ -4249,6 +4289,7 @@ object StremioServer {
                     val m = pick.first
                     ServerState.debug("[${api.name}] Match: '${m.match.name}' ($how${if (pick.second == true) ", id confirmed" else ""})")
                     MatchMemory.put(memKey, m.match.url, m.match.name)
+                    if (pick.second == true) runCatching { IdLinks.learn(api.internalName, type, m.match.url, wantImdb ?: m.info.imdbId, tmdbKey() ?: m.info.tmdbId, title, year) }
                     return m
                 }
             }
@@ -4260,6 +4301,24 @@ object StremioServer {
             tryCandidates(listOf(SearchResult(name, url, null, type, null)), "remembered page", 1)?.let { return it }
             MatchMemory.forget(memKey)
         }
+
+        // 1b. by id, without searching: an extension built on TMDB (StreamPlay, Eclipsia, ...) opens a title by a link that is
+        //     the same for every title but its TMDB / IMDb id - learned from an earlier match whose page confirmed the id.
+        //     Taken only when the page opened this way confirms the id again (a different or missing id: the search runs).
+        run {
+            val links = IdLinks.linksFor(api.internalName, type, wantImdb, tmdbKey())
+            for (u in links) {
+                if (u in tried) continue
+                tried += u
+                val mi = loadInfo(u) ?: continue
+                if (idVerdict(mi) != true) { ServerState.debug("[${api.name}] id link $u did not confirm the id"); continue }
+                val m = accept(SearchResult(mi.name.ifBlank { title }, u, null, type, mi.year), mi) ?: continue
+                ServerState.debug("[${api.name}] Match: '${m.match.name}' (by id, no search)")
+                MatchMemory.put(memKey, m.match.url, m.match.name)
+                return m
+            }
+        }
+        val firstResults = firstSearch()
 
         // 2. the scored results of the first search, plus today's picks (exact "<title> season N" post, exact / partial title, fuzzy)
         // every result of every search, for the CineStream fallback pass at the end
@@ -4280,6 +4339,13 @@ object StremioServer {
             return (ranked + legacy).distinctBy { it.url }
         }
         var budget = 5
+        // 2a. a result whose own link carries the title's TMDB / IMDb id ("Dune" finds four films; the one with id 438631 is it)
+        //     goes first, whatever its name
+        val idHits = idHitsOf(firstResults, wantImdb, tmdbKey(), type)
+        if (idHits.isNotEmpty()) {
+            ServerState.debug("[${api.name}] ${idHits.size} result(s) carry the title's id: ${idHits.take(3).joinToString { "'${it.name}'" }}")
+            tryCandidates(idHits, "id in the result's link", 3)?.let { return it }
+        }
         val first = candidatesOf(firstResults)
         tryCandidates(first, "search '$title'", budget)?.let { return it }
         budget -= minOf(budget, first.size)
@@ -4438,8 +4504,28 @@ object StremioServer {
         // in it - no guessing from TMDB seasons or similar names. Only when that finds nothing, the other ways below.
         if (type != "movie" && !id.startsWith("probe_")) kitsuExactStreams(api, id, title, year)?.let { return it }
 
-        ServerState.debug("[${api.name}] Searching for '$title'")
         val cacheKey = api.internalName
+        // Movies and series: the page is found by its TMDB / IMDb id where the extension allows it (no search at all), else
+        // every fitting search result is scored and up to 4 are opened, the extension's own ids confirm a page, and a page
+        // without the episode makes way for the next one
+        if (anime == null && !id.startsWith("probe_")) {
+            val firstSearch: suspend () -> List<SearchResult> = {
+                ServerState.debug("[${api.name}] Searching for '$title'")
+                try {
+                    SearchLoadCache.getSearch(cacheKey, title)
+                        ?: api.searchTimed(title).also { SearchLoadCache.putSearch(cacheKey, title, it) }
+                } catch (e: Throwable) {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    // the other spellings and the IMDb id are still searched (one spelling can break a site's search)
+                    ServerState.warn("[STREAM_ERROR] [${api.name}] Search failed: ${e.message}")
+                    emptyList()
+                }
+            }
+            val m = matchGeneric(api, type, id, title, year, firstSearch) ?: return emptyList()
+            return linksFor(api, m.match.name, m.dataUrl, m.episodeLabel, title, year)
+        }
+
+        ServerState.debug("[${api.name}] Searching for '$title'")
         val searchResults = try {
             SearchLoadCache.getSearch(cacheKey, title)
                 ?: api.searchTimed(title).also { SearchLoadCache.putSearch(cacheKey, title, it) }
@@ -4455,13 +4541,6 @@ object StremioServer {
             emptyList<SearchResult>()
         }
         ServerState.debug("[${api.name}] Found ${searchResults.size} results")
-
-        // Movies and series: every fitting result is scored and up to 4 are opened, the extension's own IMDb / TMDB ids
-        // confirm a page, and a page without the episode makes way for the next one
-        if (anime == null && !id.startsWith("probe_")) {
-            val m = matchGeneric(api, type, id, title, year, searchResults) ?: return emptyList()
-            return linksFor(api, m.match.name, m.dataUrl, m.episodeLabel, title, year)
-        }
 
         val requestedSeason = if ((type == "series" || type == "anime") && id.contains(":")) ExternalIds.parse(id)?.season else null
 
