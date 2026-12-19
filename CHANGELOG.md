@@ -6,6 +6,7 @@
 - **Website: one keyboard-shortcuts list.** Press `?` anywhere (or the *Keyboard shortcuts* button in Settings) to see every player key. The list was described in three different, incomplete places before. Escape now also closes the Settings / shortcuts dialog, and a dialog gives the focus back to the button that opened it.
 - **Website: screen-reader announcements and phone fixes.** Link-search progress, player messages and toasts are announced, and on touch screens the "remove from Continue watching", favourite and watched buttons are always visible and bigger.
 - **Website: private API answers are never cached.** Every `/web/api/*` JSON answer now carries `Cache-Control: no-store` (only the page itself did before).
+- **Anime search and matching: more spellings, fewer misses.** A sequel written as a roman numeral or a number ("… II" / "… 2") and "&" / "and" are now tried both ways, for every known title of the show (variants used to come from the first four names only), and two titles whose words begin the same are scored as a match even when the site writes them in another order ("Kimetsu Yaiba" for "Yaiba Kimetsu"). New tests cover the spellings and the scoring.
 
 ## 1.10.58
 

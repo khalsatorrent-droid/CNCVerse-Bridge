@@ -461,6 +461,14 @@ object AnimeMatcher {
         return 2.0 * common / ((a.length - 1) + (b.length - 1))
     }
 
+    /** Every word of [query] begins a word of [candidate] (how anime sites often spell a title). */
+    private fun covers(query: String, candidate: String): Boolean {
+        val q = query.split(' ').filter { it.isNotBlank() }
+        val c = candidate.split(' ').filter { it.isNotBlank() }
+        if (q.size < 2 || c.size < q.size) return false
+        return q.all { w -> c.any { it.startsWith(w) } }
+    }
+
     /** 0..1 how well one search result fits [info] (or its [wantedTitles]). */
     fun score(result: SearchResult, info: AnimeInfo, wantedSeason: Int?): Double {
         val nr = normalize(result.name)
@@ -476,7 +484,11 @@ object AnimeMatcher {
                 bt == br -> 1.0
                 br.isNotEmpty() && bt.isNotEmpty() && (" $br ".contains(" $bt ") || " $bt ".contains(" $br ")) ->
                     0.9 * minOf(br.length, bt.length).toDouble() / maxOf(br.length, bt.length).coerceAtLeast(1).toDouble() + 0.1
-                else -> dice(br, bt)
+                else -> {
+                    val d = dice(br, bt)
+                    // word order aside, every title word starts a result word ("Kimetsu no Yaiba" / "Yaiba Kimetsu")
+                    if (covers(bt, br)) maxOf(d, 0.7 + 0.3 * minOf(1.0, bt.length.toDouble() / br.length.coerceAtLeast(1))) else d
+                }
             }
             val st = seasonNumber(nt) ?: wantedSeason ?: info.seasonHint
             val seasonWanted = st ?: 1
@@ -514,7 +526,7 @@ object AnimeMatcher {
         }
         // 1. every known title as it is (romaji, English, synonyms) - the first ones, then their usual respellings, then the rest
         for (t in info.titles.take(8)) add(t)
-        for (t in info.titles.take(4)) for (v in variants(t)) add(v)
+        for (t in info.titles) for (v in variants(t)) add(v)
         for (t in info.titles.drop(8)) add(t)
         // 2. without season / part words: sites often list "Title" and "Title 2nd Season" under the plain name
         for (t in info.titles) add(base(normalize(t)))
@@ -601,10 +613,14 @@ object AnimeMatcher {
     private val LETTERS_DIGITS = Regex("(\\p{L}{2,})(\\d{2,})")
     private val LV_NUMBER = Regex("\\blv\\.?\\s*(\\d+)", RegexOption.IGNORE_CASE)
     private val LEVEL_NUMBER = Regex("\\blevel\\s*(\\d+)", RegexOption.IGNORE_CASE)
+    private val ROMAN_WORD = Regex("\\b(iv|iii|ii|i)\\b", RegexOption.IGNORE_CASE)
+    private val ARABIC_WORD = Regex("\\b([2-5])\\b")
+    private val AND_WORD = Regex("\\band\\b", RegexOption.IGNORE_CASE)
 
     /**
-     * How sites usually respell a title: "Lv999 no Murabito" / "Lv 999 no Murabito" / "Level 999 no Murabito", and without a
-     * leading "The". Only different spellings are returned.
+     * How sites usually respell a title: "Lv999 no Murabito" / "Lv 999 no Murabito" / "Level 999 no Murabito", without a
+     * leading "The", a sequel as a roman numeral or a number ("Mob Psycho 100 II" / "Mob Psycho 100 2"), and "&" for
+     * "and". Only different spellings are returned.
      */
     fun variants(title: String): List<String> {
         val t = title.trim()
@@ -613,6 +629,18 @@ object AnimeMatcher {
         out += LETTERS_DIGITS.replace(t) { it.groupValues[1] + " " + it.groupValues[2] }
         out += LV_NUMBER.replace(t) { "Level " + it.groupValues[1] }
         out += LEVEL_NUMBER.replace(t) { "Lv" + it.groupValues[1] }
+        if (ROMAN_WORD.containsMatchIn(t)) out += ROMAN_WORD.replace(t) { m ->
+            when (m.groupValues[1].lowercase()) {
+                "i" -> "1"; "ii" -> "2"; "iii" -> "3"; else -> "4"
+            }
+        }
+        if (ARABIC_WORD.containsMatchIn(t)) out += ARABIC_WORD.replace(t) { m ->
+            when (m.groupValues[1]) {
+                "2" -> "II"; "3" -> "III"; "4" -> "IV"; else -> "V"
+            }
+        }
+        if (t.contains("&")) out += t.replace("&", "and").replace(Regex("\\s+"), " ").trim()
+        if (AND_WORD.containsMatchIn(t)) out += AND_WORD.replace(t, "&")
         return out.filter { it != t && it.length >= 3 }
     }
 
