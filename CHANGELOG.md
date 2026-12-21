@@ -2,6 +2,8 @@
 
 ## 1.10.63
 
+- **Configure page for the add-on.** Stremio's Configure button now opens a page (/configure) where the stream settings can be edited and extensions can be installed, removed or switched on and off, with the repositories managed there too. It is only reachable from the device running the bridge or from the same local network.
+- **Links keep arriving while a video plays (website).** Once a link starts, the search keeps running and every new link is added to the player's Links list instead of being lost until a reload. The FORCE REFRESH entry now says that new links are saved as the extensions answer, and the refresh page explains that reopening the title shows what has been found so far.
 - **Extensions get their full time to answer.** An extension's link search was cut off after 20 seconds, while the provider around it is allowed 150 seconds. A multi-source extension that runs many scrapers (Eclipsia) was stopped silently and answered with no links at all. The limit is now 120 seconds, and a timeout is written to the log with how many links were kept, instead of passing silently.
 
 ## 1.10.62

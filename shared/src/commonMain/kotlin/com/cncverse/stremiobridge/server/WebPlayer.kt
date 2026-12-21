@@ -394,7 +394,8 @@ function switchLink(x){if(!cur||!cur.list)return;var v=g('v'),t=P.live?0:v.curre
 var pendingCtx=null;
 function pick(list,x,title,live){P.recon=0;tvMode=!!live;var v=g('v'),pc=live?null:pendingCtx,same=!pc||pc.key===P.key,t=(!live&&same&&!g('player').classList.contains('hide')&&v.currentTime>5)?v.currentTime:0;cur={list:list,idx:list.indexOf(x),title:title,auto:false};setTvUi(tvMode);P.startAt=t;
  if(pc){P.ctx=pc;P.key=pc.key;P.poster=pc.poster||'';P.sub2=pc.sub2||''}else if(live){P.ctx=null;P.key='';P.sub2=''}
- play(x,title)}
+ play(x,title);
+ if(!live&&P.key)startMerge(P.key.split(':').length>2?'series':'movie',P.key,title)}
 function showFix(msg){var f=g('pfix');f.textContent='';f.appendChild(el('div',null,msg));var abs=absUrl();var a=el('a',null,'Open in VLC');a.href='#';a.onclick=function(e){e.preventDefault();openVlc()};f.appendChild(a);
  var l=el('button',null,'Other links');l.type='button';l.onclick=function(){g('plinks').click()};f.appendChild(l);var b=el('button',null,'Copy link');b.type='button';b.onclick=copyUrl;f.appendChild(b);var c=el('button',null,'Hide');c.type='button';c.onclick=function(){f.classList.add('hide')};f.appendChild(c);f.classList.remove('hide')}
 function noSound(v){if(v.paused||v.currentTime<2||v.muted||v.volume===0)return false;

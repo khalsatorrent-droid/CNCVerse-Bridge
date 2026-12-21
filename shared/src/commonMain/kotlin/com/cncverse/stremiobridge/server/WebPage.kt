@@ -465,7 +465,22 @@ g('shade').onclick=closePanel;g('pcl').onclick=closePanel;
 function fix(u){var b=(cfg.bases||[]).slice().sort(function(a,c){return c.length-a.length});for(var i=0;i<b.length;i++){if(u.indexOf(b[i])===0)return location.origin+u.slice(b[i].length)}return u}
 var SKIP=/force refresh|support the project/i;
 function resOf(x){var m=((x.name||'')+' '+(x.description||x.title||'')).match(/(2160|1440|1080|720|576|480|360)p/i);if(m)return m[1]+'p';if(/\b4k\b/i.test((x.name||'')+(x.description||'')))return '2160p';return ''}
-function streams(type,id,s,e,title,year,auto){var sid='tmdb:'+id+(s!=null?(':'+s+':'+e):'');var t=type==='tv'?'series':'movie';var sub2=type==='tv'?('S'+s+' E'+e):'';
+var mergeGen=0,mergeT=null;
+/* While a link plays, the search goes on: every few seconds the new links are added to the
+   sources list (the Links button), so a late extension is not lost. Stops when the search
+   ends or another title is opened. */
+function startMerge(t,sid,title){var gen=++mergeGen;clearTimeout(mergeT);var loop=function(){
+ fetch('/web/api/streams?type='+t+'&id='+encodeURIComponent(sid),{credentials:'same-origin'}).then(function(r){if(r.status===401){showLogin();throw new Error('auth')}if(!r.ok)throw new Error('http');return r.json()}).then(function(d){
+  if(gen!==mergeGen||!cur||cur.title!==title)return;
+  var list=orderList((d.streams||[]).filter(function(x){return x.url&&!SKIP.test((x.name||'')+' '+(x.description||x.title||''))}));
+  var have={};cur.list.forEach(function(x){have[x.url]=1});var add=0;
+  list.forEach(function(x){if(x.url&&!have[x.url]){have[x.url]=1;cur.list.push(x);add++}});
+  if(add){if(cur.list.length>1)g('plinks').classList.remove('hide');
+   if(g('panel').classList.contains('on'))render(cur.list,title,function(){},false,true);
+   g('pst').textContent='Playing - '+add+' new link(s) added to the list.'}
+  if(!d.finished)mergeT=setTimeout(loop,3000)}).catch(function(e){if(e.message==='auth')return;mergeT=setTimeout(loop,5000)})};
+ mergeT=setTimeout(loop,3000)}
+function streams(type,id,s,e,title,year,auto){mergeGen++;clearTimeout(mergeT);var sid='tmdb:'+id+(s!=null?(':'+s+':'+e):'');var t=type==='tv'?'series':'movie';var sub2=type==='tv'?('S'+s+' E'+e):'';
  pendingCtx={type:type,id:id,s:s,e:e,title:title,year:year,key:sid,poster:(curMeta&&String(curMeta.id)===String(id))?curMeta.poster:'',sub2:sub2};subPool=[];P.localSubs=[];
  streamRun++;g('pht').textContent=title+(sub2?'  '+sub2:'');g('phs').textContent=[year,type==='tv'?'Series':'Movie'].filter(Boolean).join('  ');g('pst').textContent='';g('chips').textContent='';
  var pl=g('pl');if(!auto){g('panel').classList.add('on');g('shade').classList.add('on')}else{g('pnote').textContent='Finding the best link for '+title+'  '+sub2;g('pspin').classList.remove('hide')}

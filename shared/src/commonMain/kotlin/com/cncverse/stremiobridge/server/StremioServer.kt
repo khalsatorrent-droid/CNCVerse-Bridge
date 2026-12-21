@@ -799,6 +799,8 @@ object StremioServer {
         routing {
             // The website version (off unless switched on in the app): /home and /web/...
             with(WebSite) { webRoutes() }
+            // The add-on's configure page (local network only): /configure and /configure/api/...
+            with(WebConfigure) { configureRoutes() }
             // Configuration lives in the app; the root just says the addon is up
             get("/") {
                 call.respondText(
@@ -1755,7 +1757,7 @@ object StremioServer {
         val state = when {
             st == null -> "📦 Saved results (no live search state): reload if something is missing"
             st.finished -> "✅ Search complete: all ${st.total} source(s) answered"
-            else -> "⏳ Search still running: ${st.done.get()}/${st.total} source(s) done - reload the list in a few seconds"
+            else -> "⏳ Search still running: ${st.done.get()}/${st.total} source(s) done - new links are saved as extensions answer, reopen this list to see them"
         }
         val sources = when {
             st == null || perSource == null -> ""
@@ -1799,7 +1801,7 @@ object StremioServer {
             "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
                 "<title>Refreshing</title><style>body{font-family:sans-serif;background:#000;color:#eee;padding:24px;max-width:480px;margin:auto}</style></head><body>" +
                 "<h2>🔄 Refreshing</h2><p>The saved results for <b>$safe</b> were removed and a complete new search started.</p>" +
-                "<p>Go back and open the title again in about a minute: the new results are saved for the next time.</p></body></html>",
+                "<p>New links are saved as the extensions answer, so reopening the title shows what has been found so far - no need to wait for the whole search.</p></body></html>",
             ContentType.Text.Html,
         )
     }
@@ -2295,7 +2297,7 @@ object StremioServer {
             types       = types.map { CatalogTypeName.outward(it) }.distinct(),
             resources   = if (hasCatalogs) listOf("catalog", "meta", "stream", "subtitles") else listOf("meta", "stream", "subtitles"),
             catalogs    = catalogs.map { if (it.type == CatalogTypeName.DEFAULT) it.copy(type = CatalogTypeName.outward(it.type)) else it },
-            behaviorHints = BehaviorHints(configurable = false),
+            behaviorHints = BehaviorHints(configurable = true),
         )
     }
 
