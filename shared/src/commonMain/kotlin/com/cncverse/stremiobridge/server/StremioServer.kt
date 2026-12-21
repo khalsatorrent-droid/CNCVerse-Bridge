@@ -440,6 +440,8 @@ object StremioServer {
             runCatching { NameStore.init(cacheDir) }
             runCatching { MatchMemory.init(cacheDir) }
             runCatching { IdLinks.init(cacheDir) }
+            TitleLinks.freshLinks = { ref -> freshLinksFor(ref) }
+            TitleLinks.prepareNext = { ref -> prepareNextEpisode(ref) }
             // settings saved before the store was ready at the first lookup are read now
             runCatching { com.cncverse.stremiobridge.network.DohConfig.reload() }
             runCatching { SubtitleTools.init(cacheDir) }
@@ -1387,6 +1389,8 @@ object StremioServer {
         // the best direct links are opened now, so their slow start (the source resolving the file) is over when one is chosen
         // (not for the website's growing lists: their best links change while the search runs)
         if (!fast && !forWeb) runCatching { MediaServer.prewarm(safeOut) }
+        // which title each link belongs to, and the title's other links (failover, fresh links and the next episode use them)
+        if (!forWeb) runCatching { TitleLinks.note(type, id, safeOut, Profiles.element()) }
         return Prepared(streams, out, safeOut, trace)
     }
 
@@ -4163,6 +4167,48 @@ object StremioServer {
         }
 
     private val localTitleCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+    /**
+     * A fresh link for a file whose host refuses it now (it ran out during a long pause): the extension that found it searches
+     * the title again, past every saved result. Movies and series only (anime finds its entries another way).
+     */
+    private suspend fun freshLinksFor(ref: TitleLinks.Ref): List<MediaSource> = withContext(ref.ctx) {
+        if (ref.type != "movie" && ref.type != "series") return@withContext emptyList()
+        val provider = ref.provider ?: return@withContext emptyList()
+        val ext = ExternalIds.parse(ref.id) ?: return@withContext emptyList()
+        val (title, year) = resolveExternal(ref.type, ext) ?: return@withContext emptyList()
+        val apis = loadedApis.filter { it.name == provider && !isGloballyDisabled(it) }
+        apis.flatMap { api ->
+            runCatching { doBuildGenericStreamsForApi(api, ref.type, ref.id, title, year) }.getOrDefault(emptyList())
+        }.mapNotNull { st ->
+            val u = st.url?.takeIf { it.startsWith("http") } ?: return@mapNotNull null
+            MediaSource(u, st.behaviorHints?.proxyHeaders?.request.orEmpty())
+        }
+    }
+
+    private val nextPrepared = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * The next episode, prepared while this one plays (at 80 %): searched like a request would be (its list is saved, so
+     * pressing "next" answers at once) and the start of its best link downloaded, so it starts instantly.
+     */
+    private fun prepareNextEpisode(ref: TitleLinks.Ref) {
+        streamSearchScope.launch(pluginDispatcher + ref.ctx) {
+            val ext = ExternalIds.parse(ref.id) ?: return@launch
+            val counts = if (ext.season != null && ext.scheme in setOf("imdb", "tmdb", "tvdb")) runCatching { tmdbAllSeasonCounts(ext) }.getOrNull() else null
+            val next = TitleLinks.nextEpisodeId(ref.id, counts) ?: return@launch
+            val key = "${ref.type}:$next"
+            val now = System.currentTimeMillis()
+            if (now - (nextPrepared[key] ?: 0L) < 30 * 60_000L) return@launch
+            if (nextPrepared.size > 500) nextPrepared.clear()
+            nextPrepared[key] = now
+            ServerState.info("[Next] ${ref.type}/${ref.id} is 80 % watched - getting ${next} ready")
+            val built = runCatching { buildStreams(ref.type, next) }.getOrNull() ?: return@launch
+            val prep = runCatching { prepareStreams(ref.type, next, built, now) }.getOrNull() ?: return@launch
+            runCatching { MediaServer.prewarm(prep.safeOut, max = 1, force = true) }
+            ServerState.info("[Next] $next ready: ${prep.safeOut.size} link(s), the best one is opening")
+        }
+    }
 
     private val tmdbOfImdbCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 

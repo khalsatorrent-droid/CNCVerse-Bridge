@@ -187,6 +187,16 @@ object MediaServer {
     private fun checkPlayback() {
         if (!prefs.enabled) return
         val now = System.currentTimeMillis()
+        // Next episode: at 80 % of an episode that is being watched, the next one is searched and its best link opened ahead of time
+        for (e in files.values) {
+            if (e.nextPrepared || e.warmOnly || e.total <= 0 || now - e.lastAccess > 60_000L || e.readers.isEmpty()) continue
+            val pos = playPos(e)
+            if (pos <= 0 || pos >= e.total || pos < e.total * 8 / 10) continue
+            e.nextPrepared = true
+            val ref = TitleLinks.refOf(e.id) ?: continue
+            if (ref.type == "movie" || ExternalIds.parse(ref.id)?.episode == null) continue
+            runCatching { TitleLinks.prepareNext?.invoke(ref) }
+        }
         for (e in files.values) {
             if (e.warmOnly || now - e.lastAccess > IDLE_STOP_MS || e.passthrough || !e.ready || e.complete || e.total <= 0 || !e.ranges || e.isPlaylist) continue
             val pos = playPos(e)
@@ -1081,9 +1091,16 @@ object MediaServer {
         }
     }
 
-    private class FileEntry(val id: String, val src: MediaSource, val dir: File) {
+    private class FileEntry(val id: String, firstSrc: MediaSource, val dir: File) {
+        /** The source downloads use: the registered one, or another link of the same file after a failover ([switchSource]). */
+        @Volatile var src: MediaSource = firstSrc
         /** The address downloads use: the registered one, or an alternate address of the same file that can seek. */
-        @Volatile var url: String = src.url
+        @Volatile var url: String = firstSrc.url
+        /** Failovers so far, and when the last attempt was (one attempt at a time, not more often than every 20 s). */
+        @Volatile var switches = 0
+        @Volatile var lastSwitchTry = 0L
+        /** The next episode was already prepared from this one (at 80 % played). */
+        @Volatile var nextPrepared = false
         val have = RangeSet()
         val store = ChunkStore(File(dir, "pieces2"))
         /** Bytes before this offset were watched and deleted (never counted as missing). */
@@ -1188,8 +1205,9 @@ object MediaServer {
      * time one is chosen. Each one downloads its first [PREWARM_BYTES] only, then lets go of the connection. Does nothing while a
      * video is being streamed or when the file is already on disk.
      */
-    fun prewarm(streams: List<StremioStream>, max: Int = 2) {
-        if (!prefs.enabled || !prefs.prewarm || root == null || max <= 0 || isStreaming()) return
+    fun prewarm(streams: List<StremioStream>, max: Int = 2, force: Boolean = false) {
+        // (force: the next episode, opened while the current one plays - only its first piece)
+        if (!prefs.enabled || !prefs.prewarm || root == null || max <= 0 || (!force && isStreaming())) return
         var n = 0
         for (s in streams) {
             if (n >= max) break
@@ -1530,6 +1548,81 @@ object MediaServer {
         e.floor = firstKept * ChunkStore.CHUNK
     }
 
+    /** The size of the file at [src] when it answers a range request (206), else null. */
+    private fun rangedTotal(client: okhttp3.OkHttpClient, src: MediaSource): Long? = runCatching {
+        client.newCall(requestFor(src, src.url, "bytes=0-1")).execute().use { r ->
+            if (r.code == 206) parseTotal(r.header("Content-Range")) else null
+        }
+    }.getOrNull()
+
+    /**
+     * Whether [src] carries exactly the file of [e]: same size, and 64 KB that are already on disk here (just behind the playing
+     * position) are the same bytes there. A file without such a piece on disk is taken on its size alone (a multi-megabyte
+     * video of exactly the same size is the same upload).
+     */
+    private fun sameFile(e: FileEntry, client: okhttp3.OkHttpClient, src: MediaSource): Boolean {
+        val total = rangedTotal(client, src) ?: return false
+        if (total != e.total) return false
+        val len = 64 * 1024
+        val near = maxOf(e.floor, playPos(e).coerceAtMost(e.total) - 4L * 1024 * 1024)
+        val at = listOf(near, e.floor, 0L).firstOrNull { p -> p >= e.floor && p + len <= e.total && e.have.contiguousEnd(p) >= p + len }
+            ?: return true
+        val mine = ByteArray(len)
+        runCatching { e.store.rw(false).use { it.read(at, mine, len) } }.getOrElse { return true }
+        return runCatching {
+            client.newCall(requestFor(src, src.url, "bytes=$at-${at + len - 1}")).execute().use { r ->
+                if (r.code != 206) return@use false
+                val theirs = r.body?.bytes() ?: return@use false
+                theirs.size == len && theirs.contentEquals(mine)
+            }
+        }.getOrDefault(false)
+    }
+
+    private const val MAX_SWITCHES = 4
+
+    /**
+     * Failover: another link of the same title that carries this very file takes over the download, from the byte reached, so
+     * the player never notices. The other links of the answer are tried first; when none is the same file, the extension that
+     * found this link is asked for the title again (a link that ran out during a long pause comes back fresh). Returns true
+     * when the source was switched.
+     */
+    private fun switchSource(e: FileEntry, why: String): Boolean {
+        val now = System.currentTimeMillis()
+        if (e.switches >= MAX_SWITCHES || now - e.lastSwitchTry < 20_000L || e.total <= 0 || !e.ranges) return false
+        e.lastSwitchTry = now
+        val ref = TitleLinks.refOf(e.id) ?: return false
+        val client = clientFor(e.id, e.src).newBuilder().readTimeout(15, TimeUnit.SECONDS).build()
+        fun take(src: MediaSource, how: String): Boolean {
+            val from = hostOf(e.url)
+            e.src = src
+            e.url = src.url
+            // closed ranges ("bytes=N-<end>") from now on: they work on every host that answered the checks above with 206
+            e.closedTotal = e.total
+            e.switches++
+            ServerState.info("[MediaServer] failover: $from $why - carrying on from ${playPos(e) / 1_048_576} MB on ${hostOf(src.url)} ($how, same file)")
+            return true
+        }
+        // 1. the other links of the answer, best first (a few: each costs a request or two)
+        val sibs = TitleLinks.siblings(ref, e.url).take(10)
+        for (l in sibs) {
+            if (e.stop) return false
+            if (sameFile(e, client, l.src)) return take(l.src, "another link" + (l.provider?.let { " from $it" } ?: ""))
+        }
+        // 2. a fresh link from the extension that found this one
+        val fresh = TitleLinks.freshLinks ?: return false
+        if (ref.provider == null) return false
+        ServerState.info("[MediaServer] ${hostOf(e.url)} $why - no other link is the same file, asking ${ref.provider} for a fresh one")
+        val links = runCatching {
+            kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeoutOrNull(45_000L) { fresh(ref) } }
+        }.getOrNull().orEmpty().filter { it.url != e.url }.distinctBy { it.url }.take(12)
+        for (src in links) {
+            if (e.stop) return false
+            if (sameFile(e, client, src)) return take(src, "fresh link from ${ref.provider}")
+        }
+        ServerState.warn("[MediaServer] failover: none of ${sibs.size + links.size} other link(s) of ${ref.type}/${ref.id} is the same file")
+        return false
+    }
+
     private fun runWorker(e: FileEntry) {
         var raf: ChunkStore.Rw? = null
         try {
@@ -1696,7 +1789,15 @@ object MediaServer {
                     // player's buffer ran out. Gives up after [MAX_DROPS] drops in a row with nothing received in between.
                     if (!e.ready || !e.ranges || e.total <= 0 || e.stop) throw t
                     if (e.dlBytes.get() > wroteBefore) drops = 0
-                    if (++drops > MAX_DROPS) throw t
+                    drops++
+                    // The host refuses the file (a link that ran out during a pause: 403 / 404 / 410) or keeps dropping it: another
+                    // link of the same title that carries the very same file takes over from the byte reached (failover), or the
+                    // extension is asked for a fresh link of it. Only when neither works does the download give up.
+                    val refused = t.message?.startsWith("HTTP 4") == true
+                    if (refused || drops > MAX_DROPS) {
+                        if (switchSource(e, t.message ?: "connection lost")) { drops = 0; cursor = pos; continue }
+                        if (drops > MAX_DROPS) throw t
+                    }
                     // from where this request started: the parts it did write are skipped (the next request starts at the first gap)
                     cursor = pos
                     ServerState.info("[MediaServer] ${hostOf(e.url)}: connection lost (${t.message}) - asking again (try $drops)")
