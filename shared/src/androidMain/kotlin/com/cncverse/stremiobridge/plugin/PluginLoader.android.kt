@@ -513,6 +513,9 @@ private class ReflectionMainApiWrapper(
     override suspend fun loadLinks(dataUrl: String): List<StremioStream> = withContext(com.cncverse.stremiobridge.server.PluginThreads.io) {
         // filled by the extension from several threads at once: plain lists and sets lost links, threw, or broke for good
         val streams: MutableList<StremioStream> = java.util.Collections.synchronizedList(ArrayList<StremioStream>())
+        // each link also goes out the moment the extension finds it (CloudStream's way: the player can start on the first
+        // links while the extension keeps going), not only when its whole loadLinks returns
+        val linkSink = coroutineContext[com.cncverse.stremiobridge.server.LinkSink]
         val subtitles: MutableList<StremioSubtitle> = java.util.Collections.synchronizedList(ArrayList<StremioSubtitle>())
         val seenSubtitleUrls: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
         val seenStreamUrls: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -534,6 +537,7 @@ private class ReflectionMainApiWrapper(
                             if (seenStreamUrls.add(u)) {
                                 ServerState.debug("stream plugin=${plugin.name} name=${st.name} url=${st.url}")
                                 streams.add(st)
+                                linkSink?.emit(st)
                             }
                         }
                     }
@@ -547,6 +551,7 @@ private class ReflectionMainApiWrapper(
                             if (seenStreamUrls.add(u)) {
                                 ServerState.debug("stream plugin=${plugin.name} name=${st.name} url=${st.url}")
                                 streams.add(st)
+                                linkSink?.emit(st)
                             }
                         }
                     }
@@ -1150,6 +1155,9 @@ private class DirectMainApiWrapper(
     override suspend fun loadLinks(dataUrl: String): List<StremioStream> = withContext(com.cncverse.stremiobridge.server.PluginThreads.io) {
         // filled by the extension from several threads at once: plain lists and sets lost links, threw, or broke for good
         val streams: MutableList<StremioStream> = java.util.Collections.synchronizedList(ArrayList<StremioStream>())
+        // each link also goes out the moment the extension finds it (CloudStream's way: the player can start on the first
+        // links while the extension keeps going), not only when its whole loadLinks returns
+        val linkSink = coroutineContext[com.cncverse.stremiobridge.server.LinkSink]
         val subtitles: MutableList<StremioSubtitle> = java.util.Collections.synchronizedList(ArrayList<StremioSubtitle>())
         ServerState.debug("loadLinks called: plugin=${plugin.name} dataUrl=$dataUrl")
         var callbackCount = 0
@@ -1171,6 +1179,7 @@ private class DirectMainApiWrapper(
                         if (seenStreamUrls.add(u)) {
                             ServerState.debug("stream plugin=${plugin.name} name=${st.name} url=${st.url}")
                             streams.add(st)
+                            linkSink?.emit(st)
                         }
                     }
                 })
