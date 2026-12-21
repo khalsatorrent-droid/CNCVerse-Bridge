@@ -481,6 +481,9 @@ private class ReflectionMainApiWrapper(
     override val isMusic: Boolean get() = com.cncverse.stremiobridge.server.Profiles.isMusicTypes(plugin.tvTypes)
     override val supportedTypes: List<String>
         get() = plugin.tvTypes ?: listOf("movie", "series")
+    override val animeOnly: Boolean get() = plugin.tvTypes.orEmpty().let { t ->
+        t.isNotEmpty() && t.all { it.equals("anime", true) || it.equals("animemovie", true) || it.equals("ova", true) }
+    }
     override suspend fun getMainPageSections(): List<String> = emptyList()
 
     override suspend fun search(query: String): List<SearchResult> = withContext(com.cncverse.stremiobridge.server.PluginThreads.io) {
@@ -1003,6 +1006,12 @@ private class DirectMainApiWrapper(
         runCatching { api.supportedTypes.any { it.name.equals("NSFW", ignoreCase = true) } }.getOrDefault(false)
     override val isMusic: Boolean get() = com.cncverse.stremiobridge.server.Profiles.isMusicTypes(plugin.tvTypes) ||
         runCatching { com.cncverse.stremiobridge.server.Profiles.isMusicTypes(api.supportedTypes.map { it.name }) }.getOrDefault(false)
+    /** Only anime (CloudStream's Anime / AnimeMovie / OVA): not searched for a title that is not anime. */
+    override val animeOnly: Boolean get() = runCatching {
+        val t = api.supportedTypes.map { it.name.lowercase() }
+        t.isNotEmpty() && t.all { it == "anime" || it == "animemovie" || it == "ova" }
+    }.getOrDefault(false)
+
     override val supportedTypes: List<String> get() {
         val hasLive = api.supportedTypes.any { it.name.equals("Live", ignoreCase = true) }
         val isOnlyLive = api.supportedTypes.size == 1 && hasLive

@@ -866,6 +866,12 @@ private class DirectMainApiWrapper(
     override val pluginLanguage: String? get() = plugin.language
     override val hasHomePage: Boolean get() = runCatching { api.hasMainPage }.getOrDefault(true)
 
+    /** Only anime (CloudStream's Anime / AnimeMovie / OVA): not searched for a title that is not anime. */
+    override val animeOnly: Boolean get() = runCatching {
+        val t = api.supportedTypes.map { it.name.lowercase() }
+        t.isNotEmpty() && t.all { it == "anime" || it == "animemovie" || it == "ova" }
+    }.getOrDefault(false)
+
     override val supportedTypes: List<String> get() {
         val hasLive = api.supportedTypes.any { it.name.equals("Live", ignoreCase = true) }
         val isOnlyLive = api.supportedTypes.size == 1 && hasLive
