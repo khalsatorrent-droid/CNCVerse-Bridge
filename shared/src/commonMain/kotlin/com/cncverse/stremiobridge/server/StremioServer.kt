@@ -3587,11 +3587,8 @@ object StremioServer {
                 var directLastPublish = 0L
                 fun addDirect(list: List<StremioStream>, streamed: Boolean) {
                     val fresh = list.filter { s -> (s.url ?: s.infoHash)?.let { directSeen.add(it) } ?: true }
-                    if (!streamed) {
-                        // the whole list: links that went out one by one get their final form (with subtitles)
-                        val withSubs = list.filter { !it.subtitles.isNullOrEmpty() && it.url != null }.associateBy { it.url }
-                        if (withSubs.isNotEmpty()) accumulated.replaceAll { a -> if (a.subtitles.isNullOrEmpty()) withSubs[a.url] ?: a else a }
-                    }
+                    // the whole list: links that went out one by one get their final form (with subtitles)
+                    if (!streamed) withFinalSubtitles(accumulated, list, null)
                     if (fresh.isEmpty()) return
                     accumulated.addAll(withMetadataTitle(fresh, titleForId(id)))
                     if (answered.get()) {
@@ -3838,12 +3835,7 @@ object StremioServer {
                                         val checked = if (side == "own" && animeForSearch == null) dropOtherEpisodes(api.name, id, ext, list) else list
                                         // The whole list at the end of the extension's turn: the links that already went out one
                                         // by one get their final form (with the subtitles, which only come with the whole list)
-                                        if (!streamed) {
-                                            val withSubs = checked.filter { !it.subtitles.isNullOrEmpty() && it.url != null }.associateBy { it.url }
-                                            if (withSubs.isNotEmpty()) accumulated.replaceAll { a ->
-                                                if (a.subtitles.isNullOrEmpty() && a.info?.providerName == api.name) withSubs[a.url] ?: a else a
-                                            }
-                                        }
+                                        if (!streamed) withFinalSubtitles(accumulated, checked, api.name)
                                         val fresh = checked.filter { s -> (s.url ?: s.infoHash)?.let { seenUrls.add(it) } ?: true }
                                         if (fresh.isEmpty()) return
                                         pathCounts.merge(side, fresh.size) { x, y -> x + y }
@@ -4541,6 +4533,25 @@ object StremioServer {
             StreamTracker.record(api.pluginInternalName, api.internalName, api.name, 0, "No page of '$title' (${tried.size} checked)", noMatch = true)
         }
         return null
+    }
+
+    /**
+     * Gives the links already in [live] (handed over one by one while the extension ran, without subtitles) the subtitles of the
+     * extension's whole [list]. Element by element: replaceAll on the live list threw on Android (the desugared List.replaceAll
+     * writes through an iterator, which a CopyOnWriteArrayList refuses) and the error cost the extension all of its links.
+     * Never throws: subtitles are a bonus, the links are not.
+     */
+    private fun withFinalSubtitles(live: java.util.concurrent.CopyOnWriteArrayList<StremioStream>, list: List<StremioStream>, provider: String?) {
+        runCatching {
+            val withSubs = list.filter { !it.subtitles.isNullOrEmpty() && it.url != null }.associateBy { it.url }
+            if (withSubs.isEmpty()) return
+            for (i in 0 until live.size) {
+                val a = live.getOrNull(i) ?: break
+                if (!a.subtitles.isNullOrEmpty() || (provider != null && a.info?.providerName != provider)) continue
+                val b = withSubs[a.url] ?: continue
+                runCatching { live[i] = b }
+            }
+        }
     }
 
     /** Pages one extension may open while looking for one title (every search and spelling together). */
