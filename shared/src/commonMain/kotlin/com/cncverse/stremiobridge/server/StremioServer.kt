@@ -3579,8 +3579,25 @@ object StremioServer {
                         directCacheKey, sortStreamsByQuality(accumulated.toList()), pluginKey
                     )
                 }
+                val directSeen = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+                var directLastPublish = 0L
+                fun addDirect(list: List<StremioStream>, streamed: Boolean) {
+                    val fresh = list.filter { s -> (s.url ?: s.infoHash)?.let { directSeen.add(it) } ?: true }
+                    if (!streamed) {
+                        // the whole list: links that went out one by one get their final form (with subtitles)
+                        val withSubs = list.filter { !it.subtitles.isNullOrEmpty() && it.url != null }.associateBy { it.url }
+                        if (withSubs.isNotEmpty()) accumulated.replaceAll { a -> if (a.subtitles.isNullOrEmpty()) withSubs[a.url] ?: a else a }
+                    }
+                    if (fresh.isEmpty()) return
+                    accumulated.addAll(withMetadataTitle(fresh, titleForId(id)))
+                    if (answered.get()) {
+                        val nowMs = System.currentTimeMillis()
+                        if (!streamed || nowMs - directLastPublish >= 1_000L) { directLastPublish = nowMs; publish() }
+                    }
+                }
                 val jobs = matchingApis.map { api ->
-                    streamSearchScope.launch {
+                    // each link joins the answer the moment the extension finds it (it can run past the answer)
+                    streamSearchScope.launch(LinkSink { s -> addDirect(listOf(s), streamed = true) }) {
                         withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
                             try {
                                 ServerState.debug("[${api.name}] Loading links for $dataUrl")
@@ -3609,8 +3626,7 @@ object StremioServer {
                                 } else {
                                     ServerState.debug("[STREAM_EMPTY] [${api.name}] 0 streamable links returned")
                                 }
-                                accumulated.addAll(withMetadataTitle(links, titleForId(id)))
-                                if (answered.get()) publish()
+                                addDirect(links, streamed = false)
                             } catch (e: Throwable) {
                                 // Cancelled by the bridge (request gone / 45 s stop): not the provider's failure
                                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -3811,22 +3827,40 @@ object StremioServer {
                                     // Each side's links join the answer as soon as that side is done (not after both)
                                     val seenUrls = java.util.Collections.synchronizedSet(HashSet<String>())
                                     val got = java.util.concurrent.atomic.AtomicInteger(0)
-                                    fun take(list: List<StremioStream>, side: String) {
+                                    var lastPublish = 0L
+                                    fun take(list: List<StremioStream>, side: String, streamed: Boolean = false) {
                                         // Series (not anime): a link whose own file name says another episode ("S01E03" for
                                         // S1E5 - a site that has not added the episode yet and hands out the last one) is dropped
                                         val checked = if (side == "own" && animeForSearch == null) dropOtherEpisodes(api.name, id, ext, list) else list
+                                        // The whole list at the end of the extension's turn: the links that already went out one
+                                        // by one get their final form (with the subtitles, which only come with the whole list)
+                                        if (!streamed) {
+                                            val withSubs = checked.filter { !it.subtitles.isNullOrEmpty() && it.url != null }.associateBy { it.url }
+                                            if (withSubs.isNotEmpty()) accumulated.replaceAll { a ->
+                                                if (a.subtitles.isNullOrEmpty() && a.info?.providerName == api.name) withSubs[a.url] ?: a else a
+                                            }
+                                        }
                                         val fresh = checked.filter { s -> (s.url ?: s.infoHash)?.let { seenUrls.add(it) } ?: true }
                                         if (fresh.isEmpty()) return
                                         pathCounts.merge(side, fresh.size) { x, y -> x + y }
                                         accumulated.addAll(fresh)
                                         saveLocalLinks(fresh)
                                         status.counts[api.name] = got.addAndGet(fresh.size)
-                                        if (answered.get()) publish()
+                                        // links that arrive one by one re-save the cached list at most once a second
+                                        if (answered.get()) {
+                                            val nowMs = System.currentTimeMillis()
+                                            if (!streamed || nowMs - lastPublish >= 1_000L) { lastPublish = nowMs; publish() }
+                                        }
                                     }
+                                    // each link of this extension joins the answer the moment the extension finds it
+                                    // (movies and series: anime keeps handing over its links when the extension is done)
+                                    fun sinkFor(side: String): kotlin.coroutines.CoroutineContext =
+                                        if (animeForSearch != null) kotlin.coroutines.EmptyCoroutineContext
+                                        else LinkSink { s -> synchronized(seenUrls) { take(listOf(s), side, streamed = true) } }
                                     val ownIsKitsu = ext.scheme in ExternalIds.ANIME_SCHEMES
                                     val ownPath: suspend () -> Unit = {
                                         // one side failing does not stop the other side
-                                        try { take(buildGenericStreamsForApi(api, type, id, title, year, animeForSearch, animeTarget), "own") }
+                                        try { take(withContext(sinkFor("own")) { buildGenericStreamsForApi(api, type, id, title, year, animeForSearch, animeTarget) }, "own") }
                                         catch (e: kotlinx.coroutines.CancellationException) { throw e }
                                         catch (e: Throwable) { ServerState.debug("[${api.name}] own id: ${e.message}") }
                                     }
@@ -3834,7 +3868,7 @@ object StremioServer {
                                         val altId = altIdJob.await()
                                         if (altId != null) {
                                             val altType = if (altId.startsWith("tmdb:") || altId.startsWith("tt")) "series" else type
-                                            take(runCatching { buildGenericStreamsForApi(api, altType, altId, title, year, animeForSearch, null) }.getOrDefault(emptyList()), "other")
+                                            take(runCatching { withContext(sinkFor("other")) { buildGenericStreamsForApi(api, altType, altId, title, year, animeForSearch, null) } }.getOrDefault(emptyList()), "other")
                                         }
                                     }
                                     val strictKey = strictKitsuJob.await()
@@ -4961,7 +4995,13 @@ object StremioServer {
     private suspend fun linksFor(api: MainApiWrapper, matchName: String, dataUrlToLoad: String, matchedEpisode: String?, title: String, year: Int?): List<StremioStream> {
         ServerState.debug("[${api.name}] Loading links for $dataUrlToLoad")
         try {
-            val links = api.loadLinksAll(dataUrlToLoad)
+            val named: (StremioStream) -> StremioStream = { stream ->
+                val newName = matchName + (if (!stream.name.isNullOrBlank()) "\n${stream.name}" else "")
+                val info = (stream.info ?: com.cncverse.stremiobridge.model.StreamInfo(addonName = api.name))
+                    .copy(metadataTitle = title, metadataYear = year, matchedName = matchName, matchedEpisode = matchedEpisode)
+                stream.copy(name = newName, info = info)
+            }
+            val links = withLinkMap(named) { api.loadLinksAll(dataUrlToLoad) }
             StreamTracker.record(api.pluginInternalName, api.internalName, api.name, links.size, null)
             if (links.any { com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(it.url) }) localLinkProviders.add(api.internalName)
             if (links.isNotEmpty()) {
@@ -4969,12 +5009,7 @@ object StremioServer {
             } else {
                 ServerState.debug("[STREAM_EMPTY] [${api.name}] 0 streamable links returned for '$title'")
             }
-            return links.map { stream ->
-                val newName = matchName + (if (!stream.name.isNullOrBlank()) "\n${stream.name}" else "")
-                val info = (stream.info ?: com.cncverse.stremiobridge.model.StreamInfo(addonName = api.name))
-                    .copy(metadataTitle = title, metadataYear = year, matchedName = matchName, matchedEpisode = matchedEpisode)
-                stream.copy(name = newName, info = info)
-            }
+            return links.map(named)
         } catch (e: Throwable) {
             // Cancelled by the bridge (request gone / 45 s stop): not the provider's failure
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -5104,6 +5139,23 @@ internal suspend fun MainApiWrapper.loadTimed(url: String): MediaInfo? {
     return load(url).also { runCatching { com.cncverse.stremiobridge.state.StreamTracker.recordStep(pluginInternalName, internalName, name, "load", System.currentTimeMillis() - t0) } }
 }
 
+/**
+ * Receives each link of an extension the moment its loadLinks callback hands it over (CloudStream's way), so the links found
+ * so far count even while the extension is still going - and when it runs out of time. Each layer between the extension
+ * and the answer (variant label, match name) puts its own sink around the outer one with [withLinkMap].
+ */
+class LinkSink(private val onLink: (StremioStream) -> Unit) :
+    kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<LinkSink>
+    fun emit(s: StremioStream) { runCatching { onLink(s) } }
+}
+
+/** Runs [block] with a sink that passes each link through [map] to the sink already there (none there: [block] as is). */
+suspend fun <T> withLinkMap(map: (StremioStream) -> StremioStream, block: suspend () -> T): T {
+    val outer = kotlin.coroutines.coroutineContext[LinkSink] ?: return block()
+    return kotlinx.coroutines.withContext(LinkSink { outer.emit(map(it)) }) { block() }
+}
+
 suspend fun MainApiWrapper.loadLinksAll(dataUrl: String): List<StremioStream> {
     val t0 = System.currentTimeMillis()
     // Not cancelled: a request the bridge stopped says nothing about the extension's speed
@@ -5124,12 +5176,12 @@ private suspend fun MainApiWrapper.loadLinksAllTimed(dataUrl: String): List<Stre
         return if (label == null) s.copy(info = info)
         else s.copy(title = "[$label] " + s.title.orEmpty(), info = info)
     }
-    val parts = VariantData.decode(dataUrl) ?: return loadLinks(dataUrl).map { tag(it, null) }
+    val parts = VariantData.decode(dataUrl) ?: return withLinkMap({ tag(it, null) }) { loadLinks(dataUrl) }.map { tag(it, null) }
     return kotlinx.coroutines.coroutineScope {
         parts.map { (variant, data) ->
             async {
                 try {
-                    loadLinks(data).map { tag(it, VariantData.label(variant)) }
+                    withLinkMap({ tag(it, VariantData.label(variant)) }) { loadLinks(data) }.map { tag(it, VariantData.label(variant)) }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
                 } catch (e: Throwable) {
