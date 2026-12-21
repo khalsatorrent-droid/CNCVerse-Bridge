@@ -4481,14 +4481,17 @@ object StremioServer {
             tryCandidates(loose, "CineStream-style match", 3)?.let { return it }
         }
 
+        // Always in the log (not only with detailed logs on): why this extension gave nothing, with what its searches returned
+        val sample = seenResults.values.take(4).joinToString { "'${it.name}'" + (it.year?.let { y -> " $y" } ?: "") }
+        val searched = "searches returned ${seenResults.size} result(s)" + (if (sample.isNotEmpty()) ": $sample" else "")
         if (tried.isEmpty()) {
-            ServerState.debug("[${api.name}] No result matches '$title'" + (year?.let { " ($it)" } ?: ""))
+            ServerState.info("[NoLinks] ${api.name}: no result matches '$title'" + (year?.let { " ($it)" } ?: "") + " - $searched")
             StreamTracker.record(api.pluginInternalName, api.internalName, api.name, 0, "No result matches '$title'", noMatch = true)
         } else if (noEpisode) {
-            ServerState.debug("[STREAM_EMPTY] [${api.name}] Episode S${season}E$episode not found on ${tried.size} page(s)")
+            ServerState.info("[NoLinks] ${api.name}: episode S${season}E$episode not found on ${tried.size} page(s) - $searched")
             StreamTracker.record(api.pluginInternalName, api.internalName, api.name, 0, "Episode S${season}E$episode not found", noMatch = true)
         } else {
-            ServerState.debug("[${api.name}] ${tried.size} page(s) opened, none is '$title'")
+            ServerState.info("[NoLinks] ${api.name}: ${tried.size} page(s) opened, none is '$title'" + (year?.let { " ($it)" } ?: "") + " - $searched")
             StreamTracker.record(api.pluginInternalName, api.internalName, api.name, 0, "No page of '$title' (${tried.size} checked)", noMatch = true)
         }
         return null
@@ -5007,7 +5010,7 @@ object StremioServer {
             if (links.isNotEmpty()) {
                 ServerState.debug("[STREAM_SUCCESS] [${api.name}] Resolved ${links.size} streamable link(s) for '$title'")
             } else {
-                ServerState.debug("[STREAM_EMPTY] [${api.name}] 0 streamable links returned for '$title'")
+                ServerState.info("[NoLinks] ${api.name}: matched '$matchName' but its loadLinks gave no links")
             }
             return links.map(named)
         } catch (e: Throwable) {
