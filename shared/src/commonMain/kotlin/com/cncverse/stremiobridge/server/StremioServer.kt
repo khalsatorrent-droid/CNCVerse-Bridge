@@ -1103,6 +1103,9 @@ object StremioServer {
         try {
         val search = streamSearchScope.async(pluginDispatcher + Profiles.element()) { buildStreams(type, id) }
         val built = withTimeoutOrNull(RESPONSE_CAP_MS) { search.await() }
+            // The request has to be answered now: hand out the links found so far. The search keeps
+            // running in its own scope and fills the cache, so the next request shows the rest.
+            ?: searchPartial["$type:$id"]?.toList()?.takeIf { it.isNotEmpty() }
         if (built == null) ServerState.warn("[Request] $type/$id: search still running after ${RESPONSE_CAP_MS / 1000}s - answering now, results will be in the cache for the next try")
         // Every request prepares its own list from the links this search found: the probes, checks, sorting and formatting run
         // again. Reusing the list prepared last time ("instant reload") was taken out - it kept answering with an older list,
@@ -3568,6 +3571,14 @@ object StremioServer {
                 ServerState.info("Parallel stream load: ${matchingApis.size} API(s) for key '$pluginKey'")
 
                 val accumulated = java.util.concurrent.CopyOnWriteArrayList<StremioStream>()
+                // Set once the request has been answered: a provider that finishes later still
+                // adds its links to the cached list, so reopening the title shows them.
+                val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+                val publish = {
+                    if (!isLive) com.cncverse.stremiobridge.cache.StreamCacheManager.put(
+                        directCacheKey, sortStreamsByQuality(accumulated.toList()), pluginKey
+                    )
+                }
                 val jobs = matchingApis.map { api ->
                     streamSearchScope.launch {
                         withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
@@ -3599,6 +3610,7 @@ object StremioServer {
                                     ServerState.debug("[STREAM_EMPTY] [${api.name}] 0 streamable links returned")
                                 }
                                 accumulated.addAll(withMetadataTitle(links, titleForId(id)))
+                                if (answered.get()) publish()
                             } catch (e: Throwable) {
                                 // Cancelled by the bridge (request gone / 45 s stop): not the provider's failure
                                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -3609,13 +3621,35 @@ object StremioServer {
                     }
                 }
 
-                withTimeoutOrNull(STREAM_DEADLINE_MS) { jobs.joinAll() }
+                // Answer with what has been found after a short window, so a slow extension with
+                // many sources does not hold the player: the remaining sources keep loading into
+                // the cache until the deadline and the list grows on the next request.
+                val started = System.currentTimeMillis()
+                withTimeoutOrNull(STREAM_DEADLINE_MS) {
+                    while (jobs.any { it.isActive }) {
+                        val elapsed = System.currentTimeMillis() - started
+                        if (accumulated.isNotEmpty() && elapsed >= STREAM_SOFT_DEADLINE_MS) break
+                        // leave time to send the answer before the request cap
+                        if (elapsed >= RESPONSE_CAP_MS - 2_000L) break
+                        delay(200)
+                    }
+                }
                 val remaining = jobs.count { it.isActive }
                 if (remaining > 0) {
-                    ServerState.warn("Deadline reached ($STREAM_DEADLINE_MS ms) — returning ${accumulated.size} stream(s), cancelling $remaining slow provider(s)")
-                    jobs.forEach { it.cancel() }
+                    answered.set(true)
+                    streamSearchScope.launch {
+                        withTimeoutOrNull(STREAM_DEADLINE_MS) { jobs.joinAll() }
+                        val killed = jobs.count { it.isActive }
+                        jobs.forEach { it.cancel() }
+                        if (accumulated.isNotEmpty()) publish()
+                        ServerState.info(
+                            "Parallel stream load: ${accumulated.size} link(s) after ${(System.currentTimeMillis() - started) / 1000}s" +
+                                (if (killed > 0) ", $killed slow provider(s) stopped" else ", every provider answered")
+                        )
+                    }
                 }
-                // Partial (deadline hit) or live results are served but not cached
+                // Partial or live results are served but not cached by the caller (the background
+                // search above writes the growing list itself)
                 com.cncverse.stremiobridge.cache.StreamCacheManager.FetchResult(
                     sortStreamsByQuality(accumulated),
                     cacheable = remaining == 0 && !isLive,

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The first links are not held back any more.** When the time to answer a Stremio request comes, it now gets the links found so far instead of an empty list, and the search keeps running in the background, adding the remaining links to the saved results for the next request. A title opened directly from an extension's own catalogue answers the same way after a short window, so a slow extension with many sources cannot hold the player.
 ## 1.10.64
 
 - **Configure page for the add-on.** Stremio's Configure button now opens a page (/configure) where the stream settings can be edited and extensions can be installed, removed or switched on and off, with the repositories managed there too. It is only reachable from the device running the bridge or from the same local network.
