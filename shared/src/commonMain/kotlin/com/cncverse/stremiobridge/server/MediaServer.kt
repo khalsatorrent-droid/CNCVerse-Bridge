@@ -1637,6 +1637,8 @@ object MediaServer {
             var probed = false
             // drops of the host's connection in a row without a byte in between (see the catch below)
             var drops = 0
+            // "busy" answers (429 / 503) in a row: waited out instead of ending the download (see the catch below)
+            var busyTries = 0
             // the connection was let go during a pause: wait (without one) until the window has room again
             var released = false
             while (!e.stop) {
@@ -1784,6 +1786,18 @@ object MediaServer {
                     cursor = off
                 }
                 } catch (t: IOException) {
+                    // A busy host (429 Too Many Requests / 503) - also on the very first request, which used to end the download
+                    // at once ("download failed: HTTP 429") so the video never started. It gets fewer connections (noteRefused) and
+                    // a pause that grows (1.5, 3, 6, 10 s...), up to 6 times in a row, before it counts as failed.
+                    val busy = t.message == "HTTP 429 from the source" || t.message == "HTTP 503 from the source"
+                    if (busy && !e.stop && busyTries < 6) {
+                        busyTries++
+                        val wait = minOf(1_500L shl (busyTries - 1), 10_000L)
+                        ServerState.info("[MediaServer] ${hostOf(e.url)} is busy (${t.message?.substringBefore(" from")}) - trying again in ${wait / 1000.0} s ($busyTries/6)")
+                        Thread.sleep(wait)
+                        if (e.ready) cursor = pos
+                        continue
+                    }
                     // Once playing, a dropped connection (the host or the network hiccupped, a link that answered 5xx once) is asked
                     // for again from the byte reached instead of ending the download - that used to stop the video wherever the
                     // player's buffer ran out. Gives up after [MAX_DROPS] drops in a row with nothing received in between.
@@ -1793,7 +1807,7 @@ object MediaServer {
                     // The host refuses the file (a link that ran out during a pause: 403 / 404 / 410) or keeps dropping it: another
                     // link of the same title that carries the very same file takes over from the byte reached (failover), or the
                     // extension is asked for a fresh link of it. Only when neither works does the download give up.
-                    val refused = t.message?.startsWith("HTTP 4") == true
+                    val refused = t.message?.startsWith("HTTP 4") == true && !busy
                     if (refused || drops > MAX_DROPS) {
                         if (switchSource(e, t.message ?: "connection lost")) { drops = 0; cursor = pos; continue }
                         if (drops > MAX_DROPS) throw t
@@ -1804,7 +1818,7 @@ object MediaServer {
                     Thread.sleep(minOf(500L * drops, 4_000L))
                     continue
                 }
-                if (e.dlBytes.get() > wroteBefore) drops = 0
+                if (e.dlBytes.get() > wroteBefore) { drops = 0; busyTries = 0 }
                 if (warmDone && e.warmOnly) break
                 if (e.passthrough) break
                 if (!e.stop && e.total >= 0 && !e.ranges && e.have.firstGapFrom(0) < e.total) {

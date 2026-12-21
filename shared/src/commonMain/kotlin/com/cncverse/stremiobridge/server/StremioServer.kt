@@ -3759,9 +3759,14 @@ object StremioServer {
                 }
                 // In report-card order: the extensions that give links most often and fastest are searched first
                 // (the best ones answer early, the dead ones come last and may never get their turn before the answer goes out)
+                // A title that is not anime (no anime names found, the anime lookup finished, not an anime id): extensions that
+                // only carry anime are left out - they found nothing and took search slots from the ones that have the title.
+                // Anime titles, and titles whose anime lookup is still running, search every extension as before.
+                val notAnime = animeForSearch == null && !animeTimedOut && ext.scheme !in ExternalIds.ANIME_SCHEMES
                 val activePlugins = loadedApis.filter { api ->
                     !isGloballyDisabled(api) &&
-                    api.supportedTypes.any { it != "tv" }
+                    api.supportedTypes.any { it != "tv" } &&
+                    !(notAnime && api.animeOnly)
                 }.sortedWith(compareBy({ StreamTracker.searchOrderKey(it.pluginInternalName) }, { it.name.lowercase() }))
                 ServerState.debug("Searching across ${activePlugins.size} plugin(s) (live-TV-only excluded)...")
 
@@ -4120,8 +4125,15 @@ object StremioServer {
             return doBuildGenericStreamsForApi(api, type, id, title, year, anime, target)
         }
         val providerCacheKey = "stream:provider:${api.internalName}:$type:$id"
+        // The cache runs the search in its own task (two identical requests share it), which lost the request's link sink and
+        // profile: every extension's links reached the answer only when it was completely done. Both are carried over.
+        val sink = kotlin.coroutines.coroutineContext[LinkSink]
+        val prof = Profiles.current.get()
         return com.cncverse.stremiobridge.cache.StreamCacheManager.getOrFetch(providerCacheKey, api.internalName) {
-            doBuildGenericStreamsForApi(api, type, id, title, year, anime, target)
+            Profiles.run(prof) {
+                if (sink != null) withContext(sink) { doBuildGenericStreamsForApi(api, type, id, title, year, anime, target) }
+                else doBuildGenericStreamsForApi(api, type, id, title, year, anime, target)
+            }
         }
     }
 
@@ -5130,6 +5142,8 @@ interface MainApiWrapper {
     /** The bare plugin internalName used for repo/settings lookups (no API-name suffix). */
     val pluginInternalName: String get() = internalName
     val supportedTypes: List<String>
+    /** Only anime (CloudStream's Anime / AnimeMovie / OVA types): left out of searches for a title that is not anime. */
+    val animeOnly: Boolean get() = false
     /** Home-page section names declared by the API (no network). */
     val staticSectionNames: List<String> get() = emptyList()
     /** MainAPI.lang as declared by the extension. */
