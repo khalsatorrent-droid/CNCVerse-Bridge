@@ -95,6 +95,10 @@ kotlin {
                 // (libs/README.md). Its own dependencies besides okhttp/kotlin: org.json + jsoup.
                 implementation(files("libs/NiceHttp-0.4.18-patched.jar"))
                 implementation("org.json:json:20250517")
+                // Rhino, CloudStream's JavaScript engine (same version as the app: 1.9 needs minSdk 26). CloudStream ships it,
+                // so extensions that run JavaScript scrapers (Eclipsia, EclipsiaAnime) leave it out of their .cs3 - without it
+                // every scraper failed with a missing class and the extension handed over no links at all.
+                implementation("org.mozilla:rhino:1.8.1")
                 
                 // Plugin runtime dependencies
                 implementation(libs.okhttp)
