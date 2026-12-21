@@ -54,6 +54,20 @@ object WebSite {
 
     private const val COOKIE = "cncweb"
 
+    /** The login cookie's name, shared with the configure page. */
+    const val AUTH_COOKIE: String = COOKIE
+
+    /**
+     * True when [value] is the cookie this website handed out after a correct password.
+     * The configure page uses it too, so the add-on settings can be edited through the
+     * tunnel by someone who already logged in here.
+     */
+    fun isAuthedCookie(value: String?): Boolean {
+        val p = prefs
+        if (!p.enabled || p.password.length < 4 || value == null) return false
+        return MessageDigest.isEqual(value.toByteArray(), token().toByteArray())
+    }
+
     private fun token(): String {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(prefs.password.toByteArray(), "HmacSHA256"))

@@ -115,19 +115,23 @@ object WebConfigure {
 
     private val PRIVATE_IP = Regex("^(10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|169\\.254\\.|fe80:|f[cd][0-9a-f]{2}:)")
 
-    /** Local machine or local network, and not a request that came in through the public tunnel. */
+    /** Local machine or local network, or a browser already logged in to the website version. */
     private fun ApplicationCall.mayConfigure(): Boolean {
         // A tunnel request arrives from cloudflared on this device, but carries the visitor's address.
-        if (request.headers["CF-Connecting-IP"] != null) return false
-        val host = request.local.remoteHost
-        if (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1") return true
-        return PRIVATE_IP.containsMatchIn(host)
+        if (request.headers["CF-Connecting-IP"] == null) {
+            val host = request.local.remoteHost
+            if (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1") return true
+            if (PRIVATE_IP.containsMatchIn(host)) return true
+        }
+        // Through the tunnel: only for someone who already logged in at /home.
+        return WebSite.isAuthedCookie(request.cookies[WebSite.AUTH_COOKIE])
     }
 
     private suspend fun ApplicationCall.respondConfigure() {
         if (!mayConfigure()) {
             respondText(
-                "The configure page can only be opened on the device running CNCVerse Bridge, or from the same local network.",
+                "The configure page can only be opened on the device running CNCVerse Bridge, from the same local " +
+                    "network, or through the tunnel after logging in at /home (website version).",
                 ContentType.Text.Plain, HttpStatusCode.Forbidden,
             )
             return
@@ -138,7 +142,7 @@ object WebConfigure {
 
     private suspend fun ApplicationCall.configureApi(block: suspend () -> Unit) {
         if (!mayConfigure()) {
-            json("""{"ok":false,"error":"The configure page is only available on the local network"}""")
+            json("""{"ok":false,"error":"Open the configure page on the local network, or log in at /home first"}""")
             return
         }
         response.header(HttpHeaders.CacheControl, "no-store")
