@@ -8,6 +8,13 @@ import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.serialization.json.*
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import com.cncverse.stremiobridge.state.ServerState
+import com.cncverse.stremiobridge.state.writeTextAtomic
+import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * The add-on's configure page: what Stremio opens from the add-on's "Configure" button.
@@ -17,16 +24,82 @@ import kotlinx.serialization.json.*
  * the same code the app's screens call: [BridgeRuntime] for the extensions,
  * [StremioServer.updateStreamPrefs] for the settings.
  *
- * It is deliberately only reachable from the local machine or the local network: the add-on
- * link itself may be exposed through a tunnel, and a settings page open to the internet would
- * let anybody change this device's bridge.
+ * Anyone with the add-on's link can open it and see the settings and extensions. Saving any change
+ * needs the configure password the owner sets in the app (Settings), unless the browser is on this
+ * device or the local network, or already logged in to the website version. The password is never
+ * sent to the page, and the page cannot change it: it is only set in the app.
  */
 object WebConfigure {
+
+    // ── the configure password (set in the app only) ──────────────────────────
+
+    @Serializable
+    data class Prefs(val password: String = "")
+
+    private val prefsJson = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    @Volatile var prefs: Prefs = Prefs()
+        private set
+    private var file: File? = null
+
+    fun load(cacheDir: String) {
+        val f = File(cacheDir, "configure_prefs.json")
+        file = f
+        prefs = runCatching { prefsJson.decodeFromString<Prefs>(f.readText()) }.getOrDefault(Prefs())
+    }
+
+    /** Sets the password (4+ characters), or clears it with "" (then nobody outside the local network can save). */
+    fun updatePassword(pw: String): String? {
+        val p = pw.take(100)
+        if (p.isNotEmpty() && p.trim().length < 4) return "Use at least 4 characters"
+        prefs = Prefs(p)
+        runCatching { file?.writeTextAtomic(prefsJson.encodeToString(prefs)) }
+            .onFailure { ServerState.warn("Failed to save configure_prefs.json: ${it.message}") }
+        return null
+    }
+
+    // 5 wrong passwords lock that address out for a minute
+    private class Tries(var count: Int = 0, var until: Long = 0L)
+    private val tries = ConcurrentHashMap<String, Tries>()
+
+    /** The visitor's address: the one Cloudflare's tunnel reports (it arrives from this device), else the real one. */
+    private fun ApplicationCall.who(): String {
+        val remote = request.local.remoteHost
+        val viaTunnel = remote == "127.0.0.1" || remote == "localhost" || remote == "::1" || remote == "0:0:0:0:0:0:0:1"
+        return if (viaTunnel) request.headers["CF-Connecting-IP"] ?: remote else remote
+    }
+
+    /** null when this request may save; else why not. Checks the X-Configure-Password header of a visitor. */
+    private suspend fun ApplicationCall.saveRefusal(): String? {
+        if (isOwner()) return null
+        val pw = prefs.password
+        if (pw.length < 4) return "The owner has not set a configure password yet, so changes can only be saved from their own network"
+        val given = request.headers["X-Configure-Password"].orEmpty()
+        if (given.isEmpty()) return "Enter the configure password to save"
+        val who = who()
+        if (tries.size > 2_000) tries.entries.removeIf { System.currentTimeMillis() >= it.value.until }
+        if (tries.size > 10_000) tries.clear()
+        val t = tries.getOrPut(who) { Tries() }
+        val allowed = synchronized(t) {
+            val now = System.currentTimeMillis()
+            when {
+                now < t.until -> false
+                ++t.count > 5 -> { t.count = 0; t.until = now + 60_000; false }
+                else -> true
+            }
+        }
+        if (!allowed) return "Too many wrong passwords - wait a minute"
+        if (!MessageDigest.isEqual(given.toByteArray(), pw.toByteArray())) {
+            kotlinx.coroutines.delay(800)
+            return "Wrong configure password"
+        }
+        tries.remove(who)
+        return null
+    }
 
     fun Route.configureRoutes() {
         get("/configure") { call.respondConfigure() }
         get("/u/{profileId}/configure") { call.respondConfigure() }
-        get("/configure/api/state") { call.configureApi { call.json(stateJson()) } }
+        get("/configure/api/state") { call.json(stateJson(locked = !call.isOwner())) }
         post("/configure/api/settings") {
             call.configureApi {
                 val f = call.receiveParameters()
@@ -115,8 +188,8 @@ object WebConfigure {
 
     private val PRIVATE_IP = Regex("^(10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|169\\.254\\.|fe80:|f[cd][0-9a-f]{2}:)")
 
-    /** Local machine or local network, or a browser already logged in to the website version. */
-    private fun ApplicationCall.mayConfigure(): Boolean {
+    /** Local machine or local network, or a browser already logged in to the website version: saves without a password. */
+    private fun ApplicationCall.isOwner(): Boolean {
         // A tunnel request arrives from cloudflared on this device, but carries the visitor's address.
         if (request.headers["CF-Connecting-IP"] == null) {
             val host = request.local.remoteHost
@@ -128,21 +201,13 @@ object WebConfigure {
     }
 
     private suspend fun ApplicationCall.respondConfigure() {
-        if (!mayConfigure()) {
-            respondText(
-                "The configure page can only be opened on the device running CNCVerse Bridge, from the same local " +
-                    "network, or through the tunnel after logging in at /home (website version).",
-                ContentType.Text.Plain, HttpStatusCode.Forbidden,
-            )
-            return
-        }
         response.header(HttpHeaders.CacheControl, "no-store")
         respondText(HTML, ContentType.Text.Html)
     }
 
     private suspend fun ApplicationCall.configureApi(block: suspend () -> Unit) {
-        if (!mayConfigure()) {
-            json("""{"ok":false,"error":"Open the configure page on the local network, or log in at /home first"}""")
+        saveRefusal()?.let { why ->
+            json(buildJsonObject { put("ok", false); put("error", why); put("needPassword", true) }.toString())
             return
         }
         response.header(HttpHeaders.CacheControl, "no-store")
@@ -156,13 +221,16 @@ object WebConfigure {
 
     // ── state ──────────────────────────────────────────────────────────────────
 
-    private fun stateJson(): String {
+    private fun stateJson(locked: Boolean): String {
         val installed = RepoState.installedPlugins.value
         val available = RepoState.availablePlugins.value
         val repos = RepoState.repos.value
         val disabled = StremioServer.disabledPlugins.toSet()
         val p = StremioServer.streamPrefs
         return buildJsonObject {
+            // whether saving needs the configure password (never the password itself)
+            put("locked", locked)
+            put("passwordSet", prefs.password.length >= 4)
             put("repos", buildJsonArray {
                 repos.forEach { r ->
                     add(buildJsonObject {
@@ -250,7 +318,8 @@ label.c{display:flex;align-items:center;gap:8px;margin:7px 0}
 #msg{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);background:var(--s2);border:1px solid var(--line);padding:9px 14px;border-radius:8px;display:none;max-width:90vw}
 .hint{color:var(--mut);font-size:12.5px;margin:4px 0 8px}
 </style></head><body>
-<header><h1>CNCVerse <i>Bridge</i></h1><p>Configure the add-on: extensions and stream settings.</p></header>
+<header><h1>CNCVerse <i>Bridge</i></h1><p>Configure the add-on: extensions and stream settings.</p>
+<div id="lock" class="row" style="display:none;margin-top:10px"><input type="password" id="cpw" placeholder="Configure password (needed to save)" class="grow" autocomplete="current-password"><span class="meta" id="locknote"></span></div></header>
 <main>
 <section>
  <h2>Extensions</h2>
@@ -269,9 +338,13 @@ label.c{display:flex;align-items:center;gap:8px;margin:7px 0}
 var state=null;
 function h(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
 function toast(t,bad){var m=document.getElementById('msg');m.textContent=t;m.style.borderColor=bad?'#a33':'#223539';m.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(function(){m.style.display='none'},3500)}
+function pw(){var e=document.getElementById('cpw');return e?e.value:''}
 function post(path,params){var b=new URLSearchParams();Object.keys(params).forEach(function(k){b.append(k,params[k])});
- return fetch(path,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b.toString()}).then(function(r){return r.json()}).then(function(d){if(!d.ok)throw new Error(d.error||'Failed');return d})}
-function load(){return fetch('configure/api/state',{credentials:'same-origin'}).then(function(r){return r.json()}).then(function(s){state=s;draw()})}
+ var hd={'Content-Type':'application/x-www-form-urlencoded'};if(pw())hd['X-Configure-Password']=pw();
+ return fetch(path,{method:'POST',credentials:'same-origin',headers:hd,body:b.toString()}).then(function(r){return r.json()}).then(function(d){if(!d.ok){if(d.needPassword)document.getElementById('cpw').focus();throw new Error(d.error||'Failed')}return d})}
+function load(){return fetch('configure/api/state',{credentials:'same-origin'}).then(function(r){return r.json()}).then(function(s){state=s;drawLock();draw()})}
+function drawLock(){var l=document.getElementById('lock');l.style.display=state.locked?'flex':'none';
+ document.getElementById('locknote').textContent=state.passwordSet?'Anyone can look; saving needs the password set in the app.':'Saving is only possible from the owner\'s own network.'}
 function action(path,params,msg){post(path,params).then(function(){toast(msg);return load()}).catch(function(e){toast(e.message,true);return load()})}
 function draw(){drawRepos();drawInstalled();drawAvailable();drawSettings()}
 function drawRepos(){var box=document.getElementById('repos');box.textContent='';

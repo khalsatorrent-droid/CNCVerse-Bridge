@@ -46,6 +46,7 @@ fun SettingsScreen() {
             KeepAliveCard()
             TunnelSettingsCard()
             WebsiteCard()
+            ConfigurePasswordCard()
             CloudflareChecksCard()
             DnsCard()
             StreamsCard()
