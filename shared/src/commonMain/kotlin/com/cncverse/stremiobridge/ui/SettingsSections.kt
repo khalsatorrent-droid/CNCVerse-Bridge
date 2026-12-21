@@ -1170,6 +1170,46 @@ fun BackupCard() {
     }
 }
 
+// ── Configure page password ────────────────────────────────────────────────────
+
+/**
+ * The password visitors need to save changes on the add-on's configure page (Stremio's "Configure" button). Set here only:
+ * the page never sees it and cannot change it.
+ */
+@Composable
+fun ConfigurePasswordCard() {
+    var password by remember { mutableStateOf(com.cncverse.stremiobridge.server.WebConfigure.prefs.password) }
+    var show by remember { mutableStateOf(false) }
+    var msg by remember { mutableStateOf<String?>(null) }
+    var isError by remember { mutableStateOf(false) }
+
+    AmoledCard(Modifier.fillMaxWidth()) {
+        SectionTitle(
+            "Configure page password",
+            "Anyone with your add-on link can open its configure page and look. To save a change there (settings, extensions, repositories) they need this password. This phone, your home Wi-Fi and the website login save without it. Empty: nobody outside your own network can save.",
+        )
+        OutlinedTextField(
+            value = password,
+            onValueChange = { password = it.take(100); msg = null },
+            label = { Text("Configure password (4+ characters)") },
+            singleLine = true,
+            visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                TextButton(onClick = { show = !show }) { Text(if (show) "Hide" else "Show", color = Violet400, fontSize = 11.sp) }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            colors = amoledFieldColors(),
+        )
+        Spacer(Modifier.height(8.dp))
+        ActionButton("Save password", primary = true) {
+            val err = com.cncverse.stremiobridge.server.WebConfigure.updatePassword(password)
+            isError = err != null
+            msg = err ?: if (password.isEmpty()) "Password removed: only your own network can save" else "Saved: visitors need this password to save changes"
+        }
+        msg?.let { Text(it, color = if (isError) Red400 else Green400, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }
+    }
+}
+
 // ── Website version ───────────────────────────────────────────────────────────
 
 /** Switch for the website version of the bridge (/home) and its password. */

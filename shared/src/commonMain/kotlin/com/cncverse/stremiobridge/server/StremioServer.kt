@@ -450,6 +450,7 @@ object StremioServer {
             runCatching { com.cncverse.stremiobridge.state.StreamHistory.init(cacheDir) }
             runCatching { com.cncverse.stremiobridge.network.CfCookieStore.initIfNeeded(cacheDir) }
             runCatching { WebSite.load(cacheDir) }
+            runCatching { WebConfigure.load(cacheDir) }
             configLoadedFrom = cacheDir
         }
     }
