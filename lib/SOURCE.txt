@@ -1,0 +1,1 @@
+913026458a477e42b562fa1a31bff3dd72ffbd3c 2026-12-20 Fix memory leak in results page (#3381)
