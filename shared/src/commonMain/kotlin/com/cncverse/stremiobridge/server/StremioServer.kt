@@ -1113,7 +1113,20 @@ object StremioServer {
         // Every request prepares its own list from the links this search found: the probes, checks, sorting and formatting run
         // again. Reusing the list prepared last time ("instant reload") was taken out - it kept answering with an older list,
         // and links an extension serves through its own local proxy were the ones that went missing that way.
-        val prep = prepareStreams(type, id, built, requestStart, base = base)
+        var prep = prepareStreams(type, id, built, requestStart, base = base, open = false)
+        // The quality / seek checks take seconds, and the extensions kept finding links meanwhile: those join this answer too
+        // (movies and series). Links checked above are not checked again, so this round only costs the new ones.
+        run {
+            val late = lateLinks(type, id, built.orEmpty(), requestStart)
+            val left = LATE_ROUND_END_MS - (System.currentTimeMillis() - requestStart)
+            if (late.isEmpty() || left < LATE_ROUND_MIN_MS) return@run
+            val more = withTimeoutOrNull(left) { prepareStreams(type, id, built.orEmpty() + late, requestStart, base = base, open = false) }
+            if (more != null && more.out.size > prep.out.size) {
+                ServerState.info("[Request] $type/$id: ${late.size} more link(s) arrived while the list was being checked - ${prep.out.size} -> ${more.out.size} in the answer")
+                prep = more
+            }
+        }
+        openAhead(type, id, prep)
         val streams = prep.streams
         val out = prep.out
         val safeOut = prep.safeOut
@@ -1139,6 +1152,23 @@ object StremioServer {
                 recordUnanswered(type, id, requestStart)
             }
         }
+    }
+
+    /** A second round of checks for late links ends this long after the request arrived, and is not started with less than [LATE_ROUND_MIN_MS] left. */
+    private const val LATE_ROUND_END_MS = 38_000L
+    private const val LATE_ROUND_MIN_MS = 3_000L
+
+    /**
+     * Links a movie / series search has found that are not in [listed]: none for anime, for another profile's search, or for one
+     * that was over before this request came in at [since] (its saved list is complete). Links the saved list left out because
+     * they had expired do not come back this way.
+     */
+    private fun lateLinks(type: String, id: String, listed: List<StremioStream>, since: Long): List<StremioStream> {
+        val st = searchStatus["$type:$id"] ?: return emptyList()
+        if (!st.lateJoin || st.profileId != Profiles.current.get()?.id) return emptyList()
+        if (st.finished && st.finishedAt < since) return emptyList()
+        val expired = com.cncverse.stremiobridge.cache.StreamCacheManager.droppedFor("stream:generic:k2:$type:$id:").map { it.first }
+        return AnswerTiming.newSince(listed + expired, searchPartial["$type:$id"]?.toList().orEmpty()).filter { !SeekProbe.isArchiveUrl(it.url) }
     }
 
     /** A request that ended without an answer: what the extensions had found so far is kept in History. */
@@ -1255,7 +1285,7 @@ object StremioServer {
      * Everything after the search - archive filter, quality / seek checks, sorting, the stream settings, formatting and the
      * media-server links. Shared by the add-on answer and by the website's live results.
      */
-    private suspend fun prepareStreams(type: String, id: String, built: List<StremioStream>?, requestStart: Long, fast: Boolean = false, forWeb: Boolean = false, base: String = mediaBase()): Prepared {
+    private suspend fun prepareStreams(type: String, id: String, built: List<StremioStream>?, requestStart: Long, fast: Boolean = false, forWeb: Boolean = false, base: String = mediaBase(), open: Boolean = true): Prepared {
         val tBuilt = System.currentTimeMillis()
         val trace = SearchTrace()
         // Links the search found that the saved list no longer has (a site link that ran out): counted as found and shown as
@@ -1369,7 +1399,7 @@ object StremioServer {
                     // "Support the project" entry on top, only above real results (can be hidden in the app)
                     val withSupport = if (p.showSupport && list.isNotEmpty()) listOf(SUPPORT_STREAM) + list else list
                     // "Refresh results" button first (it is not a video: it opens a page in the browser)
-                    if (p.showRefresh) listOf(refreshStream(type, id, streams.size, list.size, base)) + withSupport else withSupport
+                    if (p.showRefresh) listOf(refreshStream(type, id, streams, list.size, requestStart, base)) + withSupport else withSupport
                 }
                 .let { list ->
                     // Every link of a title carries the same subtitle list: it is worked out once, not again for each link
@@ -1387,12 +1417,18 @@ object StremioServer {
         }
         // Text with a broken emoji (a lone surrogate half) cannot be written as UTF-8 and would fail the whole answer
         val safeOut = out.map { sanitizeStream(it) }
-        // the best direct links are opened now, so their slow start (the source resolving the file) is over when one is chosen
+        val prepared = Prepared(streams, out, safeOut, trace)
         // (not for the website's growing lists: their best links change while the search runs)
-        if (!fast && !forWeb) runCatching { MediaServer.prewarm(safeOut) }
+        if (open && !forWeb) openAhead(type, id, prepared, warm = !fast)
+        return prepared
+    }
+
+    /** For the list that is really sent: its best direct links are opened, and its links are remembered as the title's. */
+    private fun openAhead(type: String, id: String, prep: Prepared, warm: Boolean = true) {
+        // the best direct links are opened now, so their slow start (the source resolving the file) is over when one is chosen
+        if (warm) runCatching { MediaServer.prewarm(prep.safeOut) }
         // which title each link belongs to, and the title's other links (failover, fresh links and the next episode use them)
-        if (!forWeb) runCatching { TitleLinks.note(type, id, safeOut, Profiles.element()) }
-        return Prepared(streams, out, safeOut, trace)
+        runCatching { TitleLinks.note(type, id, prep.safeOut, Profiles.element()) }
     }
 
     // ── Website: search straight in the extensions (their own catalogs and their own links) ──
@@ -1757,11 +1793,15 @@ object StremioServer {
 
     private val lastRefresh = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
-    private fun refreshStream(type: String, id: String, found: Int, shown: Int, base: String = mediaBase()): StremioStream {
+    private fun refreshStream(type: String, id: String, listed: List<StremioStream>, shown: Int, since: Long, base: String = mediaBase()): StremioStream {
         val st = searchStatus["$type:$id"]
         val perSource = st?.counts?.entries?.filter { it.value > 0 }?.sortedByDescending { it.value }
-        val total = maxOf(found, st?.counts?.values?.sum() ?: 0)
+        // "found" is what this list was made from. It was the live count of the search, taken after the checks: "289 found, 22 shown"
+        // looked as if 267 links had been thrown away, when they had only arrived after the list was made.
+        val total = listed.size
         val head = "🔄 FORCE REFRESH • $total result(s) found" + (if (shown != total) ", $shown shown" else "")
+        val later = lateLinks(type, id, listed, since).size
+        val more = if (later > 0) "\n➕ $later more arrived after this list was made - reopen it to see them" else ""
         val state = when {
             st == null -> "📦 Saved results (no live search state): reload if something is missing"
             st.finished -> "✅ Search complete: all ${st.total} source(s) answered"
@@ -1775,7 +1815,7 @@ object StremioServer {
         }
         return StremioStream(
             name = head,
-            title = "$state$sources\n⚡ Click here to clear the saved results of this title and search again (not a video)",
+            title = "$state$more$sources\n⚡ Click here to clear the saved results of this title and search again (not a video)",
             url = base.trimEnd('/') + "/refresh/" + java.net.URLEncoder.encode(type, "UTF-8") + "/" + java.net.URLEncoder.encode(id, "UTF-8"),
         )
     }
@@ -3423,11 +3463,12 @@ object StremioServer {
     private val streamSearchScope = CoroutineScope(pluginDispatcher + SupervisorJob())
 
     /** Live state of one title's search: how many sources there are, how many finished, what each one found. */
-    private class SearchStatus(val total: Int) {
+    private class SearchStatus(val total: Int, val lateJoin: Boolean = false, val profileId: String? = null) {
         val at = System.currentTimeMillis()
         val done = java.util.concurrent.atomic.AtomicInteger()
         val counts = java.util.concurrent.ConcurrentHashMap<String, Int>()
         @Volatile var finished = false
+        @Volatile var finishedAt = 0L
     }
     private val searchStatus = java.util.concurrent.ConcurrentHashMap<String, SearchStatus>()
 
@@ -3805,7 +3846,7 @@ object StremioServer {
                 val publish = {
                     com.cncverse.stremiobridge.cache.StreamCacheManager.put(aggCacheKey, withLastGood(type, id, title, sortStreamsByQuality(accumulated), null))
                 }
-                val status = SearchStatus(activePlugins.size + UpstreamAddons.active().size)
+                val status = SearchStatus(activePlugins.size + UpstreamAddons.active().size, lateJoin = notAnime, profileId = Profiles.current.get()?.id)
                 if (searchStatus.size > 100) searchStatus.keys.take(50).forEach { searchStatus.remove(it) }
                 // The live list of a search (every link found, with its subtitles: often 1-3 MB) was never removed once the search
                 // was over - one per title and episode ever searched, for as long as the app ran. Only running searches and the
@@ -3921,7 +3962,7 @@ object StremioServer {
                 }
 
                 jobs.forEach { j -> j.invokeOnCompletion { status.done.incrementAndGet() } }
-                streamSearchScope.launch { jobs.joinAll(); status.finished = true }
+                streamSearchScope.launch { jobs.joinAll(); status.finishedAt = System.currentTimeMillis(); status.finished = true }
 
                 // The anime lookup missed its time budget: the extensions above were searched with the plain title only.
                 // When the lookup does finish (it keeps running detached), search every extension again with all the
@@ -3959,20 +4000,19 @@ object StremioServer {
                 // there is something to show; with nothing yet, wait up to STREAM_DEADLINE_MS.
                 val waitAll = streamPrefs.waitForAll
                 var firstFoundAt = 0L
+                var lastCount = 0
+                var lastNewAt = started
                 withTimeoutOrNull(STREAM_DEADLINE_MS) {
                     while (jobs.any { it.isActive }) {
                         val now = System.currentTimeMillis()
                         val t = now - started
                         if (accumulated.isNotEmpty() && firstFoundAt == 0L) firstFoundAt = now
-                        // Something found: answer early only once enough extensions have given links. It used to answer at 8 s
-                        // when the first links were 4 s old - with 7 of 101 extensions done, so the player showed a handful of
-                        // links (or none) while hundreds more arrived a minute later, only into the cache. Now: 4 extensions with
-                        // links after 8 s, 2 after 15 s, any after 22 s; otherwise the wait runs to the answer cap below.
-                        // (movies and series only: anime keeps its earlier rule)
-                        if (!waitAll && firstFoundAt != 0L && t >= STREAM_SOFT_DEADLINE_MS && now - firstFoundAt >= 4_000L) {
-                            if (animeForSearch != null) break
-                            val withLinks = status.counts.count { it.value > 0 }
-                            if (withLinks >= 4 || (t >= 15_000L && withLinks >= 2) || t >= 22_000L) break
+                        // Something found: movies and series answer once enough extensions have given links and no new link has come
+                        // for a moment, or at 22 s (see AnswerTiming). Anime keeps its earlier rule.
+                        if (accumulated.size != lastCount) { lastCount = accumulated.size; lastNewAt = now }
+                        if (!waitAll && firstFoundAt != 0L) {
+                            if (animeForSearch != null) { if (t >= STREAM_SOFT_DEADLINE_MS && now - firstFoundAt >= 4_000L) break }
+                            else if (AnswerTiming.answerNow(t, status.counts.count { it.value > 0 }, now - lastNewAt)) break
                         }
                         // Never later than ANSWER_CAP after the request arrived (searching the title already took time) -
                         // but the providers always get STREAM_MIN_WINDOW_MS first: when the title lookup used up the
