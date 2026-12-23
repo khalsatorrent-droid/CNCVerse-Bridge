@@ -964,7 +964,7 @@ fun MediaServerCard() {
             "Free proxies for slow hosts",
             "For hosts that limit each address (fsl, pixeldrain...): the read-ahead uses a different free public proxy for each " +
                 "connection below; one always stays direct. Only for https video files that play without headers (these are then all " +
-                "served by the media server), only while the host is slow, and it stops when it does not help. The proxies are run by " +
+                "served by the media server). Starts with the video; goes back to direct when that is faster. The proxies are run by " +
                 "strangers: they see your IP address and the host's name, not the link or the video. How much it helps varies." +
                 (if (p.freeProxies) FreeProxies.counts().let { (g, u) -> if (g + u > 0) " Now: $g working, $u to try." else "" } else ""),
             p.freeProxies,
