@@ -346,7 +346,7 @@ object Relay {
                 val name = linkName(url)
                 call.respondBytesWriter(ct, status, len) {
                     var written = 0L
-                    firstBytes[0]?.let { if (firstLen > 0) { writeFully(it, 0, firstLen); written += firstLen } }
+                    firstBytes[0]?.let { if (firstLen > 0) { writeFully(it, 0, firstLen); flush(); written += firstLen } }
                     firstBytes[0] = null
                     // The host is read by its own coroutine into a small pipe (up to PIPE_CHUNKS x 128 KB), so it keeps
                     // sending while the player is busy; a dropped or stalled connection is picked up again from the
@@ -425,7 +425,8 @@ object Relay {
                         }
                     }
                     try {
-                        for (chunk in pipe) { writeFully(chunk, 0, chunk.size); written += chunk.size }
+                        // (flush: sent at once, not when the server has collected about 1 MB - seconds with a slow host)
+                        for (chunk in pipe) { writeFully(chunk, 0, chunk.size); flush(); written += chunk.size }
                     } catch (t: Throwable) {
                         // the player closed the connection (seek / stop): the host is let go too
                         if (t is kotlinx.coroutines.CancellationException) { reader.cancel(); throw t }

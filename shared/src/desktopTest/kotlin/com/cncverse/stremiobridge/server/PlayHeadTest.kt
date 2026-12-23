@@ -33,6 +33,25 @@ class PlayHeadTest {
     }
 
     @Test
+    fun `a look at the index is no reason to delete what comes before it`() {
+        val index = PlayHead.reader(3_800 * mb, now, 0).also { it[0] += 300_000 }
+        assertEquals(false, PlayHead.isPlaying(listOf(index), index[0], -1))
+        assertEquals(false, PlayHead.isPlaying(listOf(index), index[0], 500 * mb))
+        val playing = PlayHead.reader(500 * mb, now, 0).also { it[0] += 9 * mb }
+        assertEquals(true, PlayHead.isPlaying(listOf(playing), playing[0], -1))
+        assertEquals(true, PlayHead.isPlaying(emptyList(), 520 * mb, 510 * mb), "short requests one after the other")
+    }
+
+    @Test
+    fun `a connection set aside after a jump waits its turn, but what it needs is kept`() {
+        val before = PlayHead.reader(2 * mb, now, 3 * mb).also { it[3] = 1L }
+        val after = PlayHead.reader(900 * mb, now, 3 * mb)
+        assertEquals(900 * mb, at(listOf(before, after), 3 * mb))
+        assertEquals(2 * mb, PlayHead.position(listOf(before, after), 3 * mb, now, -1, 0, countAside = true))
+        assertEquals(2 * mb, at(listOf(before), 3 * mb), "the only one left")
+    }
+
+    @Test
     fun `of several connections that read at once the first one counts`() {
         val r = (0..4).map { PlayHead.reader((100L + it * 4) * mb, now, 50 * mb) }
         assertEquals(100 * mb, at(r, 52 * mb))

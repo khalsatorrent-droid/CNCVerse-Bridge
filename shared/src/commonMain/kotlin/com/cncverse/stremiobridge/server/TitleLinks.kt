@@ -35,8 +35,12 @@ internal object TitleLinks {
     fun note(type: String, id: String, streams: List<com.cncverse.stremiobridge.model.StremioStream>, ctx: kotlin.coroutines.CoroutineContext) {
         val key = "$type:$id"
         val links = ArrayList<Link>()
+        // The "force refresh" button is an entry of the list too, but no video: a failover that tried it as "another link" removed the
+        // title's saved results and started a complete new search in the middle of the video.
+        val button = "/refresh/" + java.net.URLEncoder.encode(type, "UTF-8") + "/" + java.net.URLEncoder.encode(id, "UTF-8")
         for (s in streams) {
             val u = s.url ?: continue
+            if (u.endsWith(button)) continue
             val provider = s.info?.providerName ?: s.info?.addonName
             val mid = MEDIA_ID.find(u)?.groupValues?.get(1)
             val src = when {

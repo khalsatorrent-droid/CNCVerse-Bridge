@@ -1427,6 +1427,7 @@ object StremioServer {
     private fun openAhead(type: String, id: String, prep: Prepared, warm: Boolean = true) {
         // the best direct links are opened now, so their slow start (the source resolving the file) is over when one is chosen
         if (warm) runCatching { MediaServer.prewarm(prep.safeOut) }
+        runCatching { MediaServer.readyProxies() }
         // which title each link belongs to, and the title's other links (failover, fresh links and the next episode use them)
         runCatching { TitleLinks.note(type, id, prep.safeOut, Profiles.element()) }
     }

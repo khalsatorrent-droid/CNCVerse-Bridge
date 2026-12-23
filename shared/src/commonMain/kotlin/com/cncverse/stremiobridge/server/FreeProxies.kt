@@ -34,6 +34,8 @@ internal object FreeProxies {
         val key = "$host:$port"
         /** Bytes per second it last delivered (0 = no work done yet). */
         @Volatile var speed = 0.0
+        /** How long it takes until the first byte (ms), 0 = not known. */
+        @Volatile var wait = 0L
         override fun toString() = key
     }
 
@@ -93,6 +95,7 @@ internal object FreeProxies {
 
     internal fun resetForTest() = synchronized(lock) {
         untried.clear(); good.clear(); busy.clear(); resting.clear(); listAt = 0L; triedAt = 0L
+        file = null
         listings.forEach { it.etag = null; it.last = emptyList() }
     }
 
@@ -186,6 +189,31 @@ internal object FreeProxies {
         untried.clear()
         list.distinctBy { it.key }.filter { it.key !in have && !resting.containsKey(it.key) }
             .shuffled().sortedBy { rank(it) }.forEach { untried.addLast(it) }
+    }
+
+    // ── remembered for the next start ────────────────────────────────────────
+
+    @Volatile private var file: java.io.File? = null
+    private const val KEEP_MS = 6 * 3_600_000L
+
+    /** Proxies that worked in the last hours are tried first after a restart: finding new ones takes a while. */
+    fun init(dir: java.io.File) {
+        val f = java.io.File(dir, "free_proxies.txt")
+        file = f
+        val now = System.currentTimeMillis()
+        val known = runCatching { if (f.exists()) f.readLines() else emptyList() }.getOrDefault(emptyList()).mapNotNull { line ->
+            val (addr, tls, speed, at) = line.split(' ').takeIf { it.size == 4 } ?: return@mapNotNull null
+            if (now - (at.toLongOrNull() ?: 0L) > KEEP_MS) return@mapNotNull null
+            parse(addr, tls == "tls").firstOrNull()?.also { it.speed = speed.toDoubleOrNull() ?: 0.0 }
+        }
+        synchronized(lock) { for (p in known) if (good.none { it.key == p.key }) good.add(p) }
+    }
+
+    fun save() {
+        val f = file ?: return
+        val now = System.currentTimeMillis()
+        val lines = synchronized(lock) { good.filter { it.speed > 0 }.sortedByDescending { it.speed }.take(40).map { "${it.key} ${if (it.tls) "tls" else "plain"} ${it.speed.toLong()} $now" } }
+        if (lines.isNotEmpty()) runCatching { f.writeText(lines.joinToString("\n")) }
     }
 
     // ── handing them out ─────────────────────────────────────────────────────
@@ -355,14 +383,46 @@ internal object LanePlan {
     /** One of the [connections] always goes to the host directly; the others may each go through a proxy of their own. */
     fun lanes(connections: Int): Int = (connections - 1).coerceIn(0, MAX_LANES)
 
-    /** Proxies fetch nothing closer to the playing position than this (10 s of the video, 8-48 MB): what is needed next comes directly. */
-    fun guard(videoRate: Double): Long = (videoRate * 10).coerceIn(8 * MB, 48 * MB).toLong()
+    /**
+     * This close to the playing position (10 s of the video, 16-48 MB) only proxies that have shown to be fast fetch anything, in
+     * small pieces that are taken back when they are late; the others work further ahead.
+     */
+    fun guard(videoRate: Double): Long = (videoRate * 10).coerceIn(16 * MB, 48 * MB).toLong()
 
     /** What a proxied connection still fetches when the player has come this close is handed back to the direct ones. */
-    fun handBack(videoRate: Double): Long = guard(videoRate) / 3
+    fun handBack(videoRate: Double): Long = guard(videoRate) / 4
 
-    /** About 8 s of work for this proxy: long enough to be worth a request, short enough to lose little when it dies. */
-    fun pieceSize(speed: Double): Long = (speed * 8).coerceIn(1 * MB, 8 * MB).toLong()
+    /**
+     * About 8 s of work for this proxy: long enough to be worth a request, short enough to lose little when it dies. The first
+     * piece of a proxy nobody knows yet is small: it shows how fast it is.
+     */
+    fun pieceSize(speed: Double): Long = if (speed <= 0) (MB / 2).toLong() else (speed * 8).coerceIn(1 * MB, 8 * MB).toLong()
+
+    /** A proxy this fast may also fetch what the player needs soon (at the start, after a seek), in small pieces. */
+    const val NEAR_LANE_RATE = 200.0 * 1024
+
+    /**
+     * Whether a proxy that delivers [speed] is as good as a direct connection ([direct] bytes per second each, 0 = not known yet)
+     * for what the player needs soon. A host that is fast directly gets nothing from a proxy in the front row.
+     */
+    fun isFast(speed: Double, direct: Double): Boolean = speed >= NEAR_LANE_RATE && speed >= direct * 0.6
+
+    /** This many of them, and the extra direct connections step back. */
+    const val FAST_CREW = 3
+
+    /**
+     * A piece the player needs soon, [ahead] bytes from where it is: 2 s of work at the very front, more where there is more time
+     * (every piece costs a wait for its first byte).
+     */
+    fun nearPiece(speed: Double, ahead: Long, videoRate: Double): Long {
+        if (speed <= 0) return (MB / 2).toLong()
+        val seconds = 2 + ahead / maxOf(videoRate, 1.5 * MB) / 3
+        return (speed * minOf(seconds, 6.0)).coerceIn(MB / 4, 4 * MB).toLong()
+    }
+
+    /** How long a proxy may take for such a piece of [size] bytes before the direct connections take it back. */
+    fun nearTime(size: Long, speed: Double, wait: Long): Long =
+        1_500L + (if (wait > 0) wait * 3 / 2 else 1_500L) + (size * 1_500.0 / maxOf(speed, NEAR_LANE_RATE)).toLong()
 
     /** Whether the proxies earn their keep: [rate] with them against [before] without. */
     fun helps(before: Double, rate: Double): Boolean = rate >= before * 1.1

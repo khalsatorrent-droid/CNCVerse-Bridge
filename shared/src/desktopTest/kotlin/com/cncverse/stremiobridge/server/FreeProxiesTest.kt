@@ -107,6 +107,24 @@ class FreeProxiesTest {
         assertEquals(b.key, FreeProxies.take("other")?.key)
     }
 
+    @Test
+    fun `proxies that worked are remembered over a restart`() {
+        val dir = tempDir()
+        FreeProxies.init(dir)
+        val a = Px("20.0.0.1", 8080, false); val b = Px("20.0.0.2", 8443, true); val c = Px("20.0.0.3", 80, false)
+        a.speed = 5e5; b.speed = 9e5 // c never delivered anything
+        listOf(a, b, c).forEach { FreeProxies.give(it, "h", Verdict.GOOD) }
+        FreeProxies.save()
+        FreeProxies.resetForTest()
+        assertFalse(FreeProxies.hasAny("h"))
+        FreeProxies.init(dir)
+        val first = assertNotNull(FreeProxies.take("h"))
+        assertEquals("20.0.0.2:8443", first.key)
+        assertTrue(first.tls && first.speed == 9e5)
+        assertEquals("20.0.0.1:8080", FreeProxies.take("h")?.key)
+        assertNull(FreeProxies.take("h"))
+    }
+
     // ── the decisions ────────────────────────────────────────────────────────
 
     @Test
@@ -305,6 +323,71 @@ class FreeProxiesTest {
         }
     }
 
+    @Test
+    fun `playback starts soon on a slow host, also from the middle`() = withCertificate { tls ->
+        // like pixeldrain: 0.5 MB/s for this address in all, and a second until the first byte
+        val host = FileHost(tls, 1_500_000, 400_000_000)
+        host.rates["127.0.0.1"] = 500_000
+        host.firstByteMs = 1_000
+        playing(host, (2..5).map { proxy("127.0.0.$it", null) }, connections = 8) { player, _ ->
+            player.watch(20_000, bytesPerMs = 100_000) { player.pos >= 300_000 }
+            player.close()
+            val head = System.currentTimeMillis() - player.startedAt
+            Player(player.url, host.size - 200_000, null).use { it.watch(30_000, bytesPerMs = 100_000) { false } }
+            val asked = System.currentTimeMillis()
+            val index = asked - player.startedAt - head
+            Player(player.url, 60_000_000, null).use { it.watch(60_000, bytesPerMs = 100_000) { it.pos >= 65_000_000 } }
+            val all = System.currentTimeMillis() - player.startedAt
+            val said = "start $head ms, index $index ms, 5 MB from the middle ${System.currentTimeMillis() - asked} ms, $all ms in all; the host served ${host.served}"
+            assertTrue(player.firstBytes < 4_000, "the first bytes after ${player.firstBytes} ms; $said")
+            assertTrue(all < 11_000, said)
+        }
+    }
+
+    @Test
+    fun `every one of several quick skips is followed at once`() = withCertificate { tls ->
+        val host = FileHost(tls, 1_500_000, 900_000_000)
+        host.rates["127.0.0.1"] = 500_000
+        host.firstByteMs = 500
+        playing(host, (2..5).map { proxy("127.0.0.$it", null) }, connections = 8) { player, _ ->
+            player.watch(20_000, bytesPerMs = 100_000) { player.pos >= 1_500_000 }
+            player.close()
+            for (at in listOf(200_000_000L, 350_000_000L, 500_000_000L, 650_000_000L)) {
+                Player(player.url, at, null).use { it.watch(20_000, bytesPerMs = 100_000) { it.pos >= at + 300_000 }
+                    assertTrue(it.firstBytes < 4_000, "${it.firstBytes} ms after the skip to $at") }
+            }
+        }
+    }
+
+    @Test
+    fun `a host that takes few connections does not set off a new search`() = withCertificate { tls ->
+        val host = FileHost(tls, 400_000, 200_000_000, perConnection = true)
+        host.mostAtOnce = 3
+        var asked = 0
+        val old = TitleLinks.freshLinks
+        TitleLinks.freshLinks = { asked++; emptyList() }
+        try {
+            playing(host, emptyList(), connections = 8) { player, _ ->
+                val s = com.cncverse.stremiobridge.model.StremioStream(url = player.url, info = com.cncverse.stremiobridge.model.StreamInfo(providerName = "X"))
+                TitleLinks.note("movie", "tt1", listOf(s), kotlin.coroutines.EmptyCoroutineContext)
+                player.watch(40_000) { false }
+                assertTrue(host.refused.get() > 0, "it did refuse some")
+                assertEquals(0, asked, "the link works: only one connection too many was refused")
+                assertTrue(host.refused.get() < 40, "asked ${host.refused.get()} times in vain")
+                assertTrue(player.pos >= 10_000_000, "played only ${player.pos}")
+            }
+        } finally { TitleLinks.freshLinks = old }
+    }
+
+    @Test
+    fun `the refresh button is not one of the title's links`() {
+        val video = com.cncverse.stremiobridge.model.StremioStream(url = "https://files.example.com/a.mkv")
+        val button = com.cncverse.stremiobridge.model.StremioStream(url = "http://192.168.1.2:8080/refresh/series/tt12004706%3A5%3A7")
+        TitleLinks.note("series", "tt12004706:5:7", listOf(button, video), kotlin.coroutines.EmptyCoroutineContext)
+        val ref = TitleLinks.Ref("series", "tt12004706:5:7", null, kotlin.coroutines.EmptyCoroutineContext)
+        assertEquals(listOf(video.url), TitleLinks.siblings(ref, "").map { it.src.url })
+    }
+
     /** Plays the file of [host] through the media server, with the option on. [block] gets the player and what was proxied before. */
     private fun playing(host: FileHost, proxies: List<ToyProxy>, connections: Int, block: (Player, Long) -> Unit) {
         val before = MediaServer.prefs
@@ -338,6 +421,8 @@ class FreeProxiesTest {
     /** Reads like a player and checks every byte. */
     private class Player(val url: String, from: Long, to: Long?, patience: Int = 30_000) : java.io.Closeable {
         val startedAt = System.currentTimeMillis()
+        /** ms until the first bytes came. */
+        var firstBytes = 0L
         var pos = from
         private val conn = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
             readTimeout = patience
@@ -353,6 +438,7 @@ class FreeProxiesTest {
                 val n = input.read(buf)
                 if (n < 0) return
                 for (i in 0 until n) if (buf[i] != byteAt(pos + i)) throw AssertionError("wrong byte at ${pos + i}")
+                if (firstBytes == 0L) firstBytes = System.currentTimeMillis() - startedAt
                 pos += n
                 Thread.sleep(n / bytesPerMs)
             }
@@ -381,6 +467,10 @@ class FreeProxiesTest {
         val active = ConcurrentHashMap<String, AtomicInteger>()
         private val nextAt = ConcurrentHashMap<String, AtomicLong>()
         @Volatile var onlyFor: String? = null
+        /** Every answer keeps the caller waiting this long; more answers than this at once to one address are refused (403). */
+        @Volatile var firstByteMs = 0L
+        @Volatile var mostAtOnce = Int.MAX_VALUE
+        val refused = AtomicInteger()
         /** Addresses with a rate of their own. */
         val rates = ConcurrentHashMap<String, Long>()
         private val server = HttpsServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 50)
@@ -404,6 +494,8 @@ class FreeProxiesTest {
         private fun answer(ex: HttpExchange) {
             val who = ex.remoteAddress.address.hostAddress
             if (onlyFor != null && onlyFor != who) { ex.sendResponseHeaders(403, -1); return }
+            if ((active[who]?.get() ?: 0) > mostAtOnce) { refused.incrementAndGet(); ex.sendResponseHeaders(403, -1); return }
+            if (firstByteMs > 0) Thread.sleep(firstByteMs)
             val m = Regex("bytes=(\\d+)-(\\d*)").matchEntire(ex.requestHeaders.getFirst("Range") ?: "bytes=0-")!!
             val from = m.groupValues[1].toLong()
             val to = m.groupValues[2].toLongOrNull()?.coerceAtMost(size - 1) ?: (size - 1)
