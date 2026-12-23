@@ -1,0 +1,57 @@
+package com.cncverse.stremiobridge.server
+
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+class PlayHeadTest {
+    private val mb = 1024L * 1024
+    private val now = 10_000_000L
+
+    private fun at(readers: List<LongArray>, out: Long, lastPlayed: Long = -1, lastRead: Long = 0) =
+        PlayHead.position(readers, out, now, lastPlayed, lastRead)
+
+    @Test
+    fun `one connection is where the viewer is, playing or paused`() {
+        assertEquals(500 * mb, at(listOf(PlayHead.reader(500 * mb, now, 90 * mb)), 90 * mb))
+        assertEquals(500 * mb, at(listOf(PlayHead.reader(500 * mb, now - 20 * 60_000, 90 * mb)), 90 * mb))
+    }
+
+    @Test
+    fun `a paused player that looked at the end of the file is still where it was paused`() {
+        val paused = PlayHead.reader(500 * mb, now - 300_000, 90 * mb)
+        assertEquals(500 * mb, at(listOf(paused), 91 * mb, lastPlayed = -1, lastRead = 3_800 * mb))
+    }
+
+    @Test
+    fun `connections left open do not count once the player went on elsewhere`() {
+        // the log of 23 December: an old connection at 2024 MB, playback in short requests around 2500 MB
+        val old = PlayHead.reader(2_024 * mb, now - 300_000, 90 * mb)
+        assertEquals(2_500 * mb, at(listOf(old), 600 * mb, lastPlayed = 2_500 * mb), "between two requests")
+        assertEquals(2_504 * mb, at(listOf(old, PlayHead.reader(2_504 * mb, now, 600 * mb)), 600 * mb, lastPlayed = 2_500 * mb))
+        val justLeft = PlayHead.reader(2_024 * mb, now - 5_000, 590 * mb)
+        assertEquals(2_504 * mb, at(listOf(justLeft, PlayHead.reader(2_504 * mb, now, 600 * mb)), 600 * mb))
+    }
+
+    @Test
+    fun `of several connections that read at once the first one counts`() {
+        val r = (0..4).map { PlayHead.reader((100L + it * 4) * mb, now, 50 * mb) }
+        assertEquals(100 * mb, at(r, 52 * mb))
+    }
+
+    @Test
+    fun `the last played position follows short requests, seeks too, but not a look at the index`() {
+        val p = PlayHead.LastPlayed()
+        assertEquals(-1, p.at)
+        p.ended(0, 300_000)
+        p.ended(3_800 * mb, 3_801 * mb)
+        assertEquals(300_000, p.at, "a look at the start and at the index: nothing has been watched yet")
+        for (i in 0 until 5) p.ended((100L + i) * mb, (101L + i) * mb)
+        assertEquals(105 * mb, p.at)
+        p.ended(3_800 * mb, 3_801 * mb)
+        assertEquals(105 * mb, p.at)
+        for (i in 0 until 5) p.ended((900L + i) * mb, (901L + i) * mb)
+        assertEquals(905 * mb, p.at, "a seek")
+        p.ended(905 * mb, 905 * mb)
+        assertEquals(905 * mb, p.at)
+    }
+}

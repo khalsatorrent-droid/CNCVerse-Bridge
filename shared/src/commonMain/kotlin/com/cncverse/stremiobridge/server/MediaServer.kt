@@ -204,6 +204,12 @@ object MediaServer {
         }
         for (e in files.values) {
             if (e.warmOnly || now - e.lastAccess > IDLE_STOP_MS || e.passthrough || !e.ready || e.complete || e.total <= 0 || !e.ranges || e.isPlaylist) continue
+            // The viewer went on to another video: this one stops loading (it took the bandwidth of the one being watched, and filled
+            // the cache with what nobody sees). It goes on when it is asked for again.
+            if (now - e.lastAccess > 20_000L && files.values.any { it !== e && !it.warmOnly && now - it.lastAccess < 10_000L }) {
+                if (!e.stop) { e.stop = true; ServerState.info("[MediaServer] ${hostOf(e.url)}: another video is playing now - no more read-ahead for this one") }
+                continue
+            }
             val pos = playPos(e)
             // speeds over the last check (2 s), smoothed (the player reads in bursts: its average is the video's bitrate)
             val dlNow = e.dlBytes.get(); val outNow = e.outBytes.get()
@@ -249,7 +255,7 @@ object MediaServer {
      * reads (its average = the video's bitrate). A warning when the player is about to run dry and the host is the reason.
      */
     private fun logHealth(e: FileEntry, contiguous: Long, now: Long) {
-        if (e.readers.isEmpty() || now - e.lastHealthLog < 15_000) return
+        if (isUnwatched(e) || now - e.lastHealthLog < 15_000) return
         e.lastHealthLog = now
         val mb = 1_048_576.0
         val secs = if (e.outRate > 64 * 1024) contiguous / e.outRate else Double.NaN
@@ -333,6 +339,8 @@ object MediaServer {
         val victims = dir.listFiles()?.filter { it.isDirectory && it.name != keepId && it.name != SOURCES_DIR }?.sortedBy { lastUsed(it) } ?: emptyList()
         for (d in victims) {
             if (total + extra <= cap) break
+            // never the one somebody is watching right now
+            if (files[d.name]?.let { !it.warmOnly && nowMs - it.lastAccess < 60_000L } == true) continue
             val sz = dirSize(d)
             files.remove(d.name)?.stop = true
             d.deleteRecursively()
@@ -1163,6 +1171,7 @@ object MediaServer {
          * value jumped between connections, so the data behind the real position was deleted and downloaded again, over and over.
          */
         val readers = ConcurrentHashMap<Long, LongArray>()
+        val lastPlayed = PlayHead.LastPlayed()
         /** Where the main download is (or is asking the host to go on from), and when it was last seen moving there: see [mainSpot]. */
         @Volatile var writePos = 0L
         @Volatile var writeAt = 0L
@@ -1425,7 +1434,7 @@ object MediaServer {
         val now = System.currentTimeMillis()
         val low = playPos(e)
         var mine = -1L
-        for (r in e.readers.values) if (now - r[1] < 60_000L && r[0] in (mine + 1)..off) mine = r[0]
+        for (r in liveReaders(e)) if (now - r[1] < 60_000L && r[0] in (mine + 1)..off) mine = r[0]
         return if (mine > low) off - mine - minOf(ahead, SIDE_READ_AHEAD) else off - low - ahead
     }
     private const val SIDE_READ_AHEAD = 16L * 1024 * 1024
@@ -1622,7 +1631,7 @@ object MediaServer {
      * and there is something to read ahead. Whether they help is measured while they work (see [runCrew]), not guessed before.
      */
     private fun considerProxies(e: FileEntry, contiguous: Long, window: Long, now: Long) {
-        if (!prefs.freeProxies || e.crew != null || now < e.noProxiesUntil || e.outBytes.get() == 0L || e.readers.isEmpty()) return
+        if (!prefs.freeProxies || e.crew != null || now < e.noProxiesUntil || e.outBytes.get() == 0L || isUnwatched(e)) return
         // the window is filled, or so close to the end that there is no "far ahead" left for a proxy
         if (contiguous >= window * 9 / 10 || window < LanePlan.guard(e.outRate) + 8L * 1024 * 1024 || LanePlan.lanes(prefs.connections) == 0) return
         if (now - e.lastFullLog < 90_000L) return // the cache limit holds the read-ahead back
@@ -1919,19 +1928,14 @@ object MediaServer {
     private val readerSeq = java.util.concurrent.atomic.AtomicLong()
 
     /** The position being played: the lowest position among the readers active in the last minute, else the last one read. */
-    private fun playPos(e: FileEntry): Long {
-        val now = System.currentTimeMillis()
-        var low = Long.MAX_VALUE
-        var open = Long.MAX_VALUE
-        for (r in e.readers.values) {
-            if (r[0] < open) open = r[0]
-            if (now - r[1] < 60_000L && r[0] < low) low = r[0]
-        }
-        // None read lately but a connection is still open: a paused player (or one whose own buffer is full). Its position is
-        // the playing one - "the last position anyone read" could be a short read elsewhere in the file (its end, for the index),
-        // and then the part buffered around the real position was deleted and the download went to the wrong place.
-        return if (low != Long.MAX_VALUE) low else if (open != Long.MAX_VALUE) open else e.lastRead
-    }
+    private fun playPos(e: FileEntry): Long =
+        PlayHead.position(e.readers.values, e.outBytes.get(), System.currentTimeMillis(), e.lastPlayed.at, e.lastRead)
+
+    /** The connections of the player that count, see [PlayHead]. */
+    private fun liveReaders(e: FileEntry): List<LongArray> { val out = e.outBytes.get(); return e.readers.values.filter { !PlayHead.isLeft(it, out) } }
+
+    /** Nobody is reading this file: no connection that counts, and no request lately (some players make a new one for every few MB). */
+    private fun isUnwatched(e: FileEntry): Boolean = System.currentTimeMillis() - e.lastAccess > 30_000L && liveReaders(e).isEmpty()
 
     /** Deletes the 2 MB pieces that lie more than KEEP_BEHIND behind the playing position (only for sources that can seek). */
     private fun trimBehind(e: FileEntry) = synchronized(e.store) {
@@ -2049,7 +2053,7 @@ object MediaServer {
                     val ahead = aheadFor(e)
                     val gap = e.have.firstGapFrom(maxOf(cursor, e.floor))
                     if (e.focus < 0 && ahead > 0 && e.total > 0 && gap < e.total && beyondWindow(e, gap, ahead) > -RESUME_ROOM) {
-                        if (e.readers.isEmpty()) { e.stop = true; break }
+                        if (isUnwatched(e)) { e.stop = true; break }
                         Thread.sleep(400)
                         continue
                     }
@@ -2162,7 +2166,7 @@ object MediaServer {
                             // [IDLE_STOP_MS]: checkPlayback (every 2 s) starts it again the moment the window needs more.
                             // (stop = true is what ends this worker; without it the outer loop would open a new request at once,
                             // hit the same full window and open another, over and over.)
-                            if (e.readers.isEmpty()) { e.stop = true; break }
+                            if (isUnwatched(e)) { e.stop = true; break }
                             // Full for a while = the player is paused (or its own buffer is full). The connection to the host is let
                             // go: a host closes a connection that sends nothing for a minute or two, and the dead socket used to be
                             // found only when the player carried on - the download failed right where the buffered part ended, and
@@ -2315,15 +2319,15 @@ object MediaServer {
 
         // a second connection further on (a probe of the end of the file) must not pull the download away from the playing part
         val t0 = System.currentTimeMillis()
-        val playingBefore = e.readers.values.any { t0 - it[1] < 20_000L && it[0] < start }
+        val playingBefore = liveReaders(e).any { t0 - it[1] < 20_000L && it[0] < start }
         if (e.ranges && !playingBefore && e.have.contiguousEnd(start) == start) e.focus = start
         call.respondBytesWriter(ct, httpStatus, len) {
             val reader = e.store.rw(false)
             val me = readerSeq.incrementAndGet()
-            val slot = longArrayOf(start, System.currentTimeMillis())
+            val slot = PlayHead.reader(start, System.currentTimeMillis(), e.outBytes.get())
             e.readers[me] = slot
+            var pos = start
             try {
-                var pos = start
                 val buf = ByteArray(512 * 1024)
                 var lastProgress = System.currentTimeMillis()
                 var lastEnsure = 0L
@@ -2331,7 +2335,7 @@ object MediaServer {
                 while (pos <= end) {
                     e.lastAccess = System.currentTimeMillis()
                     e.lastRead = pos
-                    slot[0] = pos; slot[1] = e.lastAccess
+                    slot[0] = pos; slot[1] = e.lastAccess; slot[2] = e.outBytes.get()
                     val avail = e.have.contiguousEnd(pos)
                     if (avail <= pos) {
                         // Not on disk yet: make sure the downloader is heading here, then wait
@@ -2339,12 +2343,16 @@ object MediaServer {
                         if (e.worker == null || System.currentTimeMillis() - lastEnsure > 1_000L) { lastEnsure = System.currentTimeMillis(); ensureWorker(e) }
                         // nobody is fetching this spot (the main download is elsewhere and no extra connection has it): send the main one here
                         val waited = System.currentTimeMillis() - lastProgress
-                        val near = mainSpot(e) in (pos - 1)..(pos + 8L * 1024 * 1024)
-                        // (for the reader furthest back the extra connections are quicker than moving the main one, which another
-                        // reader may be waiting for: they get a second to pick it up)
+                        // The main connection is on it, or will be in a moment. One that is a little further on is not: it does not
+                        // come back by itself.
+                        val main = mainSpot(e)
+                        val near = main in (pos - 2L * 1024 * 1024)..pos
+                        // The extra connections are quicker than moving the main one when this is the reader furthest back (they
+                        // look after that one first) or the main one just went past: they get a second to pick it up.
                         val now = System.currentTimeMillis()
-                        val lowest = e.boosters.get() > 0 && e.readers.size > 1 && e.readers.values.none { now - it[1] < 20_000L && it[0] < pos }
-                        if (e.ranges && !near && e.focus < 0 && (!lowest || waited > 1_000L) && !isClaimed(e, pos)) e.focus = pos
+                        val theirs = e.boosters.get() > 0 && (main in pos..(pos + 8L * 1024 * 1024) ||
+                            liveReaders(e).let { l -> l.size > 1 && l.none { now - it[1] < 20_000L && it[0] < pos } })
+                        if (e.ranges && !near && e.focus < 0 && (!theirs || waited > 1_000L) && !isClaimed(e, pos)) e.focus = pos
                         if (waited > 8_000L && now - e.lastWaitLog > 15_000L) {
                             e.lastWaitLog = now
                             val claim = synchronized(e.claims) { e.claims.floorEntry(pos)?.takeIf { it.value > pos } }
@@ -2378,6 +2386,7 @@ object MediaServer {
                 // Player closed the connection (seek / stop) or the source failed: end this response
                 if (t is kotlinx.coroutines.CancellationException) throw t
             } finally {
+                e.lastPlayed.ended(start, pos)
                 e.readers.remove(me)
                 runCatching { reader.close() }
             }
