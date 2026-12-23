@@ -149,6 +149,7 @@ object MediaServer {
     fun init(cacheDir: String) {
         val base = File(cacheDir)
         prefsFile = File(base, "media_server.json")
+        runCatching { FreeProxies.init(base) }
         prefs = (runCatching { prefsFile?.takeIf { it.exists() }?.let { json.decodeFromString<MediaServerPrefs>(it.readText()) } }
             .getOrNull() ?: MediaServerPrefs()).let {
             var q = it.copy(maxCacheMb = it.maxCacheMb.coerceIn(256, HARD_MAX_MB))
@@ -1125,6 +1126,11 @@ object MediaServer {
         @Volatile var crew: ProxyCrew? = null
         @Volatile var noProxiesUntil = 0L
         @Volatile var lastWaitLog = 0L
+        /** Where a player last waited for data, for how long by then, and when that was. */
+        @Volatile var waitPos = 0L
+        @Volatile var waitedMs = 0L
+        @Volatile var waitSeen = 0L
+        val crewLock = Any()
         val have = RangeSet()
         val store = ChunkStore(File(dir, "pieces2"))
         /** Bytes before this offset were watched and deleted (never counted as missing). */
@@ -1587,7 +1593,13 @@ object MediaServer {
     internal fun forgetHostsForTest() { hostTtfb.clear(); hostRefused.clear(); hostStalled.clear(); proxiesUseless.clear() }
 
     /** A part of the file a proxied connection is fetching. [revoked]: taken back, the player is close and the direct ones do it. */
-    private class Hold(val start: Long, val end: Long) {
+    private class Hold(
+        val start: Long, val end: Long,
+        /** For a part the player needs soon: when it has to be there. */
+        val due: Long = Long.MAX_VALUE,
+        /** false = somebody else is on this part as well (the player is waiting for it): whoever is first. */
+        val claimed: Boolean = true,
+    ) {
         /** Everything before this is on disk already. */
         @Volatile var at = start
         @Volatile var revoked = false
@@ -1608,6 +1620,8 @@ object MediaServer {
         val tried = java.util.concurrent.atomic.AtomicInteger(0)
         val refused = java.util.concurrent.atomic.AtomicInteger(0)
         @Volatile var worked = false
+        /** A part the player waits for is being fetched a second time (one at a time). */
+        val hedging = java.util.concurrent.atomic.AtomicBoolean(false)
     }
 
     /** host -> not before: hosts whose files did not come any faster through proxies. */
@@ -1627,11 +1641,11 @@ object MediaServer {
     internal val proxiedBytes = AtomicLong()
 
     /**
-     * Every 2 s for a file being played: with the option on, the proxies are called in as soon as the player has its first bytes
-     * and there is something to read ahead. Whether they help is measured while they work (see [runCrew]), not guessed before.
+     * When a player asks for a file, and every 2 s while it plays: with the option on, the proxies are called in at once when
+     * there is something to read ahead. Whether they help is measured while they work (see [runCrew]), not guessed before.
      */
-    private fun considerProxies(e: FileEntry, contiguous: Long, window: Long, now: Long) {
-        if (!prefs.freeProxies || e.crew != null || now < e.noProxiesUntil || e.outBytes.get() == 0L || isUnwatched(e)) return
+    private fun considerProxies(e: FileEntry, contiguous: Long, window: Long, now: Long): Unit = synchronized(e.crewLock) {
+        if (!prefs.enabled || !prefs.freeProxies || e.crew != null || now < e.noProxiesUntil || isUnwatched(e)) return
         // the window is filled, or so close to the end that there is no "far ahead" left for a proxy
         if (contiguous >= window * 9 / 10 || window < LanePlan.guard(e.outRate) + 8L * 1024 * 1024 || LanePlan.lanes(prefs.connections) == 0) return
         if (now - e.lastFullLog < 90_000L) return // the cache limit holds the read-ahead back
@@ -1661,12 +1675,11 @@ object MediaServer {
         }
     }
 
-    /** Nothing left to fetch in the part of the window that proxies may work on. */
+    /** Nothing left to fetch in the read-ahead window. */
     private fun windowFull(e: FileEntry): Boolean {
         val pos = playPos(e)
         val ahead = aheadFor(e).takeIf { it > 0 } ?: e.total
-        val from = maxOf(pos, e.floor) + LanePlan.guard(e.outRate)
-        return e.have.firstGapFrom(minOf(from, e.total)) >= minOf(e.total, pos + ahead)
+        return e.have.firstGapFrom(minOf(maxOf(pos, e.floor), e.total)) >= minOf(e.total, pos + ahead)
     }
 
     /**
@@ -1677,6 +1690,7 @@ object MediaServer {
         synchronized(e.claims) {
             if (h.revoked || h !in c.holds) return // finished meanwhile: its place in the claims may already be someone else's
             h.revoked = true
+            if (!h.claimed) return
             e.claims.remove(h.start)
         }
         if (e.have.firstGapFrom(maxOf(playPos(e), e.floor)) == h.at) { e.lastFocusAt = System.currentTimeMillis(); e.focus = h.at }
@@ -1724,7 +1738,7 @@ object MediaServer {
             var idleSince = System.currentTimeMillis()
             // measured while the first proxies are being looked for: the speed without them, over the last few seconds
             var soloAt = idleSince
-            var soloBytes = e.dlBytes.get()
+            var soloBytes = e.dlBytes.get() - c.bytes.get()
             var trialAt = 0L
             var trialBytes = 0L
             var told = 0
@@ -1738,12 +1752,14 @@ object MediaServer {
                 val pos = playPos(e)
                 // The player has come close to something a proxy is still fetching: the direct connections take it over at once
                 val near = pos + LanePlan.handBack(e.outRate)
-                for (h in c.holds) if (h.at < near) takeBack(e, c, h)
-                // (a proxy that was found sooner than that waits, so this really is the speed without them)
-                if (c.lanes.get() > 0 && c.before > 0.0) { soloAt = now; soloBytes = e.dlBytes.get() }
+                // (a small piece close to the player has its own time limit)
+                for (h in c.holds) if (if (h.due == Long.MAX_VALUE) h.at < near else now > h.due) takeBack(e, c, h)
+                // (until it is measured, all the direct connections are at work, whatever the proxies do)
+                val direct = e.dlBytes.get() - c.bytes.get()
+                if (c.lanes.get() > 0 && c.before > 0.0) { soloAt = now; soloBytes = direct }
                 else if (now - soloAt >= PROXY_MEASURE_MS) {
-                    c.before = maxOf(1.0, (e.dlBytes.get() - soloBytes) * 1000.0 / (now - soloAt))
-                    soloAt = now; soloBytes = e.dlBytes.get()
+                    c.before = maxOf(1.0, (direct - soloBytes) * 1000.0 / (now - soloAt))
+                    soloAt = now; soloBytes = direct
                 }
                 if (windowFull(e)) {
                     // nothing to do for them now; after a minute the crew leaves (it is called again when the window runs down)
@@ -1780,7 +1796,9 @@ object MediaServer {
                     if (now - trialAt >= PROXY_TRIAL_MS || rate < c.before * 0.7) {
                         // The first measurement can be far off: many hosts are fast for a few seconds only and throttle then, and the
                         // connections are only starting up. So unless the proxies clearly win, the direct ones are measured again.
-                        if (!LanePlan.helps(c.before, rate) || (!measuredAgain && rate < c.before * 2)) {
+                        // (that takes a few seconds without the proxies: not while the player is short of data)
+                        val short = e.have.contiguousEnd(pos) - pos < LanePlan.guard(e.outRate)
+                        if (!LanePlan.helps(c.before, rate) || (!measuredAgain && !short)) {
                             val solo = directSpeed(e, c)
                             if (solo == null) { trialAt = 0L; continue }
                             c.before = maxOf(1.0, solo); measuredAgain = true
@@ -1790,6 +1808,7 @@ object MediaServer {
                             proxiesUseless[host] = System.currentTimeMillis() + PROXY_PAUSE_MS
                             giveUp("free proxies are not faster here (${"%.1f".format(rate / mb)} MB/s with them, ${"%.1f".format(c.before / mb)} without) - direct connections only for ${PROXY_PAUSE_MS / 60_000} minutes"); break
                         }
+                        FreeProxies.save()
                         if (told++ % 6 == 0) ServerState.info("[Proxies] $host: ${"%.1f".format(rate / mb)} MB/s with $lanes connection(s) through free proxies (${"%.1f".format(c.before / mb)} without)")
                         trialAt = System.currentTimeMillis(); trialBytes = e.dlBytes.get()
                     }
@@ -1803,6 +1822,7 @@ object MediaServer {
             c.on = false
             for (h in c.holds) takeBack(e, c, h)
             e.crew = null
+            FreeProxies.save()
         }
     }
 
@@ -1836,7 +1856,7 @@ object MediaServer {
         }
     }
 
-    /** Fetches piece after piece, well ahead of the player, through [px]. */
+    /** Fetches piece after piece through [px]: well ahead of the player, and close to it when that is short of data and [px] is fast. */
     private fun work(e: FileEntry, c: ProxyCrew, px: FreeProxies.Px): FreeProxies.Verdict {
         val client = FreeProxies.clientFor(px)
         val buf = ByteArray(64 * 1024)
@@ -1844,11 +1864,19 @@ object MediaServer {
         var idleSince = System.currentTimeMillis()
         e.store.rw(true).use { wr ->
             while (proxiesWanted(e, c)) {
-                // (the first measurement takes 4 s and runs while the proxies are being tested: rarely anything to wait for)
-                if (c.resting || c.before == 0.0) { idleSince = System.currentTimeMillis(); Thread.sleep(100); continue }
+                if (c.resting) { idleSince = System.currentTimeMillis(); Thread.sleep(100); continue }
                 val pos = maxOf(playPos(e), e.floor)
                 val ahead = aheadFor(e).takeIf { it > 0 } ?: e.total
-                val hold = claimFar(e, c, pos + LanePlan.guard(e.outRate), minOf(e.total, pos + ahead), LanePlan.pieceSize(px.speed))
+                val guard = LanePlan.guard(e.outRate)
+                var hold: Hold? = null
+                if (px.speed >= LanePlan.NEAR_LANE_RATE) {
+                    hold = hedge(e, c)
+                    if (hold == null && e.have.contiguousEnd(pos) - pos < guard) {
+                        val size = LanePlan.nearPiece(px.speed)
+                        hold = claimFar(e, c, pos, minOf(e.total, pos + minOf(guard, ahead)), size, NEAR_SEG, System.currentTimeMillis() + LanePlan.nearTime(size, px.speed))
+                    }
+                }
+                if (hold == null) hold = claimFar(e, c, pos + guard, minOf(e.total, pos + ahead), LanePlan.pieceSize(px.speed))
                 if (hold == null) {
                     if (System.currentTimeMillis() - idleSince > PROXY_IDLE_MS) return FreeProxies.Verdict.GOOD
                     Thread.sleep(300); continue
@@ -1860,7 +1888,8 @@ object MediaServer {
                 } catch (_: IOException) {
                     if (++failures >= 2) return FreeProxies.Verdict.DEAD
                 } finally {
-                    synchronized(e.claims) { if (!hold.revoked) e.claims.remove(hold.start); c.holds.remove(hold) }
+                    synchronized(e.claims) { if (!hold.revoked && hold.claimed) e.claims.remove(hold.start); c.holds.remove(hold) }
+                    if (!hold.claimed) c.hedging.set(false)
                     afterPiece(e)
                 }
                 idleSince = System.currentTimeMillis()
@@ -1887,6 +1916,7 @@ object MediaServer {
                 e.dlBytes.addAndGet(n.toLong()); c.bytes.addAndGet(n.toLong()); proxiedBytes.addAndGet(n.toLong())
                 off += n
                 hold.at = off
+                if (!hold.claimed && e.have.contiguousEnd(off) >= hold.end) return FreeProxies.Verdict.GOOD // the other one was first
                 // deleted behind the player meanwhile (it jumped ahead): these bytes are on no disk (see downloadSegment)
                 val fl = e.floor
                 if (off - n < fl) { synchronized(e.store) { e.have.remove(0, minOf(off, e.floor)) }; wr.close(); if (off <= fl) return FreeProxies.Verdict.GOOD }
@@ -1899,13 +1929,30 @@ object MediaServer {
         }
     }
 
-    /** The next missing part from [from] on that nobody is fetching, at most [size] long; not right in front of the main download. */
-    private fun claimFar(e: FileEntry, c: ProxyCrew, from: Long, to: Long, size: Long): Hold? = synchronized(e.claims) {
+    /**
+     * The player has been waiting for a part for more than a second (the direct connection that is on it is slow, or its host takes
+     * its time): it is asked for a second time through a proxy, and whoever is first delivers it.
+     */
+    private fun hedge(e: FileEntry, c: ProxyCrew): Hold? {
+        val now = System.currentTimeMillis()
+        val at = e.waitPos
+        if (now - e.waitSeen > 400L || e.waitedMs < 1_200L || e.have.contiguousEnd(at) > at || !c.hedging.compareAndSet(false, true)) return null
+        val end = minOf(e.total, at + NEAR_SEG).let { minOf(it, maxOf(at + 1, nextHave(e, at, it))) }
+        return Hold(at, end, now + 6_000L, claimed = false).also { c.holds.add(it) }
+    }
+
+    /**
+     * The next missing part from [from] on that nobody is fetching, at most [size] long; the [room] in front of the main download
+     * stays free for it.
+     */
+    private fun claimFar(
+        e: FileEntry, c: ProxyCrew, from: Long, to: Long, size: Long, room: Long = 8L * 1024 * 1024, due: Long = Long.MAX_VALUE,
+    ): Hold? = synchronized(e.claims) {
         val mainAt = mainSpot(e)
         var off = e.have.firstGapFrom(from)
         var guard = 0
         while (off < to && guard++ < 10_000) {
-            if (mainAt >= 0 && off >= mainAt && off < mainAt + 8L * 1024 * 1024) { off = e.have.firstGapFrom(mainAt + 8L * 1024 * 1024); continue }
+            if (mainAt >= 0 && off >= mainAt && off < mainAt + room) { off = e.have.firstGapFrom(mainAt + room); continue }
             val covering = e.claims.floorEntry(off)
             if (covering != null && covering.value > off) { off = e.have.firstGapFrom(covering.value); continue }
             var end = minOf(to, e.total, off + size)
@@ -1914,7 +1961,7 @@ object MediaServer {
             end = minOf(end, maxOf(off + 1, nextHave(e, off, end)))
             if (end <= off) { off++; continue }
             e.claims[off] = end
-            return Hold(off, end).also { c.holds.add(it) }
+            return Hold(off, end, due).also { c.holds.add(it) }
         }
         null
     }
@@ -2030,6 +2077,23 @@ object MediaServer {
         return false
     }
 
+    /**
+     * The end of a file that was opened ahead of time: players look there for the index (.mkv, .mp4) before they start, which costs
+     * them another round to a slow host.
+     */
+    private fun fetchIndex(e: FileEntry) {
+        val from = e.total - NEAR_SEG
+        if (from < 64L * 1024 * 1024 || e.have.contiguousEnd(from) >= e.total) return
+        synchronized(e.claims) { if (isClaimed(e, from)) return; e.claims[from] = e.total }
+        val client = clientFor(e.id, e.src).newBuilder().readTimeout(STALL_READ_S, TimeUnit.SECONDS).build()
+        e.store.rw(true).use { downloadSegment(e, client, from, e.total, ByteArray(128 * 1024), it) }
+    }
+
+    /** A list of links is about to be shown: the proxy list is downloaded now, so that nothing waits for it when one is played. */
+    fun readyProxies() {
+        if (prefs.enabled && prefs.freeProxies && FreeProxies.isDue()) scope.launch(Dispatchers.IO) { runCatching { FreeProxies.refreshIfDue() } }
+    }
+
     private fun runWorker(e: FileEntry) {
         var raf: ChunkStore.Rw? = null
         try {
@@ -2046,6 +2110,9 @@ object MediaServer {
             var drops = 0
             // "busy" answers (429 / 503) in a row: waited out instead of ending the download (see the catch below)
             var busyTries = 0
+            // "refused" answers (403...) in a row
+            var refusals = 0
+            var dropBytes = 0L
             // the connection was let go during a pause: wait (without one) until the window has room again
             var released = false
             while (!e.stop) {
@@ -2215,24 +2282,43 @@ object MediaServer {
                     // for again from the byte reached instead of ending the download - that used to stop the video wherever the
                     // player's buffer ran out. Gives up after [MAX_DROPS] drops in a row with nothing received in between.
                     if (!e.ready || !e.ranges || e.total <= 0 || e.stop) throw t
-                    if (e.dlBytes.get() > wroteBefore) drops = 0
+                    // (counted from the last drop on: what the other connections brought in while this one waited counts too)
+                    val got = e.dlBytes.get()
+                    if (got > (if (drops > 0) dropBytes else wroteBefore)) drops = 0
+                    dropBytes = got
                     drops++
                     // The host refuses the file (a link that ran out during a pause: 403 / 404 / 410) or keeps dropping it: another
                     // link of the same title that carries the very same file takes over from the byte reached (failover), or the
                     // extension is asked for a fresh link of it. Only when neither works does the download give up.
+                    // One refusal does not mean the link is dead: many hosts answer 403 to one connection too many while the others go
+                    // on. Each of those used to set off the whole failover - ten links checked, the title searched again - while this
+                    // connection, the main one, stood still. Now it has to be refused three times in a row with nothing coming in
+                    // over the others either ([drops] starts again when something does).
                     val refused = t.message?.startsWith("HTTP 4") == true && !busy
-                    if (refused || drops > MAX_DROPS) {
+                    val gone = t.message == "HTTP 404 from the source" || t.message == "HTTP 410 from the source"
+                    if (refused) refusals++
+                    if ((refused && (gone || drops >= 3)) || drops > MAX_DROPS) {
                         if (switchSource(e, t.message ?: "connection lost")) { drops = 0; cursor = pos; continue }
                         if (drops > MAX_DROPS) throw t
                     }
                     // from where this request started: the parts it did write are skipped (the next request starts at the first gap)
                     cursor = pos
-                    ServerState.info("[MediaServer] ${hostOf(e.url)}: connection lost (${t.message}) - asking again (try $drops)")
-                    Thread.sleep(minOf(500L * drops, 4_000L))
+                    if (refused) {
+                        val wait = minOf(1_000L * refusals, 5_000L)
+                        if (refusals == 1) ServerState.info("[MediaServer] ${hostOf(e.url)} refused a connection (${t.message?.substringBefore(" from")}) - asking again in a moment, the others carry on")
+                        Thread.sleep(wait)
+                    } else {
+                        ServerState.info("[MediaServer] ${hostOf(e.url)}: connection lost (${t.message}) - asking again (try $drops)")
+                        Thread.sleep(minOf(500L * drops, 4_000L))
+                    }
                     continue
                 }
-                if (e.dlBytes.get() > wroteBefore) { drops = 0; busyTries = 0 }
-                if (warmDone && e.warmOnly) break
+                if (e.dlBytes.get() > wroteBefore) { drops = 0; busyTries = 0; refusals = 0 }
+                if (warmDone && e.warmOnly) {
+                    // (beside this download, which ends here: a player that comes now must not wait for it)
+                    Thread({ runCatching { fetchIndex(e) } }, "media-ix-" + e.id.take(6)).apply { isDaemon = true; start() }
+                    break
+                }
                 if (e.passthrough) break
                 if (!e.stop && e.total >= 0 && !e.ranges && e.have.firstGapFrom(0) < e.total) {
                     throw IOException("the source closed the connection early")
@@ -2321,6 +2407,13 @@ object MediaServer {
         val t0 = System.currentTimeMillis()
         val playingBefore = liveReaders(e).any { t0 - it[1] < 20_000L && it[0] < start }
         if (e.ranges && !playingBefore && e.have.contiguousEnd(start) == start) e.focus = start
+        // the proxies are called in with the request, not at the next look at the playback
+        if (prefs.freeProxies && e.ranges && e.crew == null) scope.launch(Dispatchers.IO) {
+            runCatching {
+                val ahead = aheadFor(e).takeIf { it > 0 } ?: total
+                considerProxies(e, e.have.contiguousEnd(start) - start, minOf(total, start + ahead) - start, System.currentTimeMillis())
+            }
+        }
         call.respondBytesWriter(ct, httpStatus, len) {
             val reader = e.store.rw(false)
             val me = readerSeq.incrementAndGet()
@@ -2343,6 +2436,7 @@ object MediaServer {
                         if (e.worker == null || System.currentTimeMillis() - lastEnsure > 1_000L) { lastEnsure = System.currentTimeMillis(); ensureWorker(e) }
                         // nobody is fetching this spot (the main download is elsewhere and no extra connection has it): send the main one here
                         val waited = System.currentTimeMillis() - lastProgress
+                        e.waitPos = pos; e.waitedMs = waited; e.waitSeen = System.currentTimeMillis()
                         // The main connection is on it, or will be in a moment. One that is a little further on is not: it does not
                         // come back by itself.
                         val main = mainSpot(e)

@@ -107,6 +107,24 @@ class FreeProxiesTest {
         assertEquals(b.key, FreeProxies.take("other")?.key)
     }
 
+    @Test
+    fun `proxies that worked are remembered over a restart`() {
+        val dir = tempDir()
+        FreeProxies.init(dir)
+        val a = Px("20.0.0.1", 8080, false); val b = Px("20.0.0.2", 8443, true); val c = Px("20.0.0.3", 80, false)
+        a.speed = 5e5; b.speed = 9e5 // c never delivered anything
+        listOf(a, b, c).forEach { FreeProxies.give(it, "h", Verdict.GOOD) }
+        FreeProxies.save()
+        FreeProxies.resetForTest()
+        assertFalse(FreeProxies.hasAny("h"))
+        FreeProxies.init(dir)
+        val first = assertNotNull(FreeProxies.take("h"))
+        assertEquals("20.0.0.2:8443", first.key)
+        assertTrue(first.tls && first.speed == 9e5)
+        assertEquals("20.0.0.1:8080", FreeProxies.take("h")?.key)
+        assertNull(FreeProxies.take("h"))
+    }
+
     // ── the decisions ────────────────────────────────────────────────────────
 
     @Test
