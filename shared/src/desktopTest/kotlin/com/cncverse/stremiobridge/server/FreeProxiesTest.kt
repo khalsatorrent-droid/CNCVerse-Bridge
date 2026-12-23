@@ -332,12 +332,15 @@ class FreeProxiesTest {
         playing(host, (2..5).map { proxy("127.0.0.$it", null) }, connections = 8) { player, _ ->
             player.watch(20_000, bytesPerMs = 100_000) { player.pos >= 300_000 }
             player.close()
+            val head = System.currentTimeMillis() - player.startedAt
             Player(player.url, host.size - 200_000, null).use { it.watch(30_000, bytesPerMs = 100_000) { false } }
             val asked = System.currentTimeMillis()
+            val index = asked - player.startedAt - head
             Player(player.url, 60_000_000, null).use { it.watch(60_000, bytesPerMs = 100_000) { it.pos >= 65_000_000 } }
             val all = System.currentTimeMillis() - player.startedAt
-            println("START-UP: 5 MB from the middle after ${System.currentTimeMillis() - asked} ms, $all ms since the start; ${host.served}")
-            assertTrue(all < 13_000, "it took $all ms; the host served ${host.served}")
+            val said = "start $head ms, index $index ms, 5 MB from the middle ${System.currentTimeMillis() - asked} ms, $all ms in all; the host served ${host.served}"
+            println("START-UP: $said")
+            assertTrue(all < 13_000, said)
         }
     }
 

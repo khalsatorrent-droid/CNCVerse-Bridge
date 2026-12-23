@@ -1131,6 +1131,9 @@ object MediaServer {
         @Volatile var waitedMs = 0L
         @Volatile var waitSeen = 0L
         val crewLock = Any()
+        /** The last time a player asked for a part far from where it was that is not on disk, and which. */
+        @Volatile var jumpAt = 0L
+        @Volatile var jumpTo = 0L
         val have = RangeSet()
         val store = ChunkStore(File(dir, "pieces2"))
         /** Bytes before this offset were watched and deleted (never counted as missing). */
@@ -1346,6 +1349,7 @@ object MediaServer {
                 if (e.outBytes.get() == 0L && e.have.contiguousEnd(from) - from < STARTUP_BYTES &&
                     now - e.gateAt < (if (isHeavy(e)) HEAVY_STARTUP_WAIT_MS else STARTUP_WAIT_MS)) { Thread.sleep(100); continue }
                 val to = if (ahead > 0) minOf(e.total, from + ahead) else e.total
+                if (inTheWay(e, from)) { Thread.sleep(100); continue }
                 val piece = claimNext(e, from, to)
                 val did = piece != null
                 if (piece != null) {
@@ -1460,6 +1464,18 @@ object MediaServer {
      * also what makes a host start refusing (429). The claim still moves in 2 MB steps, so the pieces next to this one stay free
      * for the other connections and none of them holds a big piece while the player waits.
      */
+    /**
+     * The player has just jumped (to the index at the end, to where the viewer left off) and waits there for its first bytes, and
+     * [off] is far from that place. A host that gives one address so much speed gives the player only a fraction of it while the
+     * other connections go on loading the place it left: they let go for a moment (4 s at most).
+     */
+    private fun inTheWay(e: FileEntry, off: Long): Boolean {
+        val now = System.currentTimeMillis()
+        return now - e.jumpAt < 4_000L && now - e.waitSeen < 500L && kotlin.math.abs(e.waitPos - e.jumpTo) < 16L * 1024 * 1024 &&
+            kotlin.math.abs(off - e.jumpTo) > FAR_JUMP
+    }
+    private const val FAR_JUMP = 48L * 1024 * 1024
+
     private fun downloadSegment(e: FileEntry, client: okhttp3.OkHttpClient, s0: Long, s1: Long, buf: ByteArray, wr: ChunkStore.Rw): Int {
         // the piece this connection holds right now: it moves forward as the claim is extended
         var claimStart = s0
@@ -1526,6 +1542,7 @@ object MediaServer {
                     // the other connections. The connection itself stays open and takes the next free piece - a socket that is
                     // only slow, not dead, is still worth keeping.
                     if (off < claimEnd && System.currentTimeMillis() - claimAt > SLOW_PIECE_MS) { slow = 1; break }
+                    if (inTheWay(e, off)) break
                 }
             }
         } finally {
@@ -2407,6 +2424,9 @@ object MediaServer {
         val t0 = System.currentTimeMillis()
         val playingBefore = liveReaders(e).any { t0 - it[1] < 20_000L && it[0] < start }
         if (e.ranges && !playingBefore && e.have.contiguousEnd(start) == start) e.focus = start
+        // (not over and over: two players in different places of one file would take turns stopping each other's download)
+        if (e.ranges && e.have.contiguousEnd(start) == start && kotlin.math.abs(start - playPos(e)) > FAR_JUMP &&
+            (t0 - e.jumpAt > 10_000L || e.outBytes.get() < 16L * 1024 * 1024)) { e.jumpTo = start; e.jumpAt = t0 }
         // the proxies are called in with the request, not at the next look at the playback
         if (prefs.freeProxies && e.ranges && e.crew == null) scope.launch(Dispatchers.IO) {
             runCatching {
