@@ -88,12 +88,20 @@ object PluginRepository {
         }
     }
 
+    private val GITHUB_PAGE = Regex("^https?://(?:www\\.)?github\\.com/([^/]+)/([^/]+)/(?:blob|raw)/(?:refs/heads/)?([^?#]+)(?:[?#].*)?$", RegexOption.IGNORE_CASE)
+
+    /** The forms repository links are shared in: "cloudstreamrepo://host/..." and the GitHub page of the file, as the file's own address. */
+    internal fun plainUrl(url: String): String {
+        val u = if (url.startsWith("cloudstreamrepo://", true)) "https://" + url.substring("cloudstreamrepo://".length).removePrefix("https://").removePrefix("http://") else url
+        return GITHUB_PAGE.matchEntire(u)?.destructured?.let { (user, repo, path) -> "https://raw.githubusercontent.com/$user/$repo/$path" } ?: u
+    }
+
     /**
      * Resolves a CloudStream shortcode (e.g., "Hexated") to a full repository URL.
      * If the input is already a URL or invalid, it returns the input unchanged.
      */
     suspend fun resolveShortCode(url: String): String = withContext(Dispatchers.IO) {
-        val trimmed = url.trim()
+        val trimmed = plainUrl(url.trim())
         if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return@withContext trimmed
         if (!trimmed.matches("^[a-zA-Z0-9!_-]+$".toRegex())) return@withContext trimmed
 
@@ -164,16 +172,16 @@ object PluginRepository {
 
     /**
      * Fetches all [SitePlugin] entries from a single plugin-list URL.
-     * Falls back to jsDelivr CDN mirror for GitHub raw URLs on failure.
+     * Falls back to jsDelivr CDN mirror for GitHub raw URLs on failure. Null when the list could not be read at all.
      */
-    suspend fun fetchPluginsFromUrl(listUrl: String): List<SitePlugin> = withContext(Dispatchers.IO) {
+    suspend fun fetchPluginsFromUrl(listUrl: String): List<SitePlugin>? = withContext(Dispatchers.IO) {
         val urls = getCandidateUrls(listUrl)
         for (candidate in urls) {
             try {
                 val text = if (com.cncverse.stremiobridge.network.DohConfig.enabled) dohText(candidate) else httpClient.get(candidate) {
                     applyGitHubBrowserHeaders(candidate)
                 }.bodyAsText()
-                val result = repoJson.decodeFromString<List<SitePlugin>>(text)
+                val result = readPluginList(text)
                 if (candidate != listUrl) ServerState.info("Fetched plugin list via CDN mirror")
                 return@withContext result
             } catch (e: Exception) {
@@ -182,7 +190,16 @@ object PluginRepository {
                 }
             }
         }
-        emptyList()
+        null
+    }
+
+    /** The entries of a plugin list; one entry that cannot be read is left out (it used to cost the whole repository). */
+    internal fun readPluginList(text: String): List<SitePlugin> {
+        val list = repoJson.parseToJsonElement(text.removePrefix("\uFEFF").trim()) as kotlinx.serialization.json.JsonArray
+        val good = list.mapNotNull { e -> runCatching { repoJson.decodeFromJsonElement(SitePlugin.serializer(), e) }.getOrNull() }
+        if (good.isEmpty() && list.isNotEmpty()) throw Exception("not a list of extensions")
+        if (good.size < list.size) ServerState.warn("Plugin list: ${list.size - good.size} entry(ies) could not be read and were left out")
+        return good
     }
 
     /**

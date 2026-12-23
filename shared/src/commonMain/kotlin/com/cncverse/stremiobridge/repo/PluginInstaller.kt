@@ -309,11 +309,9 @@ object PluginInstaller {
             }
 
             // 3. Restore the enabled/disabled state the plugin had before the update.
-            if (success) {
-                com.cncverse.stremiobridge.server.StremioServer.setPluginDisabled(
-                    inst.internalName,
-                    disabled = wasDisabled,
-                )
+            // (nothing to do for one that was on: "switching it on" also cleared the older entries that kept a same-named one off)
+            run {
+                if (wasDisabled) com.cncverse.stremiobridge.server.StremioServer.setPluginDisabled(inst.internalName, disabled = true)
                 ServerState.info(
                     "'${inst.displayName}' updated successfully — " +
                         if (wasDisabled) "kept disabled" else "re-enabled"

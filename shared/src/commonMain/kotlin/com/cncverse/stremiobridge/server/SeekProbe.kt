@@ -78,12 +78,12 @@ object SeekProbe {
         if (s.externalUrl != null || s.infoHash != null || s.ytId != null) return false
         val type = s.info?.linkType?.uppercase()
         if (type != null && type != "VIDEO") return false // M3U8, DASH, TORRENT, MAGNET…
-        val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return false
-        if (uri.scheme?.lowercase() !in setOf("http", "https")) return false
+        // (read with LinkUrl: java.net.URI refuses names like "[Hindi] Show.mkv", and such files were never checked for seeking or size)
+        if (!url.startsWith("http://", true) && !url.startsWith("https://", true)) return false
         if (PLAYLIST.containsMatchIn(url)) return false
-        val host = uri.host?.lowercase() ?: return false
+        val host = LinkUrl.host(url) ?: return false
         // The bridge's own relay links (proxy, decrypt, local relay) are never filtered
-        if (RELAY_PATH.containsMatchIn(uri.rawPath ?: "")) return false
+        if (RELAY_PATH.containsMatchIn(LinkUrl.path(url))) return false
         if (ServerState.isOwnUrl(url)) return false
         ServerState.streamBaseUrl?.let { b -> if (runCatching { java.net.URI(b).host }.getOrNull() == host) return false }
         return true
@@ -118,9 +118,8 @@ object SeekProbe {
      */
     private fun verdictKey(s: StremioStream): String? {
         if (!isDirectFile(s)) return null
-        val uri = runCatching { java.net.URI(s.url!!) }.getOrNull() ?: return null
-        val host = uri.host?.lowercase() ?: return null
-        val path = runCatching { java.net.URLDecoder.decode(uri.rawPath ?: "", "UTF-8") }.getOrDefault(uri.path ?: "")
+        val host = LinkUrl.host(s.url) ?: return null
+        val path = LinkUrl.path(s.url)
         return if (VIDEO_FILE.containsMatchIn(path.trimEnd('/'))) "host:$host" else "url:" + s.url
     }
 
@@ -164,7 +163,7 @@ object SeekProbe {
         }
     }
 
-    private fun hostOf(url: String): String? = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull()
+    private fun hostOf(url: String): String? = LinkUrl.host(url)
 
     private fun isPageHost(s: StremioStream): Boolean {
         val host = hostOf(s.url ?: return false) ?: return false

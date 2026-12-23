@@ -53,6 +53,8 @@ object ResponseCache : Interceptor {
 
     private fun keyOf(req: Request) = listOf(
         req.url.toString(), req.header("Authorization"), req.header("Cookie"), req.header("Accept"), req.header("Accept-Language"),
+        // an extension that asks for a compressed answer itself gets it still packed: that copy is unreadable to the others
+        req.header("Accept-Encoding"),
     ).joinToString("\u0000")
 
     private fun lookup(key: String): Entry? = synchronized(entries) {

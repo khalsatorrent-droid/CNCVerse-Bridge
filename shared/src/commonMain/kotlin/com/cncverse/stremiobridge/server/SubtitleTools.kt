@@ -21,7 +21,7 @@ object SubtitleTools {
             .build()
     }
 
-    private val TIME = Regex("(?:(\\d{1,2}):)?(\\d{2}):(\\d{2})[.,](\\d{3})")
+    private val TIME = Regex("(?:(\\d{1,3}):)?(\\d{1,2}):(\\d{2})[.,](\\d{1,3})")
     private const val MAX_BYTES = 6L * 1024 * 1024
 
     /** Codes the user asked for, in order ("English, Hindi" / "eng,hin" -> [eng, hin]). */
@@ -140,7 +140,7 @@ object SubtitleTools {
         }
         // one retry: a slow or briefly failing subtitle site is common
         val bytes = download(url) ?: run { Thread.sleep(800); download(url) } ?: return null
-        val text = decode(bytes).removePrefix("\uFEFF")
+        val text = textOf(bytes)
         val out = (if (srt) toBoldSrt(text, ms) else toStyledSsa(text, ms)) ?: return null
         synchronized(styledCache) { styledCache[key] = out }
         if (file != null) runCatching { file.parentFile?.mkdirs(); file.writeTextAtomic(out); trimDisk() }
@@ -152,7 +152,8 @@ object SubtitleTools {
      * (Nuvio mobile). The player's own subtitle style (white text, black outline) draws the rest.
      */
     internal fun toBoldSrt(text: String, ms: Int): String? {
-        val cues = parseCues(text.replace("\r\n", "\n").replace('\r', '\n'))
+        // (cues that a negative offset moves to before the start are gone, not all shown together at 0:00)
+        val cues = parseCues(text.replace("\r\n", "\n").replace('\r', '\n')).filter { it.end + ms > 0 }
         if (cues.isEmpty()) return null
         val sb = StringBuilder()
         cues.forEachIndexed { i, c ->
@@ -193,7 +194,8 @@ object SubtitleTools {
      * colour is TertiaryColour, the shadow BackColour, and Alignment 2 is bottom centre (legacy numbering).
      */
     internal fun toStyledSsa(text: String, ms: Int): String? {
-        val cues = parseCues(text.replace("\r\n", "\n").replace('\r', '\n'))
+        // (cues that a negative offset moves to before the start are gone, not all shown together at 0:00)
+        val cues = parseCues(text.replace("\r\n", "\n").replace('\r', '\n')).filter { it.end + ms > 0 }
         if (cues.isEmpty()) return null
         val sb = StringBuilder()
         sb.append("[Script Info]\nTitle: CNCVerse Bridge\nScriptType: v4.00\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\n\n")
@@ -209,6 +211,7 @@ object SubtitleTools {
         return "%d:%02d:%02d.%02d".format(t / 360_000, t / 6000 % 60, t / 100 % 60, t % 100)
     }
 
+    private val VTT_BLOCK = Regex("^(NOTE|STYLE|REGION)\\b")
     private val HTML_TAG = Regex("<[^>]+>")
 
     private fun cleanCueText(raw: String): String {
@@ -222,14 +225,22 @@ object SubtitleTools {
 
     private fun parseCues(body: String): List<Cue> {
         if (body.contains("[Script Info]", true) || (body.contains("[Events]", true) && body.contains("Dialogue:"))) return parseAss(body)
+        // From one time line to the next (not from blank line to blank line: a cue with an empty line inside lost the rest of its
+        // text, and files without blank lines between the cues came out as one single cue)
         val out = ArrayList<Cue>()
-        for (block in body.split(Regex("\n\\s*\n"))) {
-            val lines = block.split('\n')
-            val i = lines.indexOfFirst { "-->" in it }
-            if (i < 0) continue
+        val lines = body.split('\n')
+        val vtt = body.trimStart().startsWith("WEBVTT")
+        val starts = lines.indices.filter { "-->" in lines[it] && TIME.findAll(lines[it]).count() >= 2 }
+        for ((k, i) in starts.withIndex()) {
+            val end = starts.getOrElse(k + 1) { lines.size }
+            var own = lines.subList(i + 1, end)
+            // the number (or WebVTT name) in front of the next cue
+            if (k + 1 < starts.size && own.isNotEmpty() && own.last().isNotBlank() &&
+                (own.last().trim().all { it.isDigit() } || (vtt && own.size > 1 && own[own.size - 2].isBlank()))) own = own.dropLast(1)
+            // a WebVTT comment or style block after the cue
+            if (vtt) (1 until own.size).firstOrNull { j -> own[j - 1].isBlank() && VTT_BLOCK.containsMatchIn(own[j]) }?.let { own = own.subList(0, it) }
             val times = TIME.findAll(lines[i]).toList()
-            if (times.size < 2) continue
-            val txt = cleanCueText(lines.drop(i + 1).joinToString("\n").replace(Regex("\\{[^}]*\\}"), ""))
+            val txt = cleanCueText(own.joinToString("\n").replace(Regex("\\{[^}]*\\}"), "").replace(Regex("\n\\s*\n+"), "\n"))
             if (txt.isEmpty()) continue
             out.add(Cue(toMs(times[0]), toMs(times[1]), txt))
         }
@@ -294,9 +305,29 @@ object SubtitleTools {
                 src.readByteArray()
             }
         }.getOrNull() ?: return null
-        val text = decode(bytes).removePrefix("﻿")
+        val text = textOf(bytes)
         return shiftText(text, ms)
     }
+
+    /** A downloaded subtitle file as text: unpacked, in whatever encoding it is. */
+    fun textOf(bytes: ByteArray): String = decode(unpacked(bytes)).removePrefix("\uFEFF")
+
+    /** The subtitle inside a .gz or .zip file (some sites only hand those out), any other file as it is. */
+    internal fun unpacked(b: ByteArray): ByteArray = runCatching {
+        fun java.io.InputStream.capped(): ByteArray {
+            val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(32 * 1024)
+            while (out.size() <= MAX_BYTES) { val n = read(buf); if (n < 0) break; out.write(buf, 0, n) }
+            return out.toByteArray()
+        }
+        when {
+            b.size > 2 && b[0] == 0x1F.toByte() && b[1] == 0x8B.toByte() -> java.util.zip.GZIPInputStream(b.inputStream()).use { it.capped() }
+            b.size > 4 && b[0] == 'P'.code.toByte() && b[1] == 'K'.code.toByte() -> java.util.zip.ZipInputStream(b.inputStream()).use { z ->
+                generateSequence { z.nextEntry }.firstOrNull { e -> !e.isDirectory && e.name.substringAfterLast('.').lowercase() in setOf("srt", "vtt", "ass", "ssa") }
+                    ?.let { z.capped() } ?: b
+            }
+            else -> b
+        }
+    }.getOrDefault(b)
 
     internal fun decode(b: ByteArray): String {
         // UTF-16 files (common from Windows tools) start with a byte-order mark; read as Latin they came out as gibberish
@@ -309,7 +340,14 @@ object SubtitleTools {
             .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
             .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
         return runCatching { dec.decode(java.nio.ByteBuffer.wrap(b)).toString() }
-            .getOrElse { String(b, charset("windows-1252")) }
+            .getOrElse {
+                // One damaged character in a UTF-8 file (a Hindi subtitle cut by a site) turned the whole file into gibberish: the
+                // file is still read as UTF-8 when nearly all of its non-English characters are fine
+                val loose = String(b, Charsets.UTF_8)
+                val broken = loose.count { it == '\uFFFD' }
+                val fine = loose.count { it.code > 0x7F && it != '\uFFFD' }
+                if (fine > broken * 4) loose else String(b, charset("windows-1252"))
+            }
     }
 
     private val ASS_TAG = Regex("\\{[^}]*\\}")
@@ -360,7 +398,7 @@ object SubtitleTools {
 
     private fun toMs(m: MatchResult): Long {
         val h = m.groupValues[1].toLongOrNull() ?: 0L
-        return ((h * 60 + m.groupValues[2].toLong()) * 60 + m.groupValues[3].toLong()) * 1000 + m.groupValues[4].toLong()
+        return ((h * 60 + m.groupValues[2].toLong()) * 60 + m.groupValues[3].toLong()) * 1000 + m.groupValues[4].padEnd(3, '0').toLong()
     }
 
     private fun fmt(total: Long): String {

@@ -5,6 +5,12 @@ import kotlinx.serialization.encodeToString
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
+/** Answers for the last names asked: one search compares the same title with hundreds of results, and a TV stick is slow at that. */
+internal class Remembered<V : Any>(private val max: Int = 3_000) {
+    private val map = ConcurrentHashMap<String, V>()
+    fun of(name: String, make: (String) -> V): V = map[name] ?: make(name).also { if (map.size >= max) map.clear(); map[name] = it }
+}
+
 /**
  * Matching a movie / series against an extension's own search results (sites that do not use TMDB catalogs):
  * a score for every result instead of the first one that looks right, the search words typed the way those sites
@@ -54,7 +60,10 @@ object TitleMatch {
         ).replace(COMBINING_MARKS, "")
 
     /** The name without year, brackets, season words, language / quality tags and punctuation: "The Boys (2019) Season 4 Hindi 1080p" -> "the boys". */
-    fun baseName(name: String): String {
+    fun baseName(name: String): String = baseNames.of(name) { baseNameNow(it) }
+    private val baseNames = Remembered<String>()
+
+    private fun baseNameNow(name: String): String {
         val plain = baseNameOf(name, dropYear = true)
         // A title that IS a year ("1917", "2012", "1899"): with the year taken out nothing was left, an empty name scores 0,
         // and such a film or series could never be matched on any site. The number stays when it is all there is.
@@ -65,6 +74,7 @@ object TitleMatch {
         var t = fold(name).replace("&", " and ")
         t = BRACKETS.replace(t, " ")
         if (dropYear) t = YEAR.replace(t, " ")
+        for (rx in SEASON_RANGE_RX) t = rx.replace(t, " ") // "Season 1-3": taken out whole, or the 3 stays as a sequel's number
         t = SEASON_WORDS_RX.replace(t, " ")
         t = NON_ALNUM.replace(t, " ")
         t = TAG_WORDS.replace(" $t ", " ")
@@ -90,12 +100,22 @@ object TitleMatch {
     private val EP_SEASON_RX = Regex("\\bs0*([0-9]{1,2})\\s*e\\s*0*[0-9]{1,4}\\b", RegexOption.IGNORE_CASE)
     /** "2x03" (not "1920x1080") */
     private val EP_SEASON_X_RX = Regex("(?<![0-9a-z])0*([0-9]{1,2})x[0-9]{2,3}(?![0-9])", RegexOption.IGNORE_CASE)
+    /** "Season 5 Episode 2", "Season 5 - Ep 2" */
+    private val EP_SEASON_WORDS_RX = Regex("\\bseason\\s*0*([0-9]{1,2})\\b[^0-9]{0,6}\\bep", RegexOption.IGNORE_CASE)
     fun seasonOfEpisodeName(name: String?): Int? = name?.let {
-        EP_SEASON_RX.find(it)?.groupValues?.get(1)?.toIntOrNull() ?: EP_SEASON_X_RX.find(it)?.groupValues?.get(1)?.toIntOrNull()
+        EP_SEASON_WORDS_RX.find(it)?.groupValues?.get(1)?.toIntOrNull() ?: EP_SEASON_RX.find(it)?.groupValues?.get(1)?.toIntOrNull() ?: EP_SEASON_X_RX.find(it)?.groupValues?.get(1)?.toIntOrNull()
     }
 
-    /** A year written in the name ("Movie (2019)"), when the site gave none. */
-    fun yearOf(name: String): Int? = YEAR.find(name)?.groupValues?.get(1)?.toIntOrNull()
+    /**
+     * A year written in the name ("Movie (2019)"), when the site gave none: the one in brackets, else the last. A year that belongs to
+     * the title itself ("1917", "Wonder Woman 1984", "Blade Runner 2049") is not the film's.
+     */
+    fun yearOf(name: String, title: String = ""): Int? {
+        IN_BRACKETS_YEAR.find(name)?.groupValues?.get(1)?.toIntOrNull()?.let { return it }
+        val own = YEAR.findAll(title).map { it.groupValues[1] }.toMutableList()
+        return YEAR.findAll(name).map { it.groupValues[1] }.filterNot { own.remove(it) }.lastOrNull()?.toIntOrNull()
+    }
+    private val IN_BRACKETS_YEAR = Regex("[\\(\\[]\\s*(19[0-9]{2}|20[0-9]{2})\\s*[\\)\\]]")
 
     /** The season an entry's title names: "Season 2", "2nd Season", "S02", "Series 2"; "Part 2" only when [allowPart]. */
     fun seasonFromTitle(name: String?, allowPart: Boolean = false): Int? {
@@ -123,31 +143,6 @@ object TitleMatch {
     private val NON_ALNUM_SPACES = Regex("\\s+")
 
     /**
-     * Other ways to type [title] for a site's search box, best first, never [title] itself: without the punctuation that
-     * breaks pasted searches, without the subtitle ("Dune: Part Two" -> "Dune"), other (Latin) titles, then "title year".
-     */
-    fun queryVariants(title: String, year: Int?, otherTitles: List<String> = emptyList(), max: Int = 3): List<String> {
-        val out = LinkedHashSet<String>()
-        fun add(q: String?) {
-            val t = q?.trim()?.takeIf { it.length >= 2 } ?: return
-            if (t.equals(title.trim(), true)) return
-            if (out.any { it.equals(t, true) }) return
-            out += t
-        }
-        val clean = cleanQuery(title)
-        if (clean != title.trim()) add(clean)
-        val head = title.substringBefore(":").substringBefore(" - ").substringBefore(" – ").trim()
-        if (head.length >= 3 && head != title.trim()) add(cleanQuery(head))
-        for (o in otherTitles) {
-            // Latin-script names only: the site's search box rarely knows the other scripts
-            if (o.count { it.code < 0x250 } * 10 < o.length * 8) continue
-            add(cleanQuery(o))
-        }
-        if (year != null) add("${cleanQuery(head.ifBlank { title })} $year")
-        return out.take(max)
-    }
-
-    /**
      * [loose]: CineStream's extra rules (same letters without spaces, the title inside a longer post name, a shorter name
      * with the same year, season packs "S01-S04") - only for the fallback pass, after the strict TMDB-title pass found nothing.
      *
@@ -158,7 +153,7 @@ object TitleMatch {
         val br = baseName(resultName)
         val bt = baseName(title)
         if (br.isEmpty() || bt.isEmpty()) return 0.0
-        val ry = resultYear ?: yearOf(resultName)
+        val ry = resultYear ?: yearOf(resultName, title)
         val sameYear = year != null && ry != null && kotlin.math.abs(ry - year) <= 1
         var s = when {
             br == bt -> 1.0
@@ -178,6 +173,19 @@ object TitleMatch {
                 if (loose && sameYear && br.length >= 6) maxOf(0.7, 0.7 * br.length / bt.length + 0.15) else 0.7 * br.length / bt.length + 0.15
             else -> AnimeMatcher.dice(br, bt) * 0.95
         }
+        // word by word: the other film of a series is not this one however alike the names are, and the same words written
+        // another way ("KGF 2" / "K.G.F: Chapter 2") are the same name
+        when (TitleCompare.fit(title, br)) {
+            TitleCompare.Fit.OTHER -> return minOf(s, 0.3)
+            // "Venom 3 (2024)" for "Venom: The Last Dance" of 2024
+            TitleCompare.Fit.NUMBERED -> return if (year != null && ry == year && (rsOf(resultName) ?: season) == season) 0.7 else minOf(s, 0.3)
+            TitleCompare.Fit.SAME -> s = maxOf(s, 0.97)
+            // a part of the name that has its number ("Stree 2" for "Stree 2: Sarkate Ka Aatank"), or its year
+            TitleCompare.Fit.SHORTER -> if (TitleCompare.form(title).numbers.any { it >= 2 && it in TitleCompare.form(br).numbers }) s = maxOf(s, 0.85)
+                else if (year != null && ry == year && br.length >= 5) s = maxOf(s, 0.72)
+            // more than a very short name says little ("Pitch Up" for "Up")
+            TitleCompare.Fit.LONGER -> if (bt.length < 5 && !bt.contains(' ')) s = minOf(s, 0.5)
+        }
         if (year != null && ry != null) {
             val d = ry - year
             when {
@@ -191,7 +199,7 @@ object TitleMatch {
             }
         }
         // a post with several seasons ("S01-S03") holds every season of its range
-        val range = if (loose) seasonRange(resultName) else null
+        val range = seasonRange(resultName)
         if (range != null) {
             if (season != null) { if (season in range) s += 0.03 else s -= 0.5 }
             return s.coerceIn(0.0, 1.0)
@@ -202,6 +210,8 @@ object TitleMatch {
         if (season != null && rs != null && rs == season) s += 0.03
         return s.coerceIn(0.0, 1.0)
     }
+
+    private fun rsOf(name: String): Int? = seasonFromTitle(name)
 
     /** Results that fit, best first ([minScore] and above), at most [limit]. */
     fun rank(results: List<SearchResult>, title: String, year: Int?, season: Int?, minScore: Double = 0.6, limit: Int = 6, loose: Boolean = false): List<SearchResult> =
@@ -257,6 +267,8 @@ object TitleMatch {
         val noSeasons = list.all { it.season == null }
         fun effSeason(e: MediaInfoEpisode) = e.season ?: seasonOfEpisodeName(e.name) ?: (if (noSeasons) entrySeason else null) ?: 1
         list.firstOrNull { effSeason(it) == season && numberOf(it) == episode }?.let { return it }
+        // a season's own entry ("The Boys Season 4") whose episodes the extension labels "season 1", because it is the only one there
+        if (entrySeason == season && season > 1 && list.all { effSeason(it) == 1 }) list.firstOrNull { numberOf(it) == episode }?.let { return it }
         // a one-list page of the whole show
         if (absolute != null && season > 1) list.firstOrNull { effSeason(it) == 1 && numberOf(it) == absolute }?.let { return it }
         // no numbers at all: the position, on a page that is this season (or the only season)

@@ -9,7 +9,6 @@ import io.ktor.server.request.header
 import io.ktor.server.response.header
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondOutputStream
-import io.ktor.server.response.respondText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
@@ -127,7 +126,7 @@ object LocalRelay {
     /** Lets a port be relayed (a local add-on's answer pointed at it). */
     fun allow(port: Int) { if (port != ServerState.serverPort) allowed[port] = System.currentTimeMillis() }
 
-    private fun isAllowed(port: Int): Boolean {
+    internal fun isAllowed(port: Int): Boolean {
         val at = allowed[port] ?: return false
         if (System.currentTimeMillis() - at > PORT_TTL_MS) { allowed.remove(port); return false }
         return true
@@ -188,7 +187,8 @@ object LocalRelay {
                 val bytes = withContext(Dispatchers.IO) { body.bytes() }
                 call.respondBytes(bytes, ct, HttpStatusCode.fromValue(r.code))
             } else {
-                call.respondOutputStream(ct, HttpStatusCode.fromValue(r.code)) {
+                // (with its length: without it a player could not tell how long the file is, or skip in it)
+                call.respondOutputStream(ct, HttpStatusCode.fromValue(r.code), len.takeIf { it >= 0 }) {
                     body.byteStream().use { it.sendTo(this) }
                 }
             }

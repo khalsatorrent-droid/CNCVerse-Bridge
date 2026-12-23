@@ -17,7 +17,6 @@ import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondBytesWriter
 import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondRedirect
-import io.ktor.server.response.respondText
 import io.ktor.utils.io.*
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -2554,7 +2553,7 @@ object MediaServer {
 
         // a second connection further on (a probe of the end of the file) must not pull the download away from the playing part
         val t0 = System.currentTimeMillis()
-        val player = (call.request.header("CF-Connecting-IP") ?: call.request.local.remoteHost) + "|" + call.request.header("User-Agent")
+        val player = (call.request.header("CF-Connecting-IP") ?: call.request.local.remoteAddress) + "|" + call.request.header("User-Agent")
         val playingBefore = liveReaders(e).any { t0 - it[1] < 20_000L && it[0] < start }
         if (e.ranges && !playingBefore && e.have.contiguousEnd(start) == start) e.focus = start
         // (not over and over: two players in different places of one file would take turns stopping each other's download)
@@ -2678,7 +2677,8 @@ object MediaServer {
             r.header("Accept-Ranges")?.let { call.response.header("Accept-Ranges", it) }
             val body = r.body ?: return call.respondText("", status = HttpStatusCode.fromValue(r.code))
             val ct = runCatching { ContentType.parse(r.header("Content-Type") ?: "video/mp4") }.getOrDefault(ContentType.Video.MP4)
-            call.respondOutputStream(ct, HttpStatusCode.fromValue(r.code)) { body.byteStream().use { it.sendTo(this) } }
+            // (with its length: without it the player cannot tell how long the file is, or skip in it)
+            call.respondOutputStream(ct, HttpStatusCode.fromValue(r.code), body.contentLength().takeIf { it >= 0 }) { body.byteStream().use { it.sendTo(this) } }
         }
     }
 

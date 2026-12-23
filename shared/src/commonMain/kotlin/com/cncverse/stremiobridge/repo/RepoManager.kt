@@ -211,10 +211,16 @@ object RepoManager {
     }
 
     private suspend fun fetchPluginsForRepo(repoEntry: RepoEntry, meta: com.cncverse.stremiobridge.model.CncRepository) {
-        val all = meta.pluginLists.flatMap { listUrl ->
-            PluginRepository.fetchPluginsFromUrl(listUrl)
+        val lists = meta.pluginLists.map { listUrl -> PluginRepository.fetchPluginsFromUrl(listUrl) }
+        // removed while its lists were being read: its extensions came back to the list without their repository
+        if (RepoState.repos.value.none { it.url == repoEntry.url }) return
+        val fresh = lists.filterNotNull().flatten().map { AvailablePlugin(plugin = it, repoEntry = repoEntry) }
+        // A list that could not be read (no connection for a moment) is not an empty one: what was known of it stays. The
+        // repository's extensions used to disappear from the app until the next check that worked.
+        val wrapped = if (lists.none { it == null }) fresh else {
+            val names = fresh.map { it.plugin.internalName }.toSet()
+            fresh + RepoState.availablePlugins.value.filter { it.repoEntry.url == repoEntry.url && it.plugin.internalName !in names }
         }
-        val wrapped = all.map { AvailablePlugin(plugin = it, repoEntry = repoEntry) }
         RepoState.mergeAvailablePlugins(wrapped, repoEntry.url)
         persistAvailablePlugins()
 

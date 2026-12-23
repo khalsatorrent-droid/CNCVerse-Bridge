@@ -1,5 +1,7 @@
 package com.cncverse.stremiobridge.plugin
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import com.cncverse.stremiobridge.model.SitePlugin
 import com.cncverse.stremiobridge.model.StremioStream
 import com.cncverse.stremiobridge.model.StreamBehaviorHints
@@ -919,6 +921,7 @@ private class DirectMainApiWrapper(
             }
             rawResults?.mapNotNull { (it as Any).reflectToSearchResult() } ?: emptyList()
         } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive() // stopped by the bridge: not an error of the extension
             ServerState.warn("Search error (${plugin.name}): ${e.message}")
             emptyList()
         }
@@ -953,7 +956,9 @@ private class DirectMainApiWrapper(
                                 ?: (homePageList.javaClass.getDeclaredField("name").also { it.isAccessible = true }.get(homePageList) as? String)
                         } catch (_: Exception) { null } ?: data.name
 
-                        if (sectionName != null && actualSectionName != sectionName) continue
+                        // (only for a site that names its rows itself: one whose list is titled a little differently than its entry in the
+                        // menu gave an empty genre)
+                        if (sectionName != null && data.name != sectionName && actualSectionName != sectionName) continue
 
                         val list = homePageList.list ?: emptyList()
                         val mapped = list.mapNotNull {
@@ -963,21 +968,24 @@ private class DirectMainApiWrapper(
                         allResults.addAll(mapped)
                     }
                 } catch (e: Throwable) {
+                    currentCoroutineContext().ensureActive() // stopped by the bridge: not an error of the extension
                     ServerState.warn("getMainPage section '${data.name}' error (${plugin.name}): ${e.message}")
                 }
             }
 
             val allNamesBlank = allResults.isNotEmpty() && allResults.all { it.name.length <= 6 && it.name.all { c -> c.isDigit() } }
 
-            if ((allResults.isEmpty() || allNamesBlank) && page == 1) {
+            // (an empty genre stays empty: the results of an empty search are not its titles)
+            if ((allResults.isEmpty() || allNamesBlank) && page == 1 && sectionName == null) {
                 ServerState.info("getMainPage: all items had no titles (${plugin.name}), falling back to search")
                 search("")
             } else {
                 allResults.distinctBy { it.url }
             }
         } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive() // stopped by the bridge: not an error of the extension
             ServerState.warn("getMainPage error (${plugin.name}): ${e.message}")
-            if (page == 1) search("") else emptyList()
+            if (page == 1 && sectionName == null) search("") else emptyList()
         }
     }
 
@@ -986,6 +994,7 @@ private class DirectMainApiWrapper(
             val resp = api.load(url) ?: return@withContext null
             (resp as Any).reflectToMediaInfo(url)
         } catch (e: Throwable) {
+            currentCoroutineContext().ensureActive() // stopped by the bridge: not an error of the extension
             ServerState.warn("Load error (${plugin.name}): ${e.message}")
             null
         }
@@ -1225,7 +1234,8 @@ private fun Any.reflectToStreams(pluginName: String, api: MainAPI? = null, plugi
             .getOrNull()
 
         val mergedHeaders: Map<String, String>? = when {
-            !referer.isNullOrBlank() && !h.isNullOrEmpty() -> h + ("Referer" to referer)
+            // (whatever the extension wrote it like: "referer" next to "Referer" sent two of them)
+            !referer.isNullOrBlank() && !h.isNullOrEmpty() -> h.filterKeys { !it.equals("Referer", true) } + ("Referer" to referer)
             !referer.isNullOrBlank() -> mapOf("Referer" to referer)
             else -> h
         }

@@ -94,7 +94,7 @@ object WebSite {
      * (it arrives from this device) is believed now; everybody else is the address they really connect from.
      */
     private fun ApplicationCall.who(): String {
-        val remote = request.local.remoteHost
+        val remote = request.local.remoteAddress
         val viaTunnel = remote == "127.0.0.1" || remote == "localhost" || remote == "::1" || remote == "0:0:0:0:0:0:0:1"
         return if (viaTunnel) request.headers["CF-Connecting-IP"] ?: remote else remote
     }

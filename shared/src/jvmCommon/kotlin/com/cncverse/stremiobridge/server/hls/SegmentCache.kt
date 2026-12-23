@@ -60,6 +60,7 @@ object SegmentCache {
 
     fun putCleanedInit(cacheKey: String, data: ByteArray) {
         cleanedInitCache[cacheKey] = data
+        planSweep()
     }
 
     fun hasCleanedInit(cacheKey: String): Boolean {
@@ -126,6 +127,15 @@ object SegmentCache {
         }
         mpdCache[url] = MpdCacheEntry(content, System.currentTimeMillis())
     }
+
+    /** Manifest address -> where it was redirected to. */
+    private val mpdFinal = ConcurrentHashMap<String, String>()
+    fun noteMpdSource(url: String, final: String?) {
+        if (final == null || final == url) { mpdFinal.remove(url); return }
+        if (mpdFinal.size > 200) mpdFinal.clear()
+        mpdFinal[url] = final
+    }
+    fun mpdSource(url: String): String = mpdFinal[url] ?: url
 
     fun invalidateMpd(url: String) {
         mpdCache.remove(url)

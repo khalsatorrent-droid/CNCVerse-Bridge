@@ -3,7 +3,6 @@ package com.cncverse.stremiobridge.server
 import com.cncverse.stremiobridge.state.writeTextAtomic
 import com.cncverse.stremiobridge.model.StremioStream
 import com.cncverse.stremiobridge.model.StreamInfo
-import com.cncverse.stremiobridge.model.StremioStreamResponse
 import com.cncverse.stremiobridge.state.ServerState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -90,6 +89,17 @@ object UpstreamAddons {
         }
     }
 
+    private fun decode(o: kotlinx.serialization.json.JsonObject): StremioStream? {
+        fun of(x: kotlinx.serialization.json.JsonObject) = runCatching { json.decodeFromJsonElement(StremioStream.serializer(), x) }.getOrNull()
+        of(o)?.let { return it }
+        // without the part that cannot be read: the hints first (keeping the headers a player needs), then the subtitles
+        val plainHints = (o["behaviorHints"] as? kotlinx.serialization.json.JsonObject)?.let { h ->
+            kotlinx.serialization.json.JsonObject(h.filterKeys { it in setOf("notWebReady", "proxyHeaders", "bingeGroup", "filename") })
+        }
+        val a = if (plainHints != null) kotlinx.serialization.json.JsonObject(o + ("behaviorHints" to plainHints)) else kotlinx.serialization.json.JsonObject(o - "behaviorHints")
+        return of(a) ?: of(kotlinx.serialization.json.JsonObject(a - "subtitles")) ?: of(kotlinx.serialization.json.JsonObject(o - "subtitles" - "behaviorHints"))
+    }
+
     suspend fun fetch(addon: UpstreamAddon, type: String, id: String): List<StremioStream> = withContext(Dispatchers.IO) {
         val enc = id.replace(":", "%3A")
         val req = okhttp3.Request.Builder().url("${base(addon.url)}/stream/$type/$enc.json").build()
@@ -99,8 +109,11 @@ object UpstreamAddons {
                 return@use emptyList()
             }
             val body = r.body?.string().orEmpty()
-            val streams = json.decodeFromString<StremioStreamResponse>(body).streams
-            streams.filter { it.url != null || it.infoHash != null || it.externalUrl != null }.map { s ->
+            // One stream at a time: a single field in an unusual form ("videoSize": "1.4 GB", a subtitle without an id) used to
+            // cost the add-on's whole answer
+            val streams = ((json.parseToJsonElement(body) as? kotlinx.serialization.json.JsonObject)?.get("streams") as? kotlinx.serialization.json.JsonArray).orEmpty()
+                .mapNotNull { decode(it as? kotlinx.serialization.json.JsonObject ?: return@mapNotNull null) }
+            streams.filter { it.url != null || it.infoHash != null || it.externalUrl != null || it.ytId != null }.map { s ->
                 val label = s.name ?: addon.name
                 s.copy(
                     name = if (s.name.isNullOrBlank()) addon.name else s.name,

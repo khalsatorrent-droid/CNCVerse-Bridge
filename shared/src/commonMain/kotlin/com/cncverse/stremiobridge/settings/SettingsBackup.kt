@@ -95,11 +95,11 @@ object SettingsBackup {
         "stream_cache_config.json",
         "media_server.json", "upstream_addons.json",
         // added later: the website login, profiles, the Simkl login and the Cloudflare site settings
-        "web_prefs.json", "profiles.json", "simkl.json", "cf_sites.json",
+        "web_prefs.json", "profiles.json", "simkl.json", "cf_sites.json", "configure_prefs.json",
     )
 
     /** Files that hold logins: left out of a backup made without logins. */
-    private val SECRET_FILES = setOf("web_prefs.json", "simkl.json")
+    private val SECRET_FILES = setOf("web_prefs.json", "simkl.json", "configure_prefs.json")
 
     /** Files an import resets to their defaults when the backup has none (the first set; the later ones are never deleted). */
     private val RESET_FILES = CONFIG_FILES.take(7)
@@ -147,7 +147,9 @@ object SettingsBackup {
     }
 
     /** Reads a backup and applies it. Existing settings are replaced by the backup's; nothing is deleted besides that. */
-    fun import(text: String): ImportOutcome {
+    fun import(raw: String): ImportOutcome {
+        // (some editors and file managers put an invisible mark at the start of a text file)
+        val text = raw.removePrefix("\uFEFF").trim()
         parseCloudStreamBackup(text)?.let { return importCloudStream(it) }
         val backup = try {
             json.decodeFromString<BackupFile>(text.trim())
@@ -186,6 +188,7 @@ object SettingsBackup {
             .onFailure { ServerState.warn("Backup import: reloading settings failed: ${it.message}") }
         // The website login (with Simkl) and the profiles keep their own copy in memory
         if ("web_prefs.json" in backup.files || "simkl.json" in backup.files) runCatching { com.cncverse.stremiobridge.server.WebSite.load(d.absolutePath) }
+        if ("configure_prefs.json" in backup.files) runCatching { com.cncverse.stremiobridge.server.WebConfigure.load(d.absolutePath) }
         if ("profiles.json" in backup.files) runCatching { com.cncverse.stremiobridge.server.Profiles.load(d.absolutePath) }
 
         val missing = backup.installedPlugins.filter { !RepoState.isInstalled(it) }

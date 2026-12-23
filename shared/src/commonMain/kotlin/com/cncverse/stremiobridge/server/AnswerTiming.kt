@@ -28,6 +28,27 @@ internal object AnswerTiming {
         else -> false
     }
 
+    /**
+     * Nothing worth waiting for is left: every extension has had its turn, none that matched the title is still handing over links,
+     * and the others have been searching for a while without a match. What they still find joins the list afterwards.
+     */
+    fun nothingPromisingLeft(searchedMs: Long, withLinks: Int, quietMs: Long, queued: Int, linking: Int, youngestSearchMs: Long): Boolean =
+        queued == 0 && linking == 0 && when {
+            withLinks >= 3 -> searchedMs >= 3_000L && quietMs >= 1_000L && youngestSearchMs >= 6_000L
+            // only one or two have the title: the slow ones get longer, their links count for more
+            withLinks >= 1 -> searchedMs >= 12_000L && quietMs >= 2_500L && youngestSearchMs >= 9_000L
+            else -> false
+        }
+
+    /** Anime: from 8 s on once the flow pauses, at 16 s in any case (it used to be 4 s after the first link, with a few of the links). */
+    fun answerAnime(searchedMs: Long, withLinks: Int, sinceFirstMs: Long, quietMs: Long): Boolean = when {
+        withLinks <= 0 || sinceFirstMs < 3_000L -> false
+        searchedMs >= 16_000L -> true
+        searchedMs >= 12_000L -> quietMs >= 1_500L
+        searchedMs >= 8_000L -> quietMs >= QUIET_MS || (withLinks >= 6 && quietMs >= 1_200L)
+        else -> false
+    }
+
     private fun keyOf(s: StremioStream): String? = s.url ?: s.infoHash ?: s.externalUrl
 
     /** The links of [live] that are not in [listed], each once. */

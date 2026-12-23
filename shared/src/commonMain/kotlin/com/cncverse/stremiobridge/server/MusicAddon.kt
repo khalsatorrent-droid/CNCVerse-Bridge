@@ -7,12 +7,10 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.response.header
-import io.ktor.server.response.respondText
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -56,6 +54,17 @@ object MusicAddon {
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val musicDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO.limitedParallelism(6)
+
+    private val musicScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + musicDispatcher)
+
+    /**
+     * [block] on the music threads, not as a child of the asking request: a network read cannot be interrupted, and a time limit
+     * waits for its own children all the same. A song whose link was found at once still waited for the slowest of the others.
+     */
+    private suspend fun <T> detached(block: suspend () -> T): T {
+        val d = musicScope.async { block() }
+        try { return d.await() } finally { if (!d.isCompleted) d.cancel() }
+    }
 
     private class Cached(val at: Long, val value: List<SearchResult>)
     private val searchCache = java.util.concurrent.ConcurrentHashMap<String, Cached>()
@@ -343,9 +352,12 @@ object MusicAddon {
         }
         // the most accurate answers first (an extension's own order breaks ties); a track several extensions found is listed once -
         // playing it looks in all of them for the best link anyway
+        // (compared with the kept tracks of the same title only: every track against every other took seconds with several extensions)
         val kept = ArrayList<Track>()
+        val byTitle = HashMap<String, MutableList<Track>>()
         for (tr in trackList.sortedWith(compareByDescending<Track> { it.score }.thenBy { it.order })) {
-            if (kept.none { sameTrack(it.title, it.artist, tr.title, tr.artist) }) kept += tr
+            val same = byTitle.getOrPut(norm(tr.title)) { ArrayList() }
+            if (same.none { sameTrack(it.title, it.artist, tr.title, tr.artist) }) { kept += tr; same += tr }
         }
         val tracks = kept.map { tr ->
             buildJsonObject {
@@ -433,9 +445,7 @@ object MusicAddon {
     // ── Album / artist ──────────────────────────────────────────────────────
 
     private suspend fun loadInfo(api: MainApiWrapper, url: String): MediaInfo? =
-        withTimeoutOrNull(LOAD_LIMIT_MS) {
-            withContext(musicDispatcher) { attempt { api.load(url) } }
-        }
+        withTimeoutOrNull(LOAD_LIMIT_MS) { detached { attempt { api.load(url) } } }
 
     private fun trackObjects(api: MainApiWrapper, info: MediaInfo, artist: String): List<JsonObject> {
         val eps = info.episodes.orEmpty()
@@ -538,7 +548,7 @@ object MusicAddon {
             info?.episodes?.firstOrNull()?.dataUrl ?: info?.dataUrl?.takeIf { it.isNotBlank() } ?: url
         } else url
         return withTimeoutOrNull(LINKS_LIMIT_MS) {
-            withContext(musicDispatcher) { attempt { api.loadLinks(data) } ?: emptyList() }
+            detached { attempt { api.loadLinks(data) } ?: emptyList() }
         }.orEmpty()
     }
 
@@ -635,7 +645,7 @@ object MusicAddon {
     private suspend fun firstWorking(ranked: List<Pair<MainApiWrapper, StremioStream>>): Pair<Pair<MainApiWrapper, StremioStream>, Boolean> {
         val cands = ranked.distinctBy { it.second.url }.take(4)
         val result = coroutineScope {
-            val ds = cands.map { c -> async(musicDispatcher) { withTimeoutOrNull(PROBE_LIMIT_MS) { probe(c.second) } ?: 0 } }
+            val ds = cands.map { c -> async { withTimeoutOrNull(PROBE_LIMIT_MS) { detached { probe(c.second) } } ?: 0 } }
             var found: Pair<Pair<MainApiWrapper, StremioStream>, Boolean>? = null
             for ((i, d) in ds.withIndex()) {
                 val r = d.await()

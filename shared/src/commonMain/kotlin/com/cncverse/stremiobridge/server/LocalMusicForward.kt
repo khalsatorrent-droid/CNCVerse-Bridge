@@ -7,13 +7,14 @@ import io.ktor.server.application.ApplicationCall
 import io.ktor.server.plugins.origin
 import io.ktor.server.request.*
 import io.ktor.server.response.header
+import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondOutputStream
-import io.ktor.server.response.respondText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
@@ -120,6 +121,11 @@ object LocalMusicForward {
         val sub = rawSubPath(call.request.uri)
         val query = call.request.queryString()
         val target = "http://127.0.0.1:$PORT$UPSTREAM_PREFIX$sub" + (if (query.isNotEmpty()) "?$query" else "")
+        // Only /music/ of that port: "/local-music/../admin" was made into "/admin" on the way and handed out whatever else runs there
+        val inside = target.toHttpUrlOrNull()?.let { u ->
+            u.encodedPath.startsWith("$UPSTREAM_PREFIX/") && u.pathSegments.none { seg -> seg.split('/', '\\').any { it == ".." } }
+        } == true
+        if (!inside) return call.respond(HttpStatusCode.NotFound)
         val method = call.request.httpMethod.value
         val reqB = okhttp3.Request.Builder().url(target)
         listOf("Range", "User-Agent", "Accept", "Accept-Language", "Content-Type", "Authorization").forEach { h ->
@@ -168,13 +174,19 @@ object LocalMusicForward {
                 return call.respondBytes(rewriteText(text, base, playlist).toByteArray(Charsets.UTF_8), ct, status)
             }
             if (method == "HEAD") {
-                return call.respondBytes(ByteArray(0), ct, status)
+                // the headers of the file itself: "0 bytes" made a player take the song for empty
+                val size = r.header("Content-Length")?.toLongOrNull()
+                return call.respond(object : io.ktor.http.content.OutgoingContent.NoContent() {
+                    override val contentLength: Long? = size
+                    override val contentType: ContentType = ct
+                    override val status: HttpStatusCode = status
+                })
             }
             if (len in 0..2_000_000) {
                 val bytes = withContext(Dispatchers.IO) { body.bytes() }
                 call.respondBytes(bytes, ct, status)
             } else {
-                call.respondOutputStream(ct, status) { body.byteStream().use { it.sendTo(this) } }
+                call.respondOutputStream(ct, status, len.takeIf { it >= 0 }) { body.byteStream().use { it.sendTo(this) } }
             }
         }
     }
