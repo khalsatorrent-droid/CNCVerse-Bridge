@@ -217,6 +217,37 @@ class FreeProxiesTest {
         }
     }
 
+    @Test
+    fun `a player that opens the start, the end and then the middle gets all of it`() = withCertificate { tls ->
+        val host = FileHost(tls, 1_000_000, 160_000_000)
+        val proxies = listOf(proxy("127.0.0.2", null), proxy("127.0.0.3", null), proxy("127.0.0.4", null))
+        playing(host, proxies, connections = 4) { player, _ ->
+            // how players open an .mkv: a look at the start, the index at the end, then on from where the viewer left off
+            player.watch(20_000, bytesPerMs = 100_000) { player.pos >= 1_500_000 }
+            player.close()
+            val end = Player(player.url, host.size - 300_000, null)
+            end.use { it.watch(30_000, bytesPerMs = 100_000) { false } }
+            assertEquals(host.size, end.pos, "the index at the end of the file")
+            assertTrue(System.currentTimeMillis() - end.startedAt < 15_000, "it took ${System.currentTimeMillis() - end.startedAt} ms")
+            Player(player.url, 40_000_000, null).use {
+                it.watch(25_000) { false }
+                assertTrue(it.pos >= 45_000_000, "played only ${it.pos - 40_000_000} bytes in 25 s; the host served ${host.served}")
+            }
+        }
+    }
+
+    @Test
+    fun `what the player needs next is always fetched, however slow the host and fast the proxies`() = withCertificate { tls ->
+        // so slow that the direct connections keep giving up pieces, while the proxies fill the rest of the window in no time
+        val host = FileHost(tls, 3_000_000, 120_000_000)
+        host.rates["127.0.0.1"] = 600_000
+        val proxies = listOf(proxy("127.0.0.2", null), proxy("127.0.0.3", null), proxy("127.0.0.4", null), proxy("127.0.0.5", null))
+        playing(host, proxies, connections = 8) { player, _ ->
+            player.watch(70_000, bytesPerMs = 300) { false }
+            assertTrue(player.pos >= 12_000_000, "played only ${player.pos} bytes in 70 s; the host served ${host.served}")
+        }
+    }
+
     /** Plays the file of [host] through the media server, with the option on. [block] gets the player and what was proxied before. */
     private fun playing(host: FileHost, proxies: List<ToyProxy>, connections: Int, block: (Player, Long) -> Unit) {
         val before = MediaServer.prefs
@@ -291,6 +322,8 @@ class FreeProxiesTest {
         val served = ConcurrentHashMap<String, AtomicLong>()
         private val nextAt = ConcurrentHashMap<String, AtomicLong>()
         @Volatile var onlyFor: String? = null
+        /** Addresses with a rate of their own. */
+        val rates = ConcurrentHashMap<String, Long>()
         private val server = HttpsServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 50)
         private val pool = Executors.newCachedThreadPool { r -> Thread(r).apply { isDaemon = true } }
         val port get() = server.address.port
@@ -323,7 +356,7 @@ class FreeProxiesTest {
                 val n = minOf(b.size.toLong(), to - off + 1).toInt()
                 for (i in 0 until n) b[i] = byteAt(off + i)
                 // this address's turn
-                val step = n * 1_000_000_000L / rate
+                val step = n * 1_000_000_000L / (rates[who] ?: rate)
                 val now = System.nanoTime()
                 val at = clock.updateAndGet { maxOf(it, now) + step }
                 val wait = (at - now) / 1_000_000
