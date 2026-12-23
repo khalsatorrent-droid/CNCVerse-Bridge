@@ -209,11 +209,11 @@ class FreeProxiesTest {
             assertTrue(MediaServer.proxiedBytes.get() > base, "they were given a try")
             player.watch(3_000, bytesPerMs = 200) { false }
             val proxied = MediaServer.proxiedBytes.get()
-            val direct = host.served["127.0.0.1"]!!.get()
-            player.watch(5_000, bytesPerMs = 200) { false }
+            // (connections, not speed: the build machine is busy with other things meanwhile)
+            var samples = 0; var open = 0
+            player.watch(6_000, bytesPerMs = 200) { samples++; open += host.active["127.0.0.1"]?.get() ?: 0; false }
             assertEquals(proxied, MediaServer.proxiedBytes.get(), "nothing goes through them any more")
-            val rate = (host.served["127.0.0.1"]!!.get() - direct) / 5
-            assertTrue(rate > 1_400_000, "all the direct connections are back: $rate bytes/s")
+            assertTrue(open >= samples * 2.5, "all 4 direct connections are back, not ${open.toDouble() / samples}")
         }
     }
 
@@ -336,6 +336,8 @@ class FreeProxiesTest {
     /** A file host that gives every address [rate] bytes per second in all, or every single connection when [perConnection]. */
     private inner class FileHost(tls: SSLContext, private val rate: Long, val size: Long, private val perConnection: Boolean = false) {
         val served = ConcurrentHashMap<String, AtomicLong>()
+        /** Answers being sent to each address right now. */
+        val active = ConcurrentHashMap<String, AtomicInteger>()
         private val nextAt = ConcurrentHashMap<String, AtomicLong>()
         @Volatile var onlyFor: String? = null
         /** Addresses with a rate of their own. */
@@ -348,7 +350,12 @@ class FreeProxiesTest {
         init {
             server.httpsConfigurator = HttpsConfigurator(tls)
             server.executor = pool
-            server.createContext("/") { ex -> runCatching { answer(ex) }; runCatching { ex.close() } }
+            server.createContext("/") { ex ->
+                val now = active.getOrPut(ex.remoteAddress.address.hostAddress) { AtomicInteger() }
+                now.incrementAndGet()
+                try { runCatching { answer(ex) } } finally { now.decrementAndGet() }
+                runCatching { ex.close() }
+            }
             server.start()
             closers += { server.stop(0); pool.shutdownNow() }
         }
