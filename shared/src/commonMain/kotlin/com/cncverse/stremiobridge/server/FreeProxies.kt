@@ -34,6 +34,8 @@ internal object FreeProxies {
         val key = "$host:$port"
         /** Bytes per second it last delivered (0 = no work done yet). */
         @Volatile var speed = 0.0
+        /** How long it takes until the first byte (ms), 0 = not known. */
+        @Volatile var wait = 0L
         override fun toString() = key
     }
 
@@ -382,13 +384,13 @@ internal object LanePlan {
     fun lanes(connections: Int): Int = (connections - 1).coerceIn(0, MAX_LANES)
 
     /**
-     * This close to the playing position (10 s of the video, 8-48 MB) only proxies that have shown to be fast fetch anything, in
+     * This close to the playing position (10 s of the video, 16-48 MB) only proxies that have shown to be fast fetch anything, in
      * small pieces that are taken back when they are late; the others work further ahead.
      */
-    fun guard(videoRate: Double): Long = (videoRate * 10).coerceIn(8 * MB, 48 * MB).toLong()
+    fun guard(videoRate: Double): Long = (videoRate * 10).coerceIn(16 * MB, 48 * MB).toLong()
 
     /** What a proxied connection still fetches when the player has come this close is handed back to the direct ones. */
-    fun handBack(videoRate: Double): Long = guard(videoRate) / 3
+    fun handBack(videoRate: Double): Long = guard(videoRate) / 4
 
     /**
      * About 8 s of work for this proxy: long enough to be worth a request, short enough to lose little when it dies. The first
@@ -399,14 +401,28 @@ internal object LanePlan {
     /** A proxy this fast may also fetch what the player needs soon (at the start, after a seek), in small pieces. */
     const val NEAR_LANE_RATE = 200.0 * 1024
 
+    /**
+     * Whether a proxy that delivers [speed] is as good as a direct connection ([direct] bytes per second each, 0 = not known yet)
+     * for what the player needs soon. A host that is fast directly gets nothing from a proxy in the front row.
+     */
+    fun isFast(speed: Double, direct: Double): Boolean = speed >= NEAR_LANE_RATE && speed >= direct * 0.6
+
     /** This many of them, and the extra direct connections step back. */
     const val FAST_CREW = 3
 
-    /** About 2 s of work, for a piece the player needs soon. */
-    fun nearPiece(speed: Double): Long = (speed * 2).coerceIn(MB / 4, 1 * MB).toLong()
+    /**
+     * A piece the player needs soon, [ahead] bytes from where it is: 2 s of work at the very front, more where there is more time
+     * (every piece costs a wait for its first byte).
+     */
+    fun nearPiece(speed: Double, ahead: Long, videoRate: Double): Long {
+        if (speed <= 0) return (MB / 2).toLong()
+        val seconds = 2 + ahead / maxOf(videoRate, 1.5 * MB) / 3
+        return (speed * minOf(seconds, 6.0)).coerceIn(MB / 4, 4 * MB).toLong()
+    }
 
     /** How long a proxy may take for such a piece of [size] bytes before the direct connections take it back. */
-    fun nearTime(size: Long, speed: Double): Long = 1_500L + (size * 1_500.0 / maxOf(speed, NEAR_LANE_RATE)).toLong()
+    fun nearTime(size: Long, speed: Double, wait: Long): Long =
+        1_500L + (if (wait > 0) wait * 3 / 2 else 1_500L) + (size * 1_500.0 / maxOf(speed, NEAR_LANE_RATE)).toLong()
 
     /** Whether the proxies earn their keep: [rate] with them against [before] without. */
     fun helps(before: Double, rate: Double): Boolean = rate >= before * 1.1

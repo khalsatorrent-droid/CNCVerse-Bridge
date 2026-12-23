@@ -339,9 +339,23 @@ class FreeProxiesTest {
             Player(player.url, 60_000_000, null).use { it.watch(60_000, bytesPerMs = 100_000) { it.pos >= 65_000_000 } }
             val all = System.currentTimeMillis() - player.startedAt
             val said = "start $head ms, index $index ms, 5 MB from the middle ${System.currentTimeMillis() - asked} ms, $all ms in all; the host served ${host.served}"
-            println("START-UP: $said\nSTART-UP: answered ${player.answered}, first bytes ${player.firstBytes}, begun ${player.startedAt - host.bornAt}; ${host.log.joinToString(" ")}")
             assertTrue(player.firstBytes < 4_000, "the first bytes after ${player.firstBytes} ms; $said")
             assertTrue(all < 11_000, said)
+        }
+    }
+
+    @Test
+    fun `every one of several quick skips is followed at once`() = withCertificate { tls ->
+        val host = FileHost(tls, 1_500_000, 900_000_000)
+        host.rates["127.0.0.1"] = 500_000
+        host.firstByteMs = 500
+        playing(host, (2..5).map { proxy("127.0.0.$it", null) }, connections = 8) { player, _ ->
+            player.watch(20_000, bytesPerMs = 100_000) { player.pos >= 1_500_000 }
+            player.close()
+            for (at in listOf(200_000_000L, 350_000_000L, 500_000_000L, 650_000_000L)) {
+                Player(player.url, at, null).use { it.watch(20_000, bytesPerMs = 100_000) { it.pos >= at + 300_000 }
+                    assertTrue(it.firstBytes < 4_000, "${it.firstBytes} ms after the skip to $at") }
+            }
         }
     }
 
@@ -359,6 +373,7 @@ class FreeProxiesTest {
                 player.watch(40_000) { false }
                 assertTrue(host.refused.get() > 0, "it did refuse some")
                 assertEquals(0, asked, "the link works: only one connection too many was refused")
+                assertTrue(host.refused.get() < 40, "asked ${host.refused.get()} times in vain")
                 assertTrue(player.pos >= 10_000_000, "played only ${player.pos}")
             }
         } finally { TitleLinks.freshLinks = old }
@@ -406,15 +421,14 @@ class FreeProxiesTest {
     /** Reads like a player and checks every byte. */
     private class Player(val url: String, from: Long, to: Long?, patience: Int = 30_000) : java.io.Closeable {
         val startedAt = System.currentTimeMillis()
-        /** ms until the answer began, and until its first bytes. */
-        var answered = 0L
+        /** ms until the first bytes came. */
         var firstBytes = 0L
         var pos = from
         private val conn = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
             readTimeout = patience
             setRequestProperty("Range", "bytes=$from-${to ?: ""}")
         }
-        private val input = run { assertEquals(206, conn.responseCode); answered = System.currentTimeMillis() - startedAt; conn.inputStream }
+        private val input = run { assertEquals(206, conn.responseCode); conn.inputStream }
         private val buf = ByteArray(50_000)
 
         /** Plays on (0.4 MB/s unless told otherwise) until [done], the end of the answer, or [ms] have passed. */
@@ -449,10 +463,6 @@ class FreeProxiesTest {
     /** A file host that gives every address [rate] bytes per second in all, or every single connection when [perConnection]. */
     private inner class FileHost(tls: SSLContext, private val rate: Long, val size: Long, private val perConnection: Boolean = false) {
         val served = ConcurrentHashMap<String, AtomicLong>()
-        /** The first requests: when, from where, for what. */
-        val log = java.util.Collections.synchronizedList(ArrayList<String>())
-        private val born = System.currentTimeMillis()
-        val bornAt get() = born
         /** Answers being sent to each address right now. */
         val active = ConcurrentHashMap<String, AtomicInteger>()
         private val nextAt = ConcurrentHashMap<String, AtomicLong>()
@@ -485,7 +495,6 @@ class FreeProxiesTest {
             val who = ex.remoteAddress.address.hostAddress
             if (onlyFor != null && onlyFor != who) { ex.sendResponseHeaders(403, -1); return }
             if ((active[who]?.get() ?: 0) > mostAtOnce) { refused.incrementAndGet(); ex.sendResponseHeaders(403, -1); return }
-            if (log.size < 60) log.add("${System.currentTimeMillis() - born}:${who.substringAfterLast('.')}:${ex.requestHeaders.getFirst("Range")?.removePrefix("bytes=")}")
             if (firstByteMs > 0) Thread.sleep(firstByteMs)
             val m = Regex("bytes=(\\d+)-(\\d*)").matchEntire(ex.requestHeaders.getFirst("Range") ?: "bytes=0-")!!
             val from = m.groupValues[1].toLong()

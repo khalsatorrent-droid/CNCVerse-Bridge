@@ -4,7 +4,8 @@ package com.cncverse.stremiobridge.server
  * Where in a file the viewer is, told from the connections a player has open: some players read with one long connection, others
  * with many short ones, several at a time, and many leave old connections open that they never read again.
  *
- * A reader is [its position, when it last moved, how many bytes all readers of the file had been given by then, 1 = set aside].
+ * A reader is [its position, when it last moved, how many bytes all readers of the file had been given by then, 1 = set aside,
+ * where it began].
  * Set aside: the same player has just asked for a place far away. It mostly has closed this connection, which shows only when
  * something is sent on it again.
  */
@@ -14,7 +15,14 @@ internal object PlayHead {
     const val MOVED_ON = 8 * MB
     const val ACTIVE_MS = 60_000L
 
-    fun reader(pos: Long, now: Long, out: Long) = longArrayOf(pos, now, out, 0L)
+    fun reader(pos: Long, now: Long, out: Long) = longArrayOf(pos, now, out, 0L, pos)
+
+    /**
+     * Whether somebody really plays at [pos]: a connection there was given 8 MB, or the last requests were there ([played]). A look
+     * at the index at the end is no reason to delete everything before it as watched.
+     */
+    fun isPlaying(readers: Collection<LongArray>, pos: Long, played: Long): Boolean =
+        played >= 0 && kotlin.math.abs(played - pos) <= 64 * MB || readers.any { it[0] - it[4] >= MOVED_ON && kotlin.math.abs(it[0] - pos) <= 64 * MB }
 
     fun isLeft(r: LongArray, out: Long): Boolean = out - r[2] > MOVED_ON
 
@@ -38,7 +46,8 @@ internal object PlayHead {
 
     /** Where the last request that belonged to the playback ended. A short read elsewhere (the index at the end) is not playback. */
     class LastPlayed {
-        @Volatile private var played = -1L
+        /** -1 = nothing was really played yet. */
+        @Volatile var played = -1L; private set
         @Volatile private var lowest = -1L
         /**
          * Before anything was really played: the lowest place looked at, never the index at the end - everything before that would
