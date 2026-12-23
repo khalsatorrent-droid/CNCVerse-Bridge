@@ -346,16 +346,9 @@ internal object FreeProxies {
 /** The decisions of the proxied read-ahead, apart from the downloading so they can be tested. */
 internal object LanePlan {
     private const val MB = 1024.0 * 1024
-    /** The window has not been filling properly for this long before proxies are looked for. */
-    const val HUNGRY_MS = 8_000L
-    /** A host slower than this (or than twice the video's own rate) is worth helping. */
-    private const val SLOW_HOST = 4 * MB
     /** A proxied connection slower than this is not worth its slot. */
     const val MIN_LANE_RATE = 64.0 * 1024
     const val MAX_LANES = 12
-
-    fun hostIsSlow(rate: Double, videoRate: Double, limitedByHost: Boolean): Boolean =
-        limitedByHost || rate < maxOf(SLOW_HOST, videoRate * 2)
 
     /** One of the [connections] always goes to the host directly; the others may each go through a proxy of their own. */
     fun lanes(connections: Int): Int = (connections - 1).coerceIn(0, MAX_LANES)

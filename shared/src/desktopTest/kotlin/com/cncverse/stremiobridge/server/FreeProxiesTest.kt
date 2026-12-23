@@ -175,69 +175,102 @@ class FreeProxiesTest {
     }
 
     @Test
-    fun `a throttled file is read ahead over several proxies while one connection stays direct`() = withCertificate { tls ->
-        val before = MediaServer.prefs
+    fun `a throttled file is read ahead over several proxies from the start while one connection stays direct`() = withCertificate { tls ->
         // every address gets 1 MB/s, however many connections it opens
         val host = FileHost(tls, 1_000_000, 160_000_000)
         val proxies = listOf(proxy("127.0.0.2", null), proxy("127.0.0.3", tls), proxy("127.0.0.4", null))
+        playing(host, proxies, connections = 4) { player, base ->
+            var first = 0L
+            player.watch(90_000) {
+                if (first == 0L && MediaServer.proxiedBytes.get() > base) first = System.currentTimeMillis() - player.startedAt
+                MediaServer.proxiedBytes.get() - base >= 30_000_000 && player.pos >= 8_000_000
+            }
+            val got = MediaServer.proxiedBytes.get() - base
+            assertTrue(got >= 30_000_000, "only $got bytes came through the proxies; the host served ${host.served}")
+            assertTrue(first in 1..12_000, "the proxies work from the start of the video, not after $first ms")
+            assertTrue(listOf("127.0.0.2", "127.0.0.3", "127.0.0.4").all { (host.served[it]?.get() ?: 0L) > 1_000_000 }, "each proxy works: ${host.served}")
+            assertTrue((host.served["127.0.0.1"]?.get() ?: 0L) > 5_000_000, "and one connection stays direct: ${host.served}")
+            assertFalse(MediaServer.proxiesUseless.containsKey("127.0.0.1"))
+
+            // what the proxies brought (12 MB on from the player, and more) is on disk and right
+            val from = player.pos + 12_000_000
+            assertEquals(from + 8_000_000, Player(player.url, from, from + 7_999_999).also { it.watch(60_000, bytesPerMs = 1_000_000) { false } }.pos)
+        }
+    }
+
+    @Test
+    fun `where direct connections are faster the proxies leave again`() = withCertificate { tls ->
+        // 1.5 MB/s for each connection, wherever it comes from - and proxies that manage 0.15
+        val host = FileHost(tls, 1_500_000, 600_000_000, perConnection = true)
+        val proxies = listOf(proxy("127.0.0.2", null, 150_000), proxy("127.0.0.3", null, 150_000), proxy("127.0.0.4", null, 150_000))
+        playing(host, proxies, connections = 4) { player, base ->
+            player.watch(90_000) { MediaServer.proxiesUseless.containsKey("127.0.0.1") }
+            assertTrue(MediaServer.proxiesUseless.containsKey("127.0.0.1"), "still at it; the host served ${host.served}")
+            assertTrue(MediaServer.proxiedBytes.get() > base, "they were given a try")
+            player.watch(3_000) { false }
+            val proxied = MediaServer.proxiedBytes.get()
+            val direct = host.served["127.0.0.1"]!!.get()
+            player.watch(5_000) { false }
+            assertEquals(proxied, MediaServer.proxiedBytes.get(), "nothing goes through them any more")
+            val rate = (host.served["127.0.0.1"]!!.get() - direct) / 5
+            assertTrue(rate > 3_000_000, "all the direct connections are back: $rate bytes/s")
+        }
+    }
+
+    /** Plays the file of [host] through the media server, with the option on. [block] gets the player and what was proxied before. */
+    private fun playing(host: FileHost, proxies: List<ToyProxy>, connections: Int, block: (Player, Long) -> Unit) {
+        val before = MediaServer.prefs
         val dead = ServerSocket(0).use { it.localPort }
         FreeProxies.fetchForTest = { "" }
         FreeProxies.offer(proxies.map { Px("127.0.0.1", it.port, it.secure) } + Px("127.0.0.1", dead, false))
         MediaServer.proxiesForLocalTest = true
+        MediaServer.proxiesUseless.clear()
         MediaServer.init(tempDir().path)
-        MediaServer.updatePrefs(MediaServerPrefs(enabled = true, mode = "all", connections = 4, freeProxies = true))
-        val bridgePort = ServerSocket(0).use { it.localPort }
-        val bridge = embeddedServer(CIO, port = bridgePort, host = "127.0.0.1") {
+        MediaServer.updatePrefs(MediaServerPrefs(enabled = true, mode = "all", connections = connections, freeProxies = true))
+        val port = ServerSocket(0).use { it.localPort }
+        val bridge = embeddedServer(CIO, port = port, host = "127.0.0.1") {
             routing { get("/media/{id}/file/{name}") { MediaServer.serveFile(call, call.parameters["id"]!!, call.parameters["name"]!!) } }
         }.start(wait = false)
         closers += { bridge.stop(0, 0) }
         try {
             val id = MediaServer.register(host.url, emptyMap())
-            val proxied0 = MediaServer.proxiedBytes.get()
-            val player = URI("http://127.0.0.1:$bridgePort/media/$id/file/movie.mkv").toURL().openConnection() as HttpURLConnection
-            player.readTimeout = 30_000
-            player.setRequestProperty("Range", "bytes=0-")
-            assertEquals(206, player.responseCode)
-            var pos = 0L
-            val buf = ByteArray(50_000)
-            val end = System.currentTimeMillis() + 90_000
-            player.inputStream.use { input ->
-                // a video of about 0.4 MB/s
-                while (System.currentTimeMillis() < end && (MediaServer.proxiedBytes.get() - proxied0 < 30_000_000 || pos < 8_000_000)) {
-                    val n = input.read(buf)
-                    assertTrue(n > 0, "the player must never be cut off (at $pos)")
-                    for (i in 0 until n) if (buf[i] != byteAt(pos + i)) throw AssertionError("wrong byte at ${pos + i}")
-                    pos += n
-                    Thread.sleep(n / 400L)
-                }
-            }
-            val got = MediaServer.proxiedBytes.get() - proxied0
-            assertTrue(got >= 30_000_000, "only $got bytes came through the proxies; the host served ${host.served}")
-            assertTrue(listOf("127.0.0.2", "127.0.0.3", "127.0.0.4").all { (host.served[it]?.get() ?: 0L) > 1_000_000 }, "each proxy works: ${host.served}")
-            assertTrue((host.served["127.0.0.1"]?.get() ?: 0L) > 5_000_000, "and one connection stays direct: ${host.served}")
-
-            // what the proxies brought (12 MB on from the player, and more) is on disk and right
-            val from = pos + 12_000_000
-            val jump = URI("http://127.0.0.1:$bridgePort/media/$id/file/movie.mkv").toURL().openConnection() as HttpURLConnection
-            jump.readTimeout = 30_000
-            jump.setRequestProperty("Range", "bytes=$from-${from + 7_999_999}")
-            var p = from
-            jump.inputStream.use { input ->
-                while (true) {
-                    val n = input.read(buf); if (n < 0) break
-                    for (i in 0 until n) if (buf[i] != byteAt(p + i)) throw AssertionError("wrong byte at ${p + i}")
-                    p += n
-                }
-            }
-            assertEquals(from + 8_000_000, p)
+            val base = MediaServer.proxiedBytes.get()
+            Player("http://127.0.0.1:$port/media/$id/file/movie.mkv", 0, null).use { block(it, base) }
         } finally {
             MediaServer.updatePrefs(before.copy(freeProxies = false))
             MediaServer.proxiesForLocalTest = false
+            MediaServer.proxiesUseless.clear()
             // switched off, every proxied connection ends by itself (and gives its proxy back, which must not land in the next test)
             val t = System.currentTimeMillis()
             while (Thread.getAllStackTraces().keys.any { it.name.startsWith("media-px") } && System.currentTimeMillis() - t < 20_000) Thread.sleep(100)
             assertTrue(System.currentTimeMillis() - t < 20_000, "proxied connections still running after the option was switched off")
         }
+    }
+
+    /** Reads like a player and checks every byte. */
+    private class Player(val url: String, from: Long, to: Long?) : java.io.Closeable {
+        val startedAt = System.currentTimeMillis()
+        var pos = from
+        private val conn = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
+            readTimeout = 30_000
+            setRequestProperty("Range", "bytes=$from-${to ?: ""}")
+        }
+        private val input = run { assertEquals(206, conn.responseCode); conn.inputStream }
+        private val buf = ByteArray(50_000)
+
+        /** Plays on (0.4 MB/s unless told otherwise) until [done], the end of the answer, or [ms] have passed. */
+        fun watch(ms: Long, bytesPerMs: Long = 400, done: () -> Boolean) {
+            val end = System.currentTimeMillis() + ms
+            while (System.currentTimeMillis() < end && !done()) {
+                val n = input.read(buf)
+                if (n < 0) return
+                for (i in 0 until n) if (buf[i] != byteAt(pos + i)) throw AssertionError("wrong byte at ${pos + i}")
+                pos += n
+                Thread.sleep(n / bytesPerMs)
+            }
+        }
+
+        override fun close() { runCatching { input.close() }; conn.disconnect() }
     }
 
     // ── toy servers ──────────────────────────────────────────────────────────
@@ -253,8 +286,8 @@ class FreeProxiesTest {
         try { block(ctx) } finally { names.forEachIndexed { i, n -> old[i]?.let { System.setProperty(n, it) } ?: System.clearProperty(n) } }
     }
 
-    /** A file host that gives every address [perAddress] bytes per second in all. */
-    private inner class FileHost(tls: SSLContext, private val perAddress: Long, val size: Long) {
+    /** A file host that gives every address [rate] bytes per second in all, or every single connection when [perConnection]. */
+    private inner class FileHost(tls: SSLContext, private val rate: Long, val size: Long, private val perConnection: Boolean = false) {
         val served = ConcurrentHashMap<String, AtomicLong>()
         private val nextAt = ConcurrentHashMap<String, AtomicLong>()
         @Volatile var onlyFor: String? = null
@@ -282,7 +315,7 @@ class FreeProxiesTest {
             ex.responseHeaders.add("Accept-Ranges", "bytes")
             ex.sendResponseHeaders(206, to - from + 1)
             if (ex.requestMethod == "HEAD") return
-            val clock = nextAt.getOrPut(who) { AtomicLong(0) }
+            val clock = nextAt.getOrPut(if (perConnection) "$who:${ex.remoteAddress.port}" else who) { AtomicLong(0) }
             val count = served.getOrPut(who) { AtomicLong(0) }
             var off = from
             val b = ByteArray(16_384)
@@ -290,7 +323,7 @@ class FreeProxiesTest {
                 val n = minOf(b.size.toLong(), to - off + 1).toInt()
                 for (i in 0 until n) b[i] = byteAt(off + i)
                 // this address's turn
-                val step = n * 1_000_000_000L / perAddress
+                val step = n * 1_000_000_000L / rate
                 val now = System.nanoTime()
                 val at = clock.updateAndGet { maxOf(it, now) + step }
                 val wait = (at - now) / 1_000_000
@@ -327,8 +360,8 @@ class FreeProxiesTest {
 
     private class ToyProxy(val port: Int, val secure: Boolean, val tunnels: AtomicInteger)
 
-    /** A CONNECT proxy whose connections come from [address] (Linux answers on all of 127.x.x.x); [tls]: spoken to over TLS. */
-    private fun proxy(address: String, tls: SSLContext?): ToyProxy {
+    /** A CONNECT proxy whose connections come from [address] (Linux answers on all of 127.x.x.x); [tls]: spoken to over TLS; at most [rate] bytes per second. */
+    private fun proxy(address: String, tls: SSLContext?, rate: Long = Long.MAX_VALUE): ToyProxy {
         val loop = InetAddress.getByName("127.0.0.1")
         val ss: ServerSocket = tls?.serverSocketFactory?.createServerSocket(0, 50, loop) ?: ServerSocket(0, 50, loop)
         val made = ToyProxy(ss.localPort, tls != null, AtomicInteger())
@@ -347,7 +380,12 @@ class FreeProxiesTest {
                             made.tunnels.incrementAndGet()
                             c.getOutputStream().apply { write("HTTP/1.1 200 OK\r\n\r\n".toByteArray()); flush() }
                             daemon { try { input.copyTo(far.getOutputStream()) } finally { far.close() } }
-                            far.getInputStream().copyTo(c.getOutputStream(), 16_384)
+                            val b = ByteArray(8_192)
+                            while (true) {
+                                val k = far.getInputStream().read(b); if (k < 0) break
+                                c.getOutputStream().write(b, 0, k)
+                                if (rate < Long.MAX_VALUE) Thread.sleep(k * 1000L / rate)
+                            }
                         }
                     }
                 }
