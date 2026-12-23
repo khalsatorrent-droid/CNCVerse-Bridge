@@ -264,6 +264,47 @@ class FreeProxiesTest {
         }
     }
 
+    @Test
+    fun `a connection the player left open does not hold the read-ahead back`() = withCertificate { tls ->
+        // 0.5 MB/s for each connection: only all four together are fast enough
+        val host = FileHost(tls, 500_000, 400_000_000, perConnection = true)
+        MediaServer.windowForTest = 24_000_000
+        try {
+            playing(host, emptyList(), connections = 4) { player, _ ->
+                // this one stops reading, but stays open...
+                player.watch(20_000, bytesPerMs = 100_000) { player.pos >= 2_000_000 }
+                // ...while the player goes on elsewhere, in short requests one after the other
+                var pos = 100_000_000L
+                val end = System.currentTimeMillis() + 50_000
+                while (System.currentTimeMillis() < end) {
+                    val to = pos + 4_000_000
+                    Player(player.url, pos, to - 1).use { it.watch(30_000, bytesPerMs = 1_500) { false }; pos = it.pos }
+                }
+                val got = pos - 100_000_000L
+                assertTrue(got >= 36_000_000, "only $got bytes in 50 s")
+            }
+        } finally { MediaServer.windowForTest = 0L }
+    }
+
+    @Test
+    fun `the video that was left stops loading when another one plays`() = withCertificate { tls ->
+        val first = FileHost(tls, 1_000_000, 400_000_000)
+        val second = FileHost(tls, 1_000_000, 400_000_000)
+        playing(first, emptyList(), connections = 4) { player, _ ->
+            player.watch(4_000) { false }
+            player.close()
+            val id = MediaServer.register(second.url, emptyMap())
+            Player(player.url.substringBefore("/media/") + "/media/$id/file/movie.mkv", 0, null).use {
+                it.watch(28_000) { false }
+                val before = first.served.values.sumOf { n -> n.get() }
+                it.watch(6_000) { false }
+                val more = first.served.values.sumOf { n -> n.get() } - before
+                assertTrue(more < 200_000, "the first video still loaded $more bytes while the second one played")
+                assertTrue(it.pos >= 10_000_000, "the second one played only ${it.pos} bytes")
+            }
+        }
+    }
+
     /** Plays the file of [host] through the media server, with the option on. [block] gets the player and what was proxied before. */
     private fun playing(host: FileHost, proxies: List<ToyProxy>, connections: Int, block: (Player, Long) -> Unit) {
         val before = MediaServer.prefs
