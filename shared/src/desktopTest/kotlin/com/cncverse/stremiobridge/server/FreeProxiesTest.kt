@@ -159,10 +159,11 @@ class FreeProxiesTest {
         assertTrue(secureLane.tls)
         assertEquals(Verdict.GOOD, FreeProxies.check(Px("127.0.0.1", plain.port, false), req, host.size, right))
         // listed as "https" but only speaks plain CONNECT: noticed, and remembered
-        val mislabelled = Px("127.0.0.1", plain.port, true)
+        // (another one: a connection that is still open to the first would simply be used again)
+        val mislabelled = Px("127.0.0.1", proxy("127.0.0.4", null).port, true)
         assertEquals(Verdict.GOOD, FreeProxies.check(mislabelled, req, host.size, right))
         assertFalse(mislabelled.tls)
-        assertEquals(setOf("127.0.0.2", "127.0.0.3"), host.served.keys.toSet(), "the host sees the proxies' addresses")
+        assertEquals(setOf("127.0.0.2", "127.0.0.3", "127.0.0.4"), host.served.keys.toSet(), "the host sees the proxies' addresses")
 
         assertEquals(Verdict.REFUSED, FreeProxies.check(Px("127.0.0.1", plain.port, false), req, host.size, ByteArray(65_536)), "other bytes")
         assertEquals(Verdict.REFUSED, FreeProxies.check(Px("127.0.0.1", plain.port, false), req, host.size + 1, right), "another size")
@@ -230,8 +231,12 @@ class FreeProxiesTest {
             }
             assertEquals(from + 8_000_000, p)
         } finally {
-            MediaServer.proxiesForLocalTest = false
             MediaServer.updatePrefs(before.copy(freeProxies = false))
+            MediaServer.proxiesForLocalTest = false
+            // switched off, every proxied connection ends by itself (and gives its proxy back, which must not land in the next test)
+            val t = System.currentTimeMillis()
+            while (Thread.getAllStackTraces().keys.any { it.name.startsWith("media-px") } && System.currentTimeMillis() - t < 20_000) Thread.sleep(100)
+            assertTrue(System.currentTimeMillis() - t < 20_000, "proxied connections still running after the option was switched off")
         }
     }
 
