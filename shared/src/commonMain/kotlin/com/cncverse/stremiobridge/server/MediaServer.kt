@@ -1572,6 +1572,9 @@ object MediaServer {
     /** Tests run their file host on this machine, which is never reached through a proxy otherwise. */
     @Volatile internal var proxiesForLocalTest = false
 
+    /** What was learned about hosts (how slow, how many connections they take): each test starts without it, they share one address. */
+    internal fun forgetHostsForTest() { hostTtfb.clear(); hostRefused.clear(); hostStalled.clear(); proxiesUseless.clear() }
+
     /** A part of the file a proxied connection is fetching. [revoked]: taken back, the player is close and the direct ones do it. */
     private class Hold(val start: Long, val end: Long) {
         /** Everything before this is on disk already. */

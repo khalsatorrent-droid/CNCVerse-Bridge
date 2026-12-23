@@ -271,7 +271,7 @@ class FreeProxiesTest {
         FreeProxies.fetchForTest = { "" }
         FreeProxies.offer(proxies.map { Px("127.0.0.1", it.port, it.secure) } + Px("127.0.0.1", dead, false))
         MediaServer.proxiesForLocalTest = true
-        MediaServer.proxiesUseless.clear()
+        MediaServer.forgetHostsForTest()
         MediaServer.init(tempDir().path)
         MediaServer.updatePrefs(MediaServerPrefs(enabled = true, mode = "all", connections = connections, freeProxies = true))
         val port = ServerSocket(0).use { it.localPort }
@@ -286,7 +286,7 @@ class FreeProxiesTest {
         } finally {
             MediaServer.updatePrefs(before.copy(freeProxies = false))
             MediaServer.proxiesForLocalTest = false
-            MediaServer.proxiesUseless.clear()
+            MediaServer.forgetHostsForTest()
             // switched off, every proxied connection ends by itself (and gives its proxy back, which must not land in the next test)
             val t = System.currentTimeMillis()
             while (Thread.getAllStackTraces().keys.any { it.name.startsWith("media-px") } && System.currentTimeMillis() - t < 20_000) Thread.sleep(100)
