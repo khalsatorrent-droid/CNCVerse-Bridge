@@ -174,7 +174,7 @@ object LocalMusicForward {
                 val bytes = withContext(Dispatchers.IO) { body.bytes() }
                 call.respondBytes(bytes, ct, status)
             } else {
-                call.respondOutputStream(ct, status) { body.byteStream().use { it.copyTo(this) } }
+                call.respondOutputStream(ct, status) { body.byteStream().use { it.sendTo(this) } }
             }
         }
     }

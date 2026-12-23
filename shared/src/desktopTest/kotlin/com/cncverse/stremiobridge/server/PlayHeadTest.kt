@@ -33,6 +33,15 @@ class PlayHeadTest {
     }
 
     @Test
+    fun `a connection set aside after a jump waits its turn, but what it needs is kept`() {
+        val before = PlayHead.reader(2 * mb, now, 3 * mb).also { it[3] = 1L }
+        val after = PlayHead.reader(900 * mb, now, 3 * mb)
+        assertEquals(900 * mb, at(listOf(before, after), 3 * mb))
+        assertEquals(2 * mb, PlayHead.position(listOf(before, after), 3 * mb, now, -1, 0, countAside = true))
+        assertEquals(2 * mb, at(listOf(before), 3 * mb), "the only one left")
+    }
+
+    @Test
     fun `of several connections that read at once the first one counts`() {
         val r = (0..4).map { PlayHead.reader((100L + it * 4) * mb, now, 50 * mb) }
         assertEquals(100 * mb, at(r, 52 * mb))

@@ -339,8 +339,9 @@ class FreeProxiesTest {
             Player(player.url, 60_000_000, null).use { it.watch(60_000, bytesPerMs = 100_000) { it.pos >= 65_000_000 } }
             val all = System.currentTimeMillis() - player.startedAt
             val said = "start $head ms, index $index ms, 5 MB from the middle ${System.currentTimeMillis() - asked} ms, $all ms in all; the host served ${host.served}"
-            println("START-UP: $said")
-            assertTrue(all < 13_000, said)
+            println("START-UP: $said\nSTART-UP: answered ${player.answered}, first bytes ${player.firstBytes}, begun ${player.startedAt - host.bornAt}; ${host.log.joinToString(" ")}")
+            assertTrue(player.firstBytes < 4_000, "the first bytes after ${player.firstBytes} ms; $said")
+            assertTrue(all < 11_000, said)
         }
     }
 
@@ -405,12 +406,15 @@ class FreeProxiesTest {
     /** Reads like a player and checks every byte. */
     private class Player(val url: String, from: Long, to: Long?, patience: Int = 30_000) : java.io.Closeable {
         val startedAt = System.currentTimeMillis()
+        /** ms until the answer began, and until its first bytes. */
+        var answered = 0L
+        var firstBytes = 0L
         var pos = from
         private val conn = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
             readTimeout = patience
             setRequestProperty("Range", "bytes=$from-${to ?: ""}")
         }
-        private val input = run { assertEquals(206, conn.responseCode); conn.inputStream }
+        private val input = run { assertEquals(206, conn.responseCode); answered = System.currentTimeMillis() - startedAt; conn.inputStream }
         private val buf = ByteArray(50_000)
 
         /** Plays on (0.4 MB/s unless told otherwise) until [done], the end of the answer, or [ms] have passed. */
@@ -420,6 +424,7 @@ class FreeProxiesTest {
                 val n = input.read(buf)
                 if (n < 0) return
                 for (i in 0 until n) if (buf[i] != byteAt(pos + i)) throw AssertionError("wrong byte at ${pos + i}")
+                if (firstBytes == 0L) firstBytes = System.currentTimeMillis() - startedAt
                 pos += n
                 Thread.sleep(n / bytesPerMs)
             }
@@ -444,6 +449,10 @@ class FreeProxiesTest {
     /** A file host that gives every address [rate] bytes per second in all, or every single connection when [perConnection]. */
     private inner class FileHost(tls: SSLContext, private val rate: Long, val size: Long, private val perConnection: Boolean = false) {
         val served = ConcurrentHashMap<String, AtomicLong>()
+        /** The first requests: when, from where, for what. */
+        val log = java.util.Collections.synchronizedList(ArrayList<String>())
+        private val born = System.currentTimeMillis()
+        val bornAt get() = born
         /** Answers being sent to each address right now. */
         val active = ConcurrentHashMap<String, AtomicInteger>()
         private val nextAt = ConcurrentHashMap<String, AtomicLong>()
@@ -476,6 +485,7 @@ class FreeProxiesTest {
             val who = ex.remoteAddress.address.hostAddress
             if (onlyFor != null && onlyFor != who) { ex.sendResponseHeaders(403, -1); return }
             if ((active[who]?.get() ?: 0) > mostAtOnce) { refused.incrementAndGet(); ex.sendResponseHeaders(403, -1); return }
+            if (log.size < 60) log.add("${System.currentTimeMillis() - born}:${who.substringAfterLast('.')}:${ex.requestHeaders.getFirst("Range")?.removePrefix("bytes=")}")
             if (firstByteMs > 0) Thread.sleep(firstByteMs)
             val m = Regex("bytes=(\\d+)-(\\d*)").matchEntire(ex.requestHeaders.getFirst("Range") ?: "bytes=0-")!!
             val from = m.groupValues[1].toLong()

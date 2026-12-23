@@ -189,7 +189,7 @@ object LocalRelay {
                 call.respondBytes(bytes, ct, HttpStatusCode.fromValue(r.code))
             } else {
                 call.respondOutputStream(ct, HttpStatusCode.fromValue(r.code)) {
-                    body.byteStream().use { it.copyTo(this) }
+                    body.byteStream().use { it.sendTo(this) }
                 }
             }
         }
