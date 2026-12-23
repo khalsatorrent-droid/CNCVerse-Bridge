@@ -2468,12 +2468,15 @@ object MediaServer {
                 var lastProgress = System.currentTimeMillis()
                 var lastEnsure = 0L
                 var failures = 0
+                var sentAside = 0
                 while (pos <= end) {
                     e.lastAccess = System.currentTimeMillis()
                     e.lastRead = pos
                     slot[0] = pos; slot[1] = e.lastAccess; slot[2] = e.outBytes.get()
                     val avail = e.have.contiguousEnd(pos)
                     if (avail <= pos) {
+                        // The player has closed this connection (noticed when the last part was sent): nobody waits here
+                        if (isClosedForWrite) throw IOException("the player has gone")
                         // Not on disk yet: make sure the downloader is heading here, then wait
                         // (also when the main download is alive: the extra connections may have left while the window was full)
                         if (e.worker == null || System.currentTimeMillis() - lastEnsure > 1_000L) { lastEnsure = System.currentTimeMillis(); ensureWorker(e) }
@@ -2520,7 +2523,8 @@ object MediaServer {
                     // On its way now: without this the server collects about 1 MB before it sends anything. Nobody notices with a
                     // fast host; with a slow one the player got its first byte many seconds after it was here, on every start and seek
                     flush()
-                    slot[3] = 0L
+                    // (set aside after a jump, but it does go on: a closed connection takes one more part at most)
+                    if (slot[3] != 0L && ++sentAside >= 4) { slot[3] = 0L; sentAside = 0 }
                     e.outBytes.addAndGet(n.toLong())
                     pos += n
                     lastProgress = System.currentTimeMillis()
