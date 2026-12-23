@@ -239,26 +239,12 @@ class FreeProxiesTest {
 
     private fun tempDir(): File = kotlin.io.path.createTempDirectory("free-proxies").toFile().also { d -> closers += { d.deleteRecursively() } }
 
-    /** A certificate for 127.0.0.1 that this process trusts while [block] runs (as it would a real host's). */
+    /** Runs [block] with a certificate for 127.0.0.1 that this process trusts meanwhile (as it would a real host's). */
     private fun withCertificate(block: (SSLContext) -> Unit) {
-        val ks = File(tempDir(), "k.p12")
-        val made = ProcessBuilder(
-            File(System.getProperty("java.home"), "bin/keytool").path, "-genkeypair", "-alias", "t", "-keyalg", "RSA", "-keysize", "2048",
-            "-dname", "CN=127.0.0.1", "-ext", "san=ip:127.0.0.1", "-validity", "2", "-storetype", "PKCS12", "-keystore", ks.path, "-storepass", "secret",
-        ).redirectErrorStream(true).start()
-        val said = made.inputStream.bufferedReader().readText()
-        assertEquals(0, made.waitFor(), said)
-        val store = KeyStore.getInstance("PKCS12").apply { ks.inputStream().use { load(it, "secret".toCharArray()) } }
-        val trust = File(ks.parentFile, "t.p12")
-        KeyStore.getInstance("PKCS12").apply {
-            load(null, null); setCertificateEntry("t", store.getCertificate("t")); trust.outputStream().use { store(it, "secret".toCharArray()) }
-        }
-        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(store, "secret".toCharArray()) }
-        val ctx = SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, null, null) }
+        val (ctx, trust) = certificate
         val names = listOf("javax.net.ssl.trustStore", "javax.net.ssl.trustStoreType", "javax.net.ssl.trustStorePassword")
         val old = names.map { System.getProperty(it) }
         listOf(trust.path, "PKCS12", "secret").forEachIndexed { i, v -> System.setProperty(names[i], v) }
-        FreeProxies.resetForTest()
         try { block(ctx) } finally { names.forEachIndexed { i, n -> old[i]?.let { System.setProperty(n, it) } ?: System.clearProperty(n) } }
     }
 
@@ -313,6 +299,25 @@ class FreeProxiesTest {
 
     private companion object {
         fun byteAt(o: Long): Byte = ((o * 1_103_515_245L + 12_345L) ushr 16).toByte()
+
+        /** One for all tests: the proxies' shared client reads what this process trusts only once. */
+        val certificate: Pair<SSLContext, File> by lazy {
+            val dir = kotlin.io.path.createTempDirectory("free-proxies-tls").toFile().also { it.deleteOnExit() }
+            val ks = File(dir, "k.p12").also { it.deleteOnExit() }
+            val made = ProcessBuilder(
+                File(System.getProperty("java.home"), "bin/keytool").path, "-genkeypair", "-alias", "t", "-keyalg", "RSA", "-keysize", "2048",
+                "-dname", "CN=127.0.0.1", "-ext", "san=ip:127.0.0.1", "-validity", "2", "-storetype", "PKCS12", "-keystore", ks.path, "-storepass", "secret",
+            ).redirectErrorStream(true).start()
+            val said = made.inputStream.bufferedReader().readText()
+            assertEquals(0, made.waitFor(), said)
+            val store = KeyStore.getInstance("PKCS12").apply { ks.inputStream().use { load(it, "secret".toCharArray()) } }
+            val trust = File(dir, "t.p12").also { it.deleteOnExit() }
+            KeyStore.getInstance("PKCS12").apply {
+                load(null, null); setCertificateEntry("t", store.getCertificate("t")); trust.outputStream().use { store(it, "secret".toCharArray()) }
+            }
+            val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(store, "secret".toCharArray()) }
+            SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, null, null) } to trust
+        }
     }
 
     private class ToyProxy(val port: Int, val secure: Boolean, val tunnels: AtomicInteger)
