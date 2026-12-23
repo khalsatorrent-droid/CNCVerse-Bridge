@@ -1029,7 +1029,9 @@ object MediaServer {
     private const val NEAR_SEG = 512L * 1024
 
     /** The read-ahead window in bytes (0 in the settings = no limit). */
-    private fun aheadBytes(): Long = if (prefs.readAheadMb > 0) maxOf(MIN_READ_AHEAD, prefs.readAheadMb * 1024L * 1024L) else 0L
+    @Volatile internal var windowForTest = 0L
+
+    private fun aheadBytes(): Long = if (windowForTest > 0) windowForTest else if (prefs.readAheadMb > 0) maxOf(MIN_READ_AHEAD, prefs.readAheadMb * 1024L * 1024L) else 0L
 
     /** A player that has not read for this long is paused (or has its own buffer full): the window grows, see [aheadFor]. */
     private const val PAUSE_QUIET_MS = 15_000L
