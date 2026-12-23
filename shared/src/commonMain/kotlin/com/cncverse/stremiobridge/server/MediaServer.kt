@@ -1552,6 +1552,9 @@ object MediaServer {
                     // only slow, not dead, is still worth keeping.
                     if (off < claimEnd && System.currentTimeMillis() - claimAt > SLOW_PIECE_MS) { slow = 1; break }
                     if (inTheWay(e, off)) break
+                    // Enough fast proxies are at work by now: they finish this part sooner than this connection would (what it has
+                    // brought in stays)
+                    if (claimEnd - off > 64 * 1024 && (e.crew?.fast?.get() ?: 0) >= LanePlan.FAST_CREW && directExtras(e) == 0) break
                 }
             }
         } finally {
