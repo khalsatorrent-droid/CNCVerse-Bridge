@@ -28,6 +28,42 @@ object LinkUrl {
         return runCatching { java.net.URI(u).path.orEmpty() }.getOrDefault("").substringAfterLast('/')
     }
 
+    private val PIPE = Regex("^(https?://[^|]+)\\|([A-Za-z][A-Za-z0-9-]*=.*)$", RegexOption.IGNORE_CASE)
+
+    /** "https://host/x.m3u8|User-Agent=...&Referer=..." (the way playlists name the headers a link wants) as the address and the headers; null for any other link. */
+    fun withPipedHeaders(url: String?): Pair<String, Map<String, String>>? {
+        val m = PIPE.matchEntire(url?.trim() ?: return null) ?: return null
+        val headers = LinkedHashMap<String, String>()
+        for (part in m.groupValues[2].split('&', '|')) {
+            val i = part.indexOf('=')
+            if (i <= 0) continue
+            val name = part.substring(0, i).trim()
+            val value = part.substring(i + 1).trim().let { v -> runCatching { java.net.URLDecoder.decode(v.replace("+", "%2B"), "UTF-8") }.getOrDefault(v) }
+            if (name.isNotEmpty() && value.isNotEmpty()) headers[name] = value
+        }
+        return m.groupValues[1] to headers
+    }
+
+    private val SCHEME = Regex("^[A-Za-z][A-Za-z0-9+.-]*:")
+
+    /**
+     * [url] as a player can open it, or null when it is not an address at all (empty, a bare word, "https://" without a host).
+     * Spaces, quotes and the like are written as %20 ... - extensions hand out file names as they are, and most players
+     * refuse or cut such a link. What is encoded already stays as it is.
+     */
+    fun playable(url: String?): String? {
+        val u = url?.trim()?.filter { it != '\n' && it != '\r' && it != '\t' } ?: return null
+        if (u.isEmpty() || !SCHEME.containsMatchIn(u)) return null
+        if (u.startsWith("http://", true) || u.startsWith("https://", true)) {
+            if (u.substringAfter("://").substringBefore('/').substringBefore('?').substringBefore('#').isBlank()) return null
+        }
+        if (u.none { it.code <= 0x20 || it in UNSAFE }) return u
+        val sb = StringBuilder(u.length + 16)
+        for (c in u) if (c.code <= 0x20 || c in UNSAFE) sb.append('%').append("%02X".format(c.code)) else sb.append(c)
+        return sb.toString()
+    }
+    private const val UNSAFE = " \"<>\\^`{}|"
+
     /** The decoded path of the link ("" when it has none). */
     fun path(url: String?): String {
         val u = url?.trim() ?: return ""

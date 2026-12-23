@@ -127,12 +127,14 @@ object StreamLinkClassifier {
      * the app or the extension, so a cached copy is a dead link (shown as "doesn't play at all" after a restart).
      */
     fun isLoopbackUrl(url: String?): Boolean {
-        val host = runCatching { java.net.URI(url ?: return false).host }.getOrNull()?.lowercase() ?: return false
+        // (java.net.URI refuses a link with a space in its file name: such a local link was then taken for one of a website)
+        val host = com.cncverse.stremiobridge.server.LinkUrl.host(url) ?: return false
         return host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
     }
 
     private val UNIX_SECONDS_RX = Regex("""^1[6-9]\d{8}$|^2\d{9}$""")
     private val UNIX_MILLIS_RX = Regex("""^1[6-9]\d{11}$|^2\d{12}$""")
+    private val TOKEN_EXP_RX = Regex("(?:~|%7E|=|%3D|/)exp(?:=|%3D)(1[6-9]\\d{8}|2\\d{9})(?=~|%7E|&|/|$)", RegexOption.IGNORE_CASE)
     private val HEX8_RX = Regex("""^[0-9a-fA-F]{8}$""")
     private val HOST_RX = Regex("https?://([^/:]+)")
     private val AMZ_DATE_FORMAT = java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'")
@@ -262,6 +264,13 @@ object StreamLinkClassifier {
                         }
                     }
                 }
+            }
+        }
+
+        // 3. Akamai and similar tokens carry the time inside one value or in the path: "hdnea=st=171..~exp=1712345678~acl=..."
+        if (detectedExpiryMs == null && expiredParam == null) {
+            TOKEN_EXP_RX.find(trimmed)?.groupValues?.get(1)?.toLongOrNull()?.times(1000L)?.let { ms ->
+                if (ms > now) { detectedExpiryMs = ms; matchedParam = "exp in the token" } else expiredParam = "exp in the token"
             }
         }
 

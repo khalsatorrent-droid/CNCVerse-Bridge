@@ -1,6 +1,5 @@
 package com.cncverse.stremiobridge.server.hls
 
-import java.net.URI
 import java.net.URLEncoder
 import javax.xml.parsers.DocumentBuilderFactory
 import org.w3c.dom.Document
@@ -44,6 +43,26 @@ class MpdConverter {
         private val sequenceState = java.util.concurrent.ConcurrentHashMap<String, Pair<List<Long>, Int>>()
     }
 
+    /** An attribute, or null when the element has none (the XML parser gives "" for it, so the "?:" defaults were never used). */
+    private fun Element.attr(name: String): String? = getAttribute(name).takeIf { it.isNotBlank() }
+
+    /** The direct child called [name] (getElementsByTagName also finds those of other renditions further down). */
+    private fun Element.child(name: String): Element? {
+        var n = firstChild
+        while (n != null) {
+            if (n is Element && n.tagName.substringAfter(':') == name) return n
+            n = n.nextSibling
+        }
+        return null
+    }
+
+    /** "25000/1000" -> "25.000": HLS wants a number, and players read the fraction as 25000 pictures a second. */
+    private fun frameRateOf(v: String): String? {
+        val a = v.substringBefore('/').trim().toDoubleOrNull() ?: return null
+        val b = v.substringAfter('/', "1").trim().toDoubleOrNull()?.takeIf { it > 0 } ?: return null
+        return String.format(java.util.Locale.US, "%.3f", a / b)
+    }
+
     /**
      * Genera Master Playlist HLS da manifest MPD
      */
@@ -71,7 +90,7 @@ class MpdConverter {
         // since all periods share the same Representation structure
         val periods = mpd.getElementsByTagName("Period")
         val adaptationSets = if (periods.length > 0) {
-            val mpdType = mpd.getAttribute("type") ?: "static"
+            val mpdType = mpd.attr("type") ?: "static"
             val periodIndex = if (mpdType == "dynamic" && periods.length > 1) periods.length - 1 else 0
             (periods.item(periodIndex) as Element).getElementsByTagName("AdaptationSet")
         } else {
@@ -82,8 +101,8 @@ class MpdConverter {
         val audioTracks = mutableListOf<AudioTrack>()
         for (i in 0 until adaptationSets.length) {
             val adaptationSet = adaptationSets.item(i) as Element
-            val mimeType = adaptationSet.getAttribute("mimeType") ?: ""
-            val contentType = adaptationSet.getAttribute("contentType") ?: ""
+            val mimeType = adaptationSet.attr("mimeType") ?: ""
+            val contentType = adaptationSet.attr("contentType") ?: ""
 
             // Rileva audio anche senza mimeType esplicito
             val isAudio = mimeType.startsWith("audio/") ||
@@ -91,20 +110,26 @@ class MpdConverter {
                           mimeType.contains("audio")
 
             if (isAudio) {
-                val lang = adaptationSet.getAttribute("lang") ?:
-                           adaptationSet.getAttribute("language") ?: "und"
-                val label = adaptationSet.getAttribute("label") ?: lang
+                val lang = adaptationSet.attr("lang") ?:
+                           adaptationSet.attr("language") ?: "und"
+                val label = adaptationSet.attr("label") ?: lang
                 val representations = adaptationSet.getElementsByTagName("Representation")
 
                 for (j in 0 until representations.length) {
                     val rep = representations.item(j) as Element
                     val repId = rep.getAttribute("id")
                     val bandwidth = rep.getAttribute("bandwidth")?.toIntOrNull() ?: 0
-                    val codecs = rep.getAttribute("codecs")
-                        ?: adaptationSet.getAttribute("codecs") ?: ""
+                    val codecs = rep.attr("codecs")
+                        ?: adaptationSet.attr("codecs") ?: ""
 
+                    // every track needs a name of its own
+                    val plain = (adaptationSet.child("Label")?.textContent?.trim()?.takeIf { it.isNotEmpty() } ?: label).replace('"', ' ')
+                    val shown = if (plain == lang) lang.uppercase() else plain
+                    var name = shown; var k = 2
+                    while (audioTracks.any { it.name == name }) name = "$shown ${k++}"
                     audioTracks.add(AudioTrack(
                         id = repId,
+                        name = name,
                         language = lang,
                         bandwidth = bandwidth,
                         codecs = codecs,
@@ -119,9 +144,9 @@ class MpdConverter {
 
         audioTracks.forEach { track ->
             val encodedMpdUrl = URLEncoder.encode(mpdUrl, "UTF-8")
-            val mediaUrl = "$proxyBase/proxy/mpd/manifest.m3u8?d=$encodedMpdUrl&rep_id=${track.id}$headerParams$clearKeyParam"
+            val mediaUrl = "$proxyBase/proxy/mpd/manifest.m3u8?d=$encodedMpdUrl&rep_id=${URLEncoder.encode(track.id, "UTF-8")}$headerParams$clearKeyParam"
 
-            sb.appendLine("""#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",LANGUAGE="${track.language}",NAME="${track.language.uppercase()}",DEFAULT=${if (track.isDefault) "YES" else "NO"},AUTOSELECT=YES,URI="$mediaUrl"""")
+            sb.appendLine("""#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",LANGUAGE="${track.language}",NAME="${track.name}",DEFAULT=${if (track.isDefault) "YES" else "NO"},AUTOSELECT=YES,URI="$mediaUrl"""")
         }
 
         if (audioTracks.isNotEmpty()) {
@@ -132,8 +157,8 @@ class MpdConverter {
         var videoCount = 0
         for (i in 0 until adaptationSets.length) {
             val adaptationSet = adaptationSets.item(i) as Element
-            val mimeType = adaptationSet.getAttribute("mimeType") ?: ""
-            val contentType = adaptationSet.getAttribute("contentType") ?: ""
+            val mimeType = adaptationSet.attr("mimeType") ?: ""
+            val contentType = adaptationSet.attr("contentType") ?: ""
 
             // Rileva video in modi più flessibili
             val isVideo = mimeType.startsWith("video/") ||
@@ -157,10 +182,10 @@ class MpdConverter {
                         ?: adaptationSet.getAttribute("width")?.toIntOrNull()
                     val height = rep.getAttribute("height")?.toIntOrNull()
                         ?: adaptationSet.getAttribute("height")?.toIntOrNull()
-                    val codecs = rep.getAttribute("codecs")
-                        ?: adaptationSet.getAttribute("codecs") ?: ""
-                    val frameRate = rep.getAttribute("frameRate")
-                        ?: adaptationSet.getAttribute("frameRate") ?: ""
+                    val codecs = rep.attr("codecs")
+                        ?: adaptationSet.attr("codecs") ?: ""
+                    val frameRate = rep.attr("frameRate")
+                        ?: adaptationSet.attr("frameRate") ?: ""
 
                     // Costruisci attributi
                     val attrs = mutableListOf<String>()
@@ -177,16 +202,14 @@ class MpdConverter {
                         attrs.add("""CODECS="$all"""")
                     }
 
-                    if (frameRate.isNotEmpty()) {
-                        attrs.add("FRAME-RATE=$frameRate")
-                    }
+                    frameRateOf(frameRate)?.let { attrs.add("FRAME-RATE=$it") }
 
                     if (audioTracks.isNotEmpty()) {
                         attrs.add("""AUDIO="audio"""")
                     }
 
                     val encodedMpdUrl = URLEncoder.encode(mpdUrl, "UTF-8")
-                    val variantUrl = "$proxyBase/proxy/mpd/manifest.m3u8?d=$encodedMpdUrl&rep_id=$repId$headerParams$clearKeyParam"
+                    val variantUrl = "$proxyBase/proxy/mpd/manifest.m3u8?d=$encodedMpdUrl&rep_id=${URLEncoder.encode(repId, "UTF-8")}$headerParams$clearKeyParam"
 
                     sb.appendLine("#EXT-X-STREAM-INF:${attrs.joinToString(",")}")
                     sb.appendLine(variantUrl)
@@ -210,17 +233,19 @@ class MpdConverter {
         proxyBase: String,
         mpdUrl: String,
         headerParams: String,
-        clearKey: String? = null
+        clearKey: String? = null,
+        /** Where the manifest really came from (after redirects): its relative addresses start there. */
+        sourceUrl: String = mpdUrl,
     ): String {
         val doc = parseXml(mpdContent)
         val mpd = doc.documentElement
 
         // Cerca BaseURL nel documento MPD
-        val mpdBaseUrl = findMpdBaseUrl(mpd, mpdUrl)
-        val baseUrl = mpdBaseUrl ?: getBaseUrl(mpdUrl)
+        val mpdBaseUrl = findMpdBaseUrl(mpd, sourceUrl)
+        val baseUrl = mpdBaseUrl ?: getBaseUrl(sourceUrl)
 
         // Determina se è live o VOD
-        val mpdType = mpd.getAttribute("type") ?: "static"
+        val mpdType = mpd.attr("type") ?: "static"
         val isLive = mpdType == "dynamic"
 
         // Parse availabilityStartTime for absolute PROGRAM-DATE-TIME (live streams)
@@ -275,14 +300,16 @@ class MpdConverter {
                             val segmentList = rep.getElementsByTagName("SegmentList").item(0) as? Element
                                 ?: adaptSet.getElementsByTagName("SegmentList")?.item(0) as? Element
 
+                            // (a rendition or its group can have an address of its own)
+                            val ownBaseUrl = findPeriodBaseUrl(rep, findPeriodBaseUrl(adaptSet, periodBaseUrl))
                             // Compute per-period init URL
                             val periodInitUrl = getInitializationUrl(
-                                segmentTemplate, rep, adaptSet, repId, periodBaseUrl
+                                segmentTemplate, rep, adaptSet, repId, ownBaseUrl
                             )
 
                             val periodSegments = generateSegments(
                                 segmentTemplate, segmentList, rep, adaptSet, repId,
-                                periodBaseUrl, isLive, periodCounter, periodInitUrl
+                                ownBaseUrl, isLive, periodCounter, periodInitUrl
                             )
                             allSegments.addAll(periodSegments)
                             foundInPeriod = true
@@ -369,7 +396,7 @@ class MpdConverter {
 
             val newSeq = if (prevState == null) {
                 // First time we see this stream
-                val mediaTemplate = lastSegmentTemplate?.getAttribute("media") ?: ""
+                val mediaTemplate = lastSegmentTemplate?.attr("media") ?: ""
                 val initialSeq = if (mediaTemplate.contains("\$Number\$")) segments.first().number else 0
                 initialSeq
             } else {
@@ -432,7 +459,7 @@ class MpdConverter {
             val proxyInitUrl = if (useClearKeyDecryption) {
                 "$proxyBase/init_decrypt?url=$encodedInit$headerParams"
             } else {
-                "$proxyBase/proxy/stream?d=$encodedInit$headerParams"
+                firstInitUrl
             }
             sb.appendLine("""#EXT-X-MAP:URI="$proxyInitUrl"""")
         }
@@ -454,7 +481,7 @@ class MpdConverter {
                     val newProxyInitUrl = if (useClearKeyDecryption) {
                         "$proxyBase/init_decrypt?url=$encodedNewInit$headerParams"
                     } else {
-                        "$proxyBase/proxy/stream?d=$encodedNewInit$headerParams"
+                        segment.initUrl
                     }
                     sb.appendLine("""#EXT-X-MAP:URI="$newProxyInitUrl"""")
                     lastInitUrlEmitted = segment.initUrl
@@ -503,10 +530,10 @@ class MpdConverter {
                     val mpdParam = "&mpd_url=$encodedMpdUrl&rep_id=$repId&seg_num=${segment.number}"
                     "$proxyBase/decrypt?url=$encodedSegmentUrl$initParam&key_id=$keyId&key=$key$mpdParam$headerParams"
                 } else {
-                    "$proxyBase/proxy/stream?d=$encodedSegmentUrl$headerParams"
+                    segment.url
                 }
             } else {
-                "$proxyBase/proxy/stream?d=$encodedSegmentUrl$headerParams"
+                segment.url
             }
 
             sb.appendLine(proxySegmentUrl)
@@ -566,11 +593,50 @@ class MpdConverter {
      * Trova SegmentTemplate nella Representation o AdaptationSet
      */
     private fun findSegmentTemplate(rep: Element, adaptationSet: Element?): Element? {
-        val repTemplate = rep.getElementsByTagName("SegmentTemplate").item(0) as? Element
-        if (repTemplate != null) return repTemplate
-
-        return adaptationSet?.getElementsByTagName("SegmentTemplate")?.item(0) as? Element
+        // Each level (rendition, its group, the period) may hold a part of it: what the lower one leaves out comes from above
+        val chain = listOfNotNull(
+            rep.child("SegmentTemplate"), adaptationSet?.child("SegmentTemplate"), (adaptationSet?.parentNode as? Element)?.child("SegmentTemplate"),
+        )
+        val merged = chain.firstOrNull()?.cloneNode(true) as? Element ?: return null
+        for (up in chain.drop(1)) {
+            for (i in 0 until up.attributes.length) up.attributes.item(i).let { a -> if (!merged.hasAttribute(a.nodeName)) merged.setAttribute(a.nodeName, a.nodeValue) }
+            if (merged.child("SegmentTimeline") == null) up.child("SegmentTimeline")?.let { merged.appendChild(it.cloneNode(true)) }
+        }
+        return merged
     }
+
+    /** Seconds the period of [rep] lasts, when the manifest says so. */
+    private fun periodSeconds(rep: Element): Double? {
+        var n: org.w3c.dom.Node? = rep.parentNode
+        while (n != null && (n as? Element)?.tagName?.substringAfter(':') != "Period") n = n.parentNode
+        val total = parseDuration(rep.ownerDocument.documentElement.getAttribute("mediaPresentationDuration"))
+        val period = n as? Element ?: return total
+        parseDuration(period.getAttribute("duration"))?.let { return it }
+        val start = parseDuration(period.getAttribute("start")) ?: 0.0
+        var next = period.nextSibling
+        while (next != null && (next as? Element)?.tagName?.substringAfter(':') != "Period") next = next.nextSibling
+        val end = (next as? Element)?.let { parseDuration(it.getAttribute("start")) } ?: total.takeIf { next == null }
+        return end?.let { it - start }?.takeIf { it > 0 }
+    }
+
+    /** Seconds of the period that have been broadcast by now (a live stream), when the manifest says when it began. */
+    private fun liveSeconds(rep: Element): Double? {
+        val mpd = rep.ownerDocument.documentElement
+        val startMs = parseIso8601ToEpochMs(mpd.getAttribute("availabilityStartTime")) ?: return null
+        var n: org.w3c.dom.Node? = rep.parentNode
+        while (n != null && (n as? Element)?.tagName?.substringAfter(':') != "Period") n = n.parentNode
+        val delay = parseDuration(mpd.getAttribute("suggestedPresentationDelay"))?.coerceIn(4.0, 60.0) ?: 10.0
+        return ((System.currentTimeMillis() - startMs) / 1000.0 - (parseDuration((n as? Element)?.getAttribute("start")) ?: 0.0) - delay).takeIf { it > 0 }
+    }
+
+    private val NUMBERED = Regex("\\$(Number|Time|Bandwidth)(?:%0(\\d+)d)?\\$")
+
+    /** The address pattern of a manifest with its $...$ parts filled in. */
+    private fun fill(template: String, repId: String, bandwidth: String, number: Int, time: Long): String =
+        NUMBERED.replace(template.replace("\$RepresentationID\$", repId)) { m ->
+            val v = when (m.groupValues[1]) { "Number" -> number.toString(); "Time" -> time.toString(); else -> bandwidth }
+            v.padStart(m.groupValues[2].toIntOrNull() ?: 0, '0')
+        }.replace("$$", "$")
 
     /**
      * Ottiene URL dell'initialization segment
@@ -586,11 +652,7 @@ class MpdConverter {
         if (initAttr.isNullOrBlank()) return null
 
         // Sostituisci template variables
-        var initUrl = initAttr
-            .replace("\$RepresentationID\$", repId)
-            .replace("\$Bandwidth\$", rep.getAttribute("bandwidth") ?: "")
-
-        return resolveUrl(baseUrl, initUrl)
+        return resolveUrl(baseUrl, fill(initAttr, repId, rep.attr("bandwidth") ?: "", 0, 0L))
     }
 
     /**
@@ -614,13 +676,12 @@ class MpdConverter {
         if (segmentTemplate != null) {
             // IMPORTANTE: usa Long per timescale alto (es. 10000000)
             val timescale = segmentTemplate.getAttribute("timescale")?.toLongOrNull() ?: 1L
-            val mediaTemplate = segmentTemplate.getAttribute("media") ?: return segments
+            val mediaTemplate = segmentTemplate.attr("media") ?: return segments
             val startNumber = segmentTemplate.getAttribute("startNumber")?.toIntOrNull() ?: 1
-            val bandwidth = rep.getAttribute("bandwidth") ?: ""
+            val bandwidth = rep.attr("bandwidth") ?: ""
 
             // Cerca SegmentTimeline
-            val timeline = segmentTemplate.getElementsByTagName("SegmentTimeline").item(0) as? Element
-                ?: adaptationSet?.getElementsByTagName("SegmentTimeline")?.item(0) as? Element
+            val timeline = segmentTemplate.child("SegmentTimeline")
 
             if (timeline != null) {
                 // Usa SegmentTimeline (come EasyProxy)
@@ -641,24 +702,25 @@ class MpdConverter {
 
                     // Genera segmenti (r+1 volte, r può essere -1 per infinito)
                     // r=-1 significa ripetere fino alla fine, per live usiamo MAX_LIVE_SEGMENTS
-                    val repeatCount = when {
-                        r == -1 -> if (isLive) MAX_LIVE_SEGMENTS else 100
-                        else -> r
+                    // A negative number means "up to the next entry", or to the end of the period - for a live stream up to now.
+                    // (It was taken as 100 more segments, so such a film ended after a few minutes, and as 5000 for a live
+                    // stream: segments that do not exist yet.)
+                    val repeatCount = if (r >= 0) r else {
+                        val offset = segmentTemplate.attr("presentationTimeOffset")?.toLongOrNull() ?: 0L
+                        val until = (sElements.item(i + 1) as? Element)?.attr("t")?.toLongOrNull()
+                            ?: (if (isLive) liveSeconds(rep) else periodSeconds(rep))?.let { offset + (it * timescale).toLong() }
+                        if (until != null && d > 0) (ceil((until - time).toDouble() / d).toLong() - 1).coerceIn(0L, 200_000L).toInt()
+                        else if (isLive) MAX_LIVE_SEGMENTS else 100
                     }
+                    // a live stream only shows its last minutes: what is far behind is skipped, not listed
+                    val skip = if (isLive && repeatCount > 2_000) repeatCount - 2_000 else 0
+                    time += d * skip; segmentNumber += skip
 
-                    for (j in 0..repeatCount) {
+                    for (j in skip..repeatCount) {
                         // Usa Double per precisione con timescale alto
                         val duration = d.toDouble() / timescale.toDouble()
 
-                        var segmentUrl = mediaTemplate
-                            .replace("\$RepresentationID\$", repId)
-                            .replace("\$Bandwidth\$", bandwidth)
-                            .replace("\$Number\$", segmentNumber.toString())
-                            .replace(Regex("\\\$Number%0(\\d+)d\\\$")) { match ->
-                                val width = match.groupValues[1].toIntOrNull() ?: 1
-                                segmentNumber.toString().padStart(width, '0')
-                            }
-                            .replace("\$Time\$", time.toString())
+                        val segmentUrl = fill(mediaTemplate, repId, bandwidth, segmentNumber, time)
 
                         allSegments.add(Segment(
                             url = resolveUrl(baseUrl, segmentUrl),
@@ -674,10 +736,10 @@ class MpdConverter {
                         segmentNumber++
 
                         // Safety cap to prevent infinite loops during generation
-                        if (allSegments.size >= MAX_LIVE_SEGMENTS * 2) break
+                        if (allSegments.size >= MAX_LIVE_SEGMENTS * 8) break
                     }
 
-                    if (allSegments.size >= MAX_LIVE_SEGMENTS * 2) break
+                    if (allSegments.size >= MAX_LIVE_SEGMENTS * 8) break
                 }
 
                 // Return all segments - live windowing is handled by the caller
@@ -696,12 +758,8 @@ class MpdConverter {
                     MAX_LIVE_SEGMENTS
                 } else {
                     // Prova a ottenere duration dalla rappresentazione o AdaptationSet
-                    val mediaPresentationDuration = try {
-                        val doc = rep.ownerDocument
-                        val mpd = doc.documentElement
-                        val durationStr = mpd.getAttribute("mediaPresentationDuration")
-                        parseDuration(durationStr)
-                    } catch (e: Exception) { null }
+                    // (the period's own length: a film cut into periods listed the whole film's segments in each of them)
+                    val mediaPresentationDuration = try { periodSeconds(rep) } catch (e: Exception) { null }
 
                     if (mediaPresentationDuration != null) {
                         ceil(mediaPresentationDuration / segmentDuration).toInt()
@@ -737,15 +795,7 @@ class MpdConverter {
                 var cumulativeTime = firstIndex.toLong() * duration
                 for (i in firstIndex until lastIndexExclusive) {
                     val segmentNumber = startNumber + i
-                    var segmentUrl = mediaTemplate
-                        .replace("\$RepresentationID\$", repId)
-                        .replace("\$Bandwidth\$", bandwidth)
-                        .replace("\$Number\$", segmentNumber.toString())
-                        .replace(Regex("\\\$Number%0(\\d+)d\\\$")) { match ->
-                            val width = match.groupValues[1].toIntOrNull() ?: 1
-                            segmentNumber.toString().padStart(width, '0')
-                        }
-                        .replace("\$Time\$", cumulativeTime.toString())
+                    val segmentUrl = fill(mediaTemplate, repId, bandwidth, segmentNumber, cumulativeTime)
 
                     segments.add(Segment(
                         url = resolveUrl(baseUrl, segmentUrl),
@@ -769,7 +819,7 @@ class MpdConverter {
 
             for (i in 0 until segmentUrls.length) {
                 val segmentUrl = segmentUrls.item(i) as Element
-                val media = segmentUrl.getAttribute("media") ?: continue
+                val media = segmentUrl.attr("media") ?: continue
 
                 segments.add(Segment(
                     url = resolveUrl(baseUrl, media),
@@ -794,12 +844,14 @@ class MpdConverter {
 
         try {
             var totalSeconds = 0.0
-            val regex = Regex("""PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?""")
-            val match = regex.find(duration) ?: return null
+            // ("P0Y0M0DT1H30M0.0S" is written by several packagers; only "PT..." was understood)
+            val regex = Regex("""P(?:\d+Y)?(?:\d+M)?(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?)?""")
+            val match = regex.matchEntire(duration.trim()) ?: return null
 
-            match.groupValues[1].toDoubleOrNull()?.let { totalSeconds += it * 3600 }
-            match.groupValues[2].toDoubleOrNull()?.let { totalSeconds += it * 60 }
-            match.groupValues[3].toDoubleOrNull()?.let { totalSeconds += it }
+            match.groupValues[1].toDoubleOrNull()?.let { totalSeconds += it * 86_400 }
+            match.groupValues[2].toDoubleOrNull()?.let { totalSeconds += it * 3600 }
+            match.groupValues[3].toDoubleOrNull()?.let { totalSeconds += it * 60 }
+            match.groupValues[4].toDoubleOrNull()?.let { totalSeconds += it }
 
             return if (totalSeconds > 0) totalSeconds else null
         } catch (e: Exception) {
@@ -840,18 +892,9 @@ class MpdConverter {
      * Ottiene base URL
      */
     private fun getBaseUrl(url: String): String {
-        return try {
-            val uri = URI(url)
-            val path = uri.path
-            val lastSlash = path.lastIndexOf('/')
-            if (lastSlash > 0) {
-                URI(uri.scheme, uri.authority, path.substring(0, lastSlash + 1), null, null).toString()
-            } else {
-                URI(uri.scheme, uri.authority, "/", null, null).toString()
-            }
-        } catch (e: Exception) {
-            url.substringBeforeLast('/') + "/"
-        }
+        // as text: taking the address apart and putting it together again changed what is encoded in it ("%2F" became "/")
+        val clean = url.substringBefore('?').substringBefore('#')
+        return if (clean.substringAfter("://").contains('/')) clean.substringBeforeLast('/') + "/" else "$clean/"
     }
 
     /**
@@ -879,6 +922,7 @@ class MpdConverter {
      */
     private data class AudioTrack(
         val id: String,
+        val name: String,
         val language: String,
         val bandwidth: Int,
         val codecs: String,

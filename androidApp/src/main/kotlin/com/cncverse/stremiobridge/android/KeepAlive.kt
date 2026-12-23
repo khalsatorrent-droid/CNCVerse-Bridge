@@ -54,7 +54,9 @@ object KeepAlive {
 
     /** Starts the service when it should run and is not running; false when Android did not allow it. */
     fun startIfNeeded(ctx: Context, why: String): Boolean {
-        if (!wanted(ctx) || StremioForegroundService.alive) return true
+        // (a service whose start failed - no free port, storage not ready - is there but does nothing: it is started again too)
+        val failed = com.cncverse.stremiobridge.state.ServerState.status.value is com.cncverse.stremiobridge.state.ServerStatus.Error
+        if (!wanted(ctx) || (StremioForegroundService.alive && !failed)) return true
         return try {
             val i = Intent(ctx, StremioForegroundService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) ctx.startForegroundService(i) else ctx.startService(i)

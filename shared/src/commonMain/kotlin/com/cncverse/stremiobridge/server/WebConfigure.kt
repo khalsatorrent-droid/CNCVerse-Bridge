@@ -63,13 +63,14 @@ object WebConfigure {
 
     /** The visitor's address: the one Cloudflare's tunnel reports (it arrives from this device), else the real one. */
     private fun ApplicationCall.who(): String {
-        val remote = request.local.remoteHost
+        val remote = request.local.remoteAddress
         val viaTunnel = remote == "127.0.0.1" || remote == "localhost" || remote == "::1" || remote == "0:0:0:0:0:0:0:1"
         return if (viaTunnel) request.headers["CF-Connecting-IP"] ?: remote else remote
     }
 
     /** null when this request may save; else why not. Checks the X-Configure-Password header of a visitor. */
     private suspend fun ApplicationCall.saveRefusal(): String? {
+        if (fromAnotherSite()) return "Open the configure page itself to change settings"
         if (isOwner()) return null
         val pw = prefs.password
         if (pw.length < 4) return "The owner has not set a configure password yet, so changes can only be saved from their own network"
@@ -188,11 +189,25 @@ object WebConfigure {
 
     private val PRIVATE_IP = Regex("^(10\\.|192\\.168\\.|172\\.(1[6-9]|2[0-9]|3[01])\\.|169\\.254\\.|fe80:|f[cd][0-9a-f]{2}:)")
 
+    /**
+     * True when a different website's page sent this request. A browser on the local network needs no password, so any page open in
+     * it could have changed the settings or installed an extension behind its owner's back.
+     */
+    private fun ApplicationCall.fromAnotherSite(): Boolean {
+        if (request.headers["Sec-Fetch-Site"]?.lowercase() in setOf("cross-site")) return true
+        val origin = request.headers[HttpHeaders.Origin] ?: return false
+        val from = origin.substringAfter("://", "").lowercase()
+        val here = listOfNotNull(request.headers[HttpHeaders.Host], request.headers["X-Forwarded-Host"]?.substringBefore(',')?.trim()).map { it.lowercase() }
+        return from.isEmpty() || here.none { it.substringBefore(':') == from.substringBefore(':') }
+    }
+
     /** Local machine or local network, or a browser already logged in to the website version: saves without a password. */
     private fun ApplicationCall.isOwner(): Boolean {
         // A tunnel request arrives from cloudflared on this device, but carries the visitor's address.
-        if (request.headers["CF-Connecting-IP"] == null) {
-            val host = request.local.remoteHost
+        // (any other forwarding service on this device names the visitor in X-Forwarded-For)
+        val forwardedFor = request.headers["X-Forwarded-For"]?.substringBefore(',')?.trim()
+        if (request.headers["CF-Connecting-IP"] == null && (forwardedFor.isNullOrEmpty() || PRIVATE_IP.containsMatchIn(forwardedFor) || forwardedFor.startsWith("127."))) {
+            val host = request.local.remoteAddress
             if (host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1") return true
             if (PRIVATE_IP.containsMatchIn(host)) return true
         }

@@ -67,6 +67,8 @@ object DecryptHandler {
 
             var decodedSegmentUrl = HttpClientManager.urlParam(segmentUrl)
             var decodedInitUrl = initUrl?.let { HttpClientManager.urlParam(it) }
+            if (listOfNotNull(decodedSegmentUrl, decodedInitUrl, mpdUrl).any { !com.cncverse.stremiobridge.server.OutsideAccess.allows(call, it) })
+                return call.respond(HttpStatusCode.Forbidden)
 
             // Check cache first
             val segmentCacheKey = "${keyOf(decodedSegmentUrl)}_${keyId}"
@@ -183,6 +185,7 @@ object DecryptHandler {
                 ?: return call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'url' parameter"))
 
             val decodedInitUrl = HttpClientManager.urlParam(initUrl)
+            if (!com.cncverse.stremiobridge.server.OutsideAccess.allows(call, decodedInitUrl)) return call.respond(HttpStatusCode.Forbidden)
 
             // Check cleaned init cache
             val cacheKey = "cleaned_${keyOf(decodedInitUrl)}"

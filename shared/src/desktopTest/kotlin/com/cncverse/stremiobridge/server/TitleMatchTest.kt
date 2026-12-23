@@ -17,9 +17,10 @@ class TitleMatchTest {
     @Test
     fun queriesWithoutBreakingPunctuation() {
         assertEquals("Fast and Furious Hobbs Show", TitleMatch.cleanQuery("Fast & Furious: Hobbs's Show?"))
-        val v = TitleMatch.queryVariants("Spider-Man: No Way Home", 2021, listOf("スパイダーマン"))
-        assertEquals("Spider-Man No Way Home", v.first())
-        assertTrue(v.none { it.contains("スパイダーマン") })
+        // fewer words find more: "Spiderman No Way Home" and "Spider-Man: No Way Home" both have these
+        assertTrue("no way home" in TitleCompare.queries("Spider-Man: No Way Home"))
+        assertTrue("godfather" in TitleCompare.queries("The Godfather Part II"))
+        assertEquals("sonic 3", TitleCompare.queries("Sonic the Hedgehog 3").last())
     }
 
     @Test

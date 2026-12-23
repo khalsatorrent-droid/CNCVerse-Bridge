@@ -42,6 +42,7 @@ private suspend fun handleMpdProxy(call: ApplicationCall, converter: MpdConverte
         // the signature and causing an immediate HTTP 403 from the CDN.
         val (decodedUrl, pipeHeaders) = splitPipeHeaders(HttpClientManager.urlParam(destinationUrl))
         mpdUrl = decodedUrl
+        if (!com.cncverse.stremiobridge.server.OutsideAccess.allows(call, decodedUrl)) return call.respond(HttpStatusCode.Forbidden)
         val repId = call.request.queryParameters["rep_id"]
         val clearKey = call.request.queryParameters["clearkey"]
             ?: buildClearKey(call.request.queryParameters["key_id"], call.request.queryParameters["key"])
@@ -53,8 +54,11 @@ private suspend fun handleMpdProxy(call: ApplicationCall, converter: MpdConverte
 
         // Live manifests refresh every few seconds for every viewer — fetch once, share the result
         val mpdContent = SegmentCache.getMpd(decodedUrl) ?: SegmentCache.singleFlight("mpd:" + decodedUrl) {
-            SegmentCache.getMpd(decodedUrl) ?: HttpClientManager.getString(url = decodedUrl, headers = customHeaders, proxyUrl = null)
-                .also { SegmentCache.putMpd(decodedUrl, it) }
+            SegmentCache.getMpd(decodedUrl) ?: run {
+                val from = arrayOfNulls<String>(1)
+                HttpClientManager.getString(url = decodedUrl, headers = customHeaders, proxyUrl = null, finalUrl = from)
+                    .also { SegmentCache.noteMpdSource(decodedUrl, from[0]); SegmentCache.putMpd(decodedUrl, it) }
+            }
         }
 
         var proxyBase = ServerState.streamBaseUrl ?: ("http://${call.request.host()}:" + (ServerState.serverPort))
@@ -69,10 +73,13 @@ private suspend fun handleMpdProxy(call: ApplicationCall, converter: MpdConverte
         }
 
         val hlsContent = if (repId != null) {
-            converter.convertMediaPlaylist(mpdContent, repId, proxyBase, decodedUrl, headerParams, clearKey)
+            converter.convertMediaPlaylist(mpdContent, repId, proxyBase, decodedUrl, headerParams, clearKey, SegmentCache.mpdSource(decodedUrl))
         } else {
             converter.convertMasterPlaylist(mpdContent, proxyBase, decodedUrl, headerParams, clearKey)
         }
+
+        // the player only shows "cannot play": the reason goes to the log
+        Regex("# Error: (.*)").find(hlsContent)?.let { ServerState.warn("MPD_PROXY_ERR: ${it.groupValues[1]} | url=${decodedUrl.take(120)}") }
 
         if (call.request.httpMethod == HttpMethod.Head) {
             val contentBytes = hlsContent.toByteArray(Charsets.UTF_8)
@@ -132,6 +139,7 @@ private suspend fun handleSubtitleProxy(call: ApplicationCall) {
             ?: return call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'url' parameter"))
             
         val decodedUrl = HttpClientManager.urlParam(destinationUrl)
+        if (!com.cncverse.stremiobridge.server.OutsideAccess.allows(call, decodedUrl)) return call.respond(HttpStatusCode.Forbidden)
         val queryParams = call.request.queryParameters.entries().associate { it.key to it.value.firstOrNull().orEmpty() }
         val customHeaders = HttpClientManager.extractHeadersFromParams(queryParams)
 
@@ -143,7 +151,9 @@ private suspend fun handleSubtitleProxy(call: ApplicationCall) {
         }
 
         val content = withContext(Dispatchers.IO) {
-            HttpClientManager.getString(url = decodedUrl, headers = customHeaders, proxyUrl = null)
+            // read as bytes: files in an older encoding (not UTF-8) lost their accents and non-English letters here for good,
+            // and packed ones (.gz, .zip) came out as noise
+            com.cncverse.stremiobridge.server.SubtitleTools.textOf(HttpClientManager.getBytes(url = decodedUrl, headers = customHeaders, proxyUrl = null))
         }
 
         call.response.headers.append(HttpHeaders.AccessControlAllowOrigin, "*")
@@ -152,6 +162,7 @@ private suspend fun handleSubtitleProxy(call: ApplicationCall) {
         val contentType = when {
             decodedUrl.contains(".vtt", ignoreCase = true) -> ContentType.parse("text/vtt")
             decodedUrl.contains(".srt", ignoreCase = true) -> ContentType.parse("application/x-subrip")
+            decodedUrl.contains(".ass", ignoreCase = true) || decodedUrl.contains(".ssa", ignoreCase = true) -> ContentType.parse("text/x-ssa")
             else -> ContentType.Text.Plain
         }
         call.respondText(content, contentType)

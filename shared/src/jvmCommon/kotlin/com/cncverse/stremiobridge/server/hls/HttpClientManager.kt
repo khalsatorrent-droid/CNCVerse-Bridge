@@ -87,7 +87,9 @@ object HttpClientManager {
     suspend fun getString(
         url: String,
         headers: Map<String, String> = emptyMap(),
-        proxyUrl: String? = null
+        proxyUrl: String? = null,
+        /** [0] gets the address the answer came from (after redirects). */
+        finalUrl: Array<String?>? = null,
     ): String {
         val request = buildRequest(url, headers)
 
@@ -98,6 +100,7 @@ object HttpClientManager {
             val body = response.body ?: throw Exception("Empty response body")
             // text only (manifests, subtitles): a video file behind such a link must not be read into memory
             if (body.contentLength() > 32L * 1024 * 1024) throw Exception("Response too big for text (${body.contentLength() / 1_048_576} MB)")
+            finalUrl?.set(0, response.request.url.toString())
             body.string()
         }
     }
@@ -254,18 +257,20 @@ object HttpClientManager {
         val requestBuilder = Request.Builder().url(sanitizeUrl(url))
 
         // Headers standard
-        val headers = mutableMapOf(
-            "User-Agent" to DEFAULT_USER_AGENT,
-            "Accept" to "*/*",
-            "Accept-Language" to "en-US,en;q=0.9"
+        // (names compared without regard to case: "User-agent" from an extension was sent next to the default "User-Agent", and a
+        // request with two of them is what some hosts refuse)
+        val headers = java.util.TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER).apply {
+            put("User-Agent", DEFAULT_USER_AGENT)
+            put("Accept", "*/*")
+            put("Accept-Language", "en-US,en;q=0.9")
             // NON impostiamo Accept-Encoding manualmente per lasciare che OkHttp
             // gestisca automaticamente la decompressione gzip/deflate/br
-        )
+        }
 
         // Aggiungi headers di default basati sul dominio (se non già presenti nei custom)
         val domainHeaders = getDomainSpecificHeaders(url)
         domainHeaders.forEach { (key, value) ->
-            if (!customHeaders.containsKey(key)) {
+            if (customHeaders.keys.none { it.equals(key, ignoreCase = true) }) {
                 headers[key] = value
             }
         }
@@ -281,7 +286,7 @@ object HttpClientManager {
             }
             // Routing hint only — never sent upstream
             if (key.equals(PLUGIN_HEADER, ignoreCase = true)) return@forEach
-            requestBuilder.addHeader(key, value)
+            runCatching { requestBuilder.header(key, value) } // (a value HTTP does not allow must not fail the whole request)
         }
 
         // Imposta metodo e body

@@ -791,10 +791,13 @@ object StremioServer {
             if (reqPort > 0 && ServerState.ownPorts.size < 16) ServerState.ownPorts.add(reqPort)
             
             if (call.request.httpMethod == HttpMethod.Options) {
+                call.response.header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
+                if (call.request.headers["Access-Control-Request-Private-Network"] == "true") call.response.header("Access-Control-Allow-Private-Network", "true")
                 call.respond(HttpStatusCode.OK)
-                return@intercept // End pipeline for OPTIONS
+                finish() // (going on to the routes answered some of them a second time)
             }
         }
+        headersOnlyForHead()
     }
 
     private fun Application.setupRoutes() {
@@ -845,6 +848,7 @@ object StremioServer {
                 val u = call.request.queryParameters["u"]
                 val ms = call.request.queryParameters["ms"]?.toIntOrNull()?.coerceIn(-60_000, 60_000) ?: 0
                 if (u.isNullOrBlank() || !u.startsWith("http", true)) return@get call.respond(HttpStatusCode.BadRequest)
+                if (!OutsideAccess.allows(call, u)) return@get call.respond(HttpStatusCode.Forbidden)
                 val text = withContext(Dispatchers.IO) { SubtitleTools.fetchShifted(u, ms) }
                 // could not be read here: the player gets the original file instead of nothing
                 if (text == null) call.respondRedirect(u)
@@ -865,6 +869,9 @@ object StremioServer {
             get("/media/{id}/file/{name}") { MediaServer.serveFile(call, call.parameters["id"].orEmpty(), call.parameters["name"].orEmpty()) }
             head("/media/{id}/file/{name}") { MediaServer.serveFile(call, call.parameters["id"].orEmpty(), call.parameters["name"].orEmpty()) }
             get("/media/{id}/pl/{tok}") { MediaServer.servePlaylist(call, call.parameters["id"].orEmpty(), call.parameters["tok"].orEmpty()) }
+            // players that check a link with HEAD first got "405" for a playlist
+            head("/media/{id}/pl/{tok}") { call.respond(PLAYLIST_HEAD) }
+            head("/relay/{id}/pl/{tok}") { call.respond(PLAYLIST_HEAD) }
             get("/media/{id}/seg/{tok}") { MediaServer.serveSegment(call, call.parameters["id"].orEmpty(), call.parameters["tok"].orEmpty()) }
 
             // the watchdog's "are you there?" (answered without any work)
@@ -882,6 +889,7 @@ object StremioServer {
             // /u/{id}/… are the links of the extra profiles (Settings > Profiles); an id that is not a profile
             // serves the main add-on (older installs made with such links keep working).
             get("/manifest.json") { ServerState.info("[Request] manifest"); call.respond(buildManifest()) }
+            head("/manifest.json") { call.respond(JSON_HEAD) }
             get("/u/{profileId}/manifest.json") { call.asProfile { call.respond(buildManifest()) } }
 
             // ── Music add-on: Eclipse's add-on protocol, only the music extensions ──
@@ -905,8 +913,16 @@ object StremioServer {
 
             get("/subtitles/{type}/{id}.json") { call.asProfile { call.respondSubtitles() } }
             get("/u/{profileId}/subtitles/{type}/{id}.json") { call.asProfile { call.respondSubtitles() } }
+            // Stremio adds what it knows about the file ("/subtitles/movie/tt1/videoSize=123&filename=x.mkv.json"): that was a 404
+            get("/subtitles/{type}/{id}/{extra...}") { call.asProfile { call.respondSubtitles() } }
+            get("/u/{profileId}/subtitles/{type}/{id}/{extra...}") { call.asProfile { call.respondSubtitles() } }
         }
     }
+
+    private val PLAYLIST_HEAD = object : io.ktor.http.content.OutgoingContent.NoContent() {
+        override val contentType = ContentType.parse("application/vnd.apple.mpegurl")
+    }
+    private val JSON_HEAD = object : io.ktor.http.content.OutgoingContent.NoContent() { override val contentType = ContentType.Application.Json }
 
     /** Runs [block] as the profile named in the link (/u/{profileId}/…), or as the main profile. */
     private suspend fun ApplicationCall.asProfile(block: suspend () -> Unit) {
@@ -954,16 +970,14 @@ object StremioServer {
 
             val metas = withContext(pluginDispatcher) { buildCatalog(type, id, search, skip, null) }
             respondCatalogJson(metas, cacheable = search.isNullOrBlank())
-        } else if (pathSegments.size == 3) {
+        } else {
             val id = pathSegments[1]
-            val extraWithExt = pathSegments[2]
-            if (!extraWithExt.endsWith(".json")) {
+            if (!pathSegments.last().endsWith(".json")) {
                 respond(HttpStatusCode.NotFound)
                 return
             }
 
-            val extraStr = extraWithExt.removeSuffix(".json")
-            val parsedExtra = io.ktor.http.parseQueryString(extraStr)
+            val parsedExtra = CatalogExtras.parse(CatalogExtras.rawOf(request.uri).orEmpty())
 
             val search = parsedExtra["search"] ?: request.queryParameters["search"]
             val skip = (parsedExtra["skip"] ?: request.queryParameters["skip"])?.toIntOrNull() ?: 0
@@ -971,8 +985,6 @@ object StremioServer {
 
             val metas = withContext(pluginDispatcher) { buildCatalog(type, id, search, skip, genre) }
             respondCatalogJson(metas, cacheable = search.isNullOrBlank())
-        } else {
-            respond(HttpStatusCode.BadRequest)
         }
     }
 
@@ -994,7 +1006,7 @@ object StremioServer {
 
     private suspend fun ApplicationCall.respondCatalogJson(metas: List<StremioMeta>, cacheable: Boolean) {
         if (!cacheable || metas.size < ENCODE_CACHE_MIN_ITEMS) {
-            respond(StremioCatalogResponse(metas.map { it.copy(type = CatalogTypeName.outward(it.type)) }))
+            respond(StremioCatalogResponse(metas.map { sanitizeMeta(it.copy(type = CatalogTypeName.outward(it.type))) }))
             return
         }
         val key = System.identityHashCode(metas)
@@ -1006,7 +1018,7 @@ object StremioServer {
                 val out = java.io.ByteArrayOutputStream(256 * 1024)
                 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
                 java.util.zip.GZIPOutputStream(out, 64 * 1024).use { gz ->
-                    serverJson.encodeToStream(StremioCatalogResponse.serializer(), StremioCatalogResponse(metas.map { it.copy(type = CatalogTypeName.outward(it.type)) }), gz)
+                    serverJson.encodeToStream(StremioCatalogResponse.serializer(), StremioCatalogResponse(metas.map { sanitizeMeta(it.copy(type = CatalogTypeName.outward(it.type))) }), gz)
                 }
                 EncodedCatalog(metas, out.toByteArray())
             }.also {
@@ -1033,7 +1045,7 @@ object StremioServer {
 
         val meta = withContext(pluginDispatcher) { buildMeta(type, id) }
         if (meta != null) {
-            respond(StremioMetaResponse(meta.copy(type = CatalogTypeName.outward(meta.type))))
+            respond(StremioMetaResponse(sanitizeMeta(meta.copy(type = CatalogTypeName.outward(meta.type)))))
         } else {
             respond(HttpStatusCode.NotFound)
         }
@@ -1061,7 +1073,13 @@ object StremioServer {
         // resolution stays the first key: the preferred languages only come first among links of the same resolution
         // (sorting by language first split the list into blocks - English, then Hindi-only, then unknown - each 4K..720p again)
         val heights = kept.map { resolutionHeight(it) ?: 0 }
-        return kept.indices.sortedWith(compareBy({ -heights[it] }, { ranks[it] }, { it })).map { kept[it] }
+        // (sorted "by extension": the languages come first inside each extension's own links)
+        val block = if (p.groupBy == "provider") {
+            val seen = LinkedHashMap<String, Int>()
+            kept.map { s -> seen.getOrPut((s.info?.providerName ?: s.info?.addonName ?: s.name).orEmpty()) { seen.size } }
+        } else List(kept.size) { 0 }
+        val order = kept.indices.sortedWith(compareBy({ block[it] }, { -heights[it] }, { ranks[it] }, { it }))
+        return withinDevice(order.map { kept[it] to heights[it].takeIf { h -> h > 0 } }, p).map { it.first }
     }
 
     /**
@@ -1083,8 +1101,14 @@ object StremioServer {
                 if (wanted.isEmpty()) 0 else wanted.indexOfFirst { w -> l.any { it.equals(w, ignoreCase = true) } }.let { if (it < 0) wanted.size else it },
             )
         }
-        return keys.sortedWith(compareByDescending<K> { it.h }.thenBy { it.hard }.thenBy { it.kind }.thenBy { it.lang }.thenBy { it.i })
-            .map { list[it.i] }
+        val block = if (p.groupBy == "provider") {
+            val seen = LinkedHashMap<String, Int>()
+            list.map { s -> seen.getOrPut((s.info?.providerName ?: s.info?.addonName ?: s.name).orEmpty()) { seen.size } }
+        } else List(list.size) { 0 }
+        return withinDevice(
+            keys.sortedWith(compareBy<K> { block[it.i] }.thenByDescending { it.h }.thenBy { it.hard }.thenBy { it.kind }.thenBy { it.lang }.thenBy { it.i })
+                .map { list[it.i] to it.h.takeIf { h -> h > 0 } }, p,
+        ).map { it.first }
     }
 
     private suspend fun ApplicationCall.respondStreams() {
@@ -1094,8 +1118,8 @@ object StremioServer {
         // the address this player reached us on: its own links must point back at it
         val base = mediaBaseForRequest()
         if (streamRequestStart.size > 2_000) streamRequestStart.clear()
-        streamRequestStart["$type:$id"] = requestStart
-        ServerState.info("[Request] streams for $type/$id from ${request.local.remoteHost.let { request.headers["X-Forwarded-For"] ?: it }}")
+        streamRequestStart[liveKey(type, id)] = requestStart
+        ServerState.info("[Request] streams for $type/$id from ${request.local.remoteAddress.let { request.headers["X-Forwarded-For"] ?: it }}")
 
         // The player is not kept waiting for ever: after RESPONSE_CAP_MS an empty list goes out (late results
         // are in the cache for the next try)
@@ -1105,11 +1129,18 @@ object StremioServer {
         var recorded = false
         try {
         val search = streamSearchScope.async(pluginDispatcher + Profiles.element()) { buildStreams(type, id) }
-        val built = withTimeoutOrNull(RESPONSE_CAP_MS) { search.await() }
+        val built = withTimeoutOrNull(RESPONSE_CAP_MS) {
+            try { search.await() } catch (e: Throwable) {
+                // our own request ended: passed on. A search that failed is answered with what it had found, not with an error page
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                ServerState.warn("[Request] $type/$id: the search ended early (${e.javaClass.simpleName}: ${e.message?.take(120)})")
+                null
+            }
+        }
             // The request has to be answered now: hand out the links found so far. The search keeps
             // running in its own scope and fills the cache, so the next request shows the rest.
-            ?: searchPartial["$type:$id"]?.toList()?.takeIf { it.isNotEmpty() }
-        if (built == null) ServerState.warn("[Request] $type/$id: search still running after ${RESPONSE_CAP_MS / 1000}s - answering now, results will be in the cache for the next try")
+            ?: searchPartial[liveKey(type, id)]?.toList()?.takeIf { it.isNotEmpty() }
+        if (built == null && search.isActive) ServerState.warn("[Request] $type/$id: search still running after ${RESPONSE_CAP_MS / 1000}s - answering now, results will be in the cache for the next try")
         // Every request prepares its own list from the links this search found: the probes, checks, sorting and formatting run
         // again. Reusing the list prepared last time ("instant reload") was taken out - it kept answering with an older list,
         // and links an extension serves through its own local proxy were the ones that went missing that way.
@@ -1164,17 +1195,17 @@ object StremioServer {
      * they had expired do not come back this way.
      */
     private fun lateLinks(type: String, id: String, listed: List<StremioStream>, since: Long): List<StremioStream> {
-        val st = searchStatus["$type:$id"] ?: return emptyList()
+        val st = searchStatus[liveKey(type, id)] ?: return emptyList()
         if (!st.lateJoin || st.profileId != Profiles.current.get()?.id) return emptyList()
         if (st.finished && st.finishedAt < since) return emptyList()
         val expired = com.cncverse.stremiobridge.cache.StreamCacheManager.droppedFor("stream:generic:k2:$type:$id:").map { it.first }
-        return AnswerTiming.newSince(listed + expired, searchPartial["$type:$id"]?.toList().orEmpty()).filter { !SeekProbe.isArchiveUrl(it.url) }
+        return AnswerTiming.newSince(listed + expired, searchPartial[liveKey(type, id)]?.toList().orEmpty()).filter { !SeekProbe.isArchiveUrl(it.url) }
     }
 
     /** A request that ended without an answer: what the extensions had found so far is kept in History. */
     private fun recordUnanswered(type: String, id: String, requestStart: Long) {
         runCatching {
-            val partial = searchPartial["$type:$id"]?.toList().orEmpty()
+            val partial = searchPartial[liveKey(type, id)]?.toList().orEmpty()
             val parts = id.split(':')
             val ep = if ((type == "series" || type == "anime") && parts.size >= 3) {
                 if (parts[0] == "kitsu" || parts[0] == "mal" || parts[0] == "anilist" || parts[0] == "anidb") "E${parts.last()}"
@@ -1300,9 +1331,21 @@ object StremioServer {
         }
         trace.start((built ?: emptyList()) + lost.map { it.first })
         lost.groupBy({ it.second }, { it.first }).forEach { (why, links) -> trace.step(why, links, emptyList()) }
+        // An entry without a usable address (an extension's empty or half-made link) is nothing a player can open: some show
+        // an error for it, some give up on the whole list. The others get their address in the form players expect.
+        val usable = (built ?: emptyList()).map { st ->
+            val (u, h) = LinkUrl.withPipedHeaders(st.url) ?: return@map st
+            val hints = st.behaviorHints ?: com.cncverse.stremiobridge.model.StreamBehaviorHints()
+            st.copy(url = u, behaviorHints = hints.copy(notWebReady = true, proxyHeaders = com.cncverse.stremiobridge.model.ProxyHeaders(hints.proxyHeaders?.request.orEmpty() + h)))
+        }.mapNotNull { st ->
+            if (st.url == null) st.takeIf { it.infoHash != null || it.ytId != null || it.externalUrl != null }
+            else LinkUrl.playable(st.url)?.let { u -> if (u == st.url) st else st.copy(url = u) }
+                ?: st.takeIf { it.infoHash != null || it.ytId != null || it.externalUrl != null }?.copy(url = null)
+        }
+        trace.step("Link without a usable address", built ?: emptyList(), usable)
         // Archive downloads (".zip" season packs) can never play in any player
-        val streams = (built ?: emptyList()).filter { !SeekProbe.isArchiveUrl(it.url) }
-        trace.step("Archive file (.zip), cannot be played", built ?: emptyList(), streams)
+        val streams = usable.filter { !SeekProbe.isArchiveUrl(it.url) }
+        trace.step("Archive file (.zip), cannot be played", usable, streams)
         // Filters and ordering from the app's stream settings
         val p = streamPrefs
         // Adaptive HLS links report no quality: read their playlist for the real resolution
@@ -1455,7 +1498,7 @@ object StremioServer {
     suspend fun webExtSearchJson(ext: String, q: String): String {
         val api = webExtApi(ext) ?: return "[]"
         val res = extGate.withPermit {
-            withTimeoutOrNull(20_000L) { withContext(pluginDispatcher) { runCatching { api.search(q) }.getOrDefault(emptyList()) } }
+            extensionWithin(20_000L) { runCatching { api.search(q) }.getOrDefault(emptyList()) }
         } ?: emptyList()
         return kotlinx.serialization.json.buildJsonArray {
             res.take(60).forEach { r ->
@@ -1471,7 +1514,7 @@ object StremioServer {
     suspend fun webExtTitleJson(ext: String, url: String): String? {
         val api = webExtApi(ext) ?: return null
         val info = extGate.withPermit {
-            withTimeoutOrNull(25_000L) { withContext(pluginDispatcher) { runCatching { api.load(url) }.getOrNull() } }
+            extensionWithin(25_000L) { runCatching { api.load(url) }.getOrNull() }
         } ?: return null
         return kotlinx.serialization.json.buildJsonObject {
             put("title", info.name); put("poster", info.posterUrl ?: info.backgroundUrl ?: "")
@@ -1494,7 +1537,7 @@ object StremioServer {
     suspend fun webExtLinksJson(ext: String, data: String): String {
         val api = webExtApi(ext) ?: return serverJson.encodeToJsonElement(StremioStreamResponse(emptyList())).toString()
         val built = extGate.withPermit {
-            withTimeoutOrNull(40_000L) { withContext(pluginDispatcher) { runCatching { api.loadLinks(data) }.getOrDefault(emptyList()) } }
+            extensionWithin(40_000L) { runCatching { api.loadLinksAll(data) }.getOrDefault(emptyList()) }
         } ?: emptyList()
         val prep = prepareStreams("movie", "cncx:" + ext, built, System.currentTimeMillis(), fast = true, forWeb = true)
         val base = serverJson.encodeToJsonElement(StremioStreamResponse(prep.safeOut)).jsonObject
@@ -1566,7 +1609,7 @@ object StremioServer {
      * answered at once; asking again returns the growing list and how many sources have answered, until the search is finished.
      */
     suspend fun webStreamsJson(type: String, id: String, start: Boolean): String {
-        val key = "$type:$id"
+        val key = liveKey(type, id)
         if (start) {
             searchStatus.remove(key); searchPartial.remove(key)
             streamRequestStart[key] = System.currentTimeMillis()
@@ -1625,7 +1668,8 @@ object StremioServer {
     fun needsHeaders(s: StremioStream): Boolean =
         s.behaviorHints?.proxyHeaders?.request.orEmpty().any { (k, v) -> v.isNotBlank() && k.lowercase() !in HARMLESS_HEADERS }
 
-    private val prefetchedNext = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Next episodes prepared, with the time: again after an hour (the saved list is gone by then, and it was never prepared a second time). */
+    private val prefetchedNext = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** The id of the episode after [id] ("tt1:1:5" -> "tt1:1:6", "kitsu:7:12" -> "kitsu:7:13"), or null for movies / unknown shapes. */
     private fun nextEpisodeId(type: String, id: String): String? {
@@ -1641,13 +1685,15 @@ object StremioServer {
     private fun prefetchNextEpisode(type: String, id: String) {
         val next = nextEpisodeId(type, id) ?: return
         if (prefetchedNext.size > 500) prefetchedNext.clear()
-        if (!prefetchedNext.add(next)) return
-        streamSearchScope.launch {
+        val nowMs = System.currentTimeMillis()
+        val doneAt = prefetchedNext.put(liveKey(type, next), nowMs)
+        if (doneAt != null && nowMs - doneAt < 60 * 60_000L) { prefetchedNext[liveKey(type, next)] = doneAt; return }
+        streamSearchScope.launch(Profiles.element()) {
             // Only once the current episode's search is completely done (the extensions keep adding links in the
             // background after the first answer): the two never run at the same time. At most 4 minutes of waiting.
             delay(1_500)
             var waited = 0L
-            while (waited < 240_000L && searchStatus["$type:$id"]?.finished == false) { delay(2_000); waited += 2_000 }
+            while (waited < 240_000L && searchStatus[liveKey(type, id)]?.finished == false) { delay(2_000); waited += 2_000 }
             // After a season's last episode there is no "next": searching every extension for an episode that does not exist
             // is load on the sites for nothing. (Only when the episode count is known; otherwise it is searched as before.)
             val beyond = runCatching {
@@ -1671,6 +1717,7 @@ object StremioServer {
         val who = call.request.headers[HttpHeaders.UserAgent].orEmpty().take(60)
         val what = "${if (srt) "SRT" else "SSA"} ${call.parameters["name"]} (${call.request.httpMethod.value}, $who)"
         if (u.isNullOrBlank() || !u.startsWith("http", true)) return call.respond(HttpStatusCode.BadRequest)
+        if (!OutsideAccess.allows(call, u)) return call.respond(HttpStatusCode.Forbidden)
         val text = withContext(Dispatchers.IO) { SubtitleTools.fetchStyled(u, ms, srt) }
         if (text == null) {
             ServerState.warn("[Subtitle] $what could not be made (source unreachable or expired): ${u.take(120)}")
@@ -1771,6 +1818,16 @@ object StremioServer {
         return sb.toString()
     }
 
+    /** Like [sanitizeStream]: one title with a cut-off emoji failed the whole catalog it was in ("500"). */
+    fun sanitizeMeta(m: StremioMeta): StremioMeta = m.copy(
+        id = cleanText(m.id) ?: "", name = cleanText(m.name) ?: "", poster = cleanText(m.poster), background = cleanText(m.background),
+        logo = cleanText(m.logo), description = cleanText(m.description), releaseInfo = cleanText(m.releaseInfo),
+        genres = m.genres?.map { cleanText(it) ?: "" }, cast = m.cast?.map { cleanText(it) ?: "" },
+        appExtras = m.appExtras?.let { x -> x.copy(cast = x.cast?.map { it.copy(name = cleanText(it.name) ?: "", character = cleanText(it.character), photo = cleanText(it.photo)) }) },
+        videos = m.videos?.map { it.copy(id = cleanText(it.id) ?: "", title = cleanText(it.title) ?: "", thumbnail = cleanText(it.thumbnail), overview = cleanText(it.overview)) },
+        behaviorHints = m.behaviorHints?.copy(defaultVideoId = cleanText(m.behaviorHints.defaultVideoId)),
+    )
+
     fun sanitizeStream(s: StremioStream): StremioStream = s.copy(
         name = cleanText(s.name), title = cleanText(s.title), url = cleanText(s.url),
         externalUrl = cleanText(s.externalUrl),
@@ -1795,7 +1852,7 @@ object StremioServer {
     private val lastRefresh = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private fun refreshStream(type: String, id: String, listed: List<StremioStream>, shown: Int, since: Long, base: String = mediaBase()): StremioStream {
-        val st = searchStatus["$type:$id"]
+        val st = searchStatus[liveKey(type, id)]
         val perSource = st?.counts?.entries?.filter { it.value > 0 }?.sortedByDescending { it.value }
         // "found" is what this list was made from. It was the live count of the search, taken after the checks: "289 found, 22 shown"
         // looked as if 267 links had been thrown away, when they had only arrived after the list was made.
@@ -1840,8 +1897,10 @@ object StremioServer {
             loadedApis.sumOf { api -> cache.invalidatePrefix("stream:provider:${api.internalName}:$type:$id") } +
             (StremioIds.decode(id)?.let { (pluginKey, dataUrl) -> cache.invalidatePrefix("stream:direct:$pluginKey:$dataUrl") } ?: 0)
         // ...and the bigger list kept from an earlier search would be put straight back
-        lastGood.remove("k2:$type:$id")
-        searchStatus.remove(key); searchPartial.remove(key); webSearches.remove(key)
+        lastGood.keys.removeIf { it == "k2:$type:$id" || it.startsWith("k2:$type:$id@") }
+        // (of every profile: their saved lists went too)
+        for (m in listOf(searchStatus, searchPartial, webSearches)) m.keys.removeIf { it == key || it.startsWith("$key@") }
+        latestSearch.keys.removeIf { it.startsWith("stream:generic:k2:$type:$id:") }
         SearchLoadCache.clear()
         ServerState.info("[Request] refresh $type/$id: $removed saved list(s) removed, searching again")
         streamSearchScope.launch(pluginDispatcher) { runCatching { buildStreams(type, id) } }
@@ -1891,7 +1950,7 @@ object StremioServer {
         val streams = withContext(pluginDispatcher) { buildStreams(type, id) }
         val subtitles = SubtitleTools.process(streams.flatMap { it.subtitles ?: emptyList() }.distinctBy { it.id }, streamPrefs, mediaBaseForRequest(), isAnime(type, id))
 
-        respond(StremioSubtitleResponse(subtitles))
+        respond(StremioSubtitleResponse(subtitles.map { it.copy(id = cleanText(it.id) ?: "", lang = cleanText(it.lang) ?: "", url = cleanText(it.url) ?: "") }))
     }
 
     /**
@@ -2345,7 +2404,10 @@ object StremioServer {
             logo        = "https://raw.githubusercontent.com/NivinCNC/CNCVerse-Bridge/refs/heads/main/logo.png",
             types       = types.map { CatalogTypeName.outward(it) }.distinct(),
             resources   = if (hasCatalogs) listOf("catalog", "meta", "stream", "subtitles") else listOf("meta", "stream", "subtitles"),
-            catalogs    = catalogs.map { if (it.type == CatalogTypeName.DEFAULT) it.copy(type = CatalogTypeName.outward(it.type)) else it },
+            catalogs    = catalogs.map { d ->
+                (if (d.type == CatalogTypeName.DEFAULT) d.copy(type = CatalogTypeName.outward(d.type)) else d)
+                    .copy(name = cleanText(d.name) ?: "", extra = d.extra.map { x -> x.copy(options = x.options?.map { cleanText(it) ?: "" }) })
+            },
             behaviorHints = BehaviorHints(configurable = true),
         )
     }
@@ -2388,24 +2450,55 @@ object StremioServer {
             if (!search.isNullOrBlank()) {
                 // Cached per extension + query (shared with the stream lookup's searches)
                 val results = SearchLoadCache.getSearch(api.internalName, search)
-                    ?: api.search(search).also { SearchLoadCache.putSearch(api.internalName, search, it) }
+                    ?: extensionWithin(CATALOG_TIMEOUT_MS) { api.search(search).also { SearchLoadCache.putSearch(api.internalName, search, it) } }
+                    ?: run { ServerState.warn("Catalog search: ${api.name} did not answer within ${CATALOG_TIMEOUT_MS / 1000} s"); emptyList() }
                 val filtered = if (api.supportedTypes.size > 1) {
                     results.filter { r -> cs3TvTypeToStremio(r.type) == type }
                         .ifEmpty { results }
                 } else results
-                filtered.map { it.toStremiMeta(nameSlug(api.name), type) }.also { rememberTitles(it) }
+                // a search has one page: asked for the rest of it, the player got the same results over and over
+                filtered.drop(skip).map { it.toStremiMeta(nameSlug(api.name), type) }.also { rememberTitles(it, api) }
             } else {
-                val results = api.getMainPage(page = (skip / 20) + 1, type = type, sectionName = sectionName)
+                val page = catalogPageFor("$type:$id:$genre", skip)
+                val results = extensionWithin(CATALOG_TIMEOUT_MS) { api.getMainPage(page = page, type = type, sectionName = sectionName) }
+                    ?: run { ServerState.warn("Catalog: ${api.name} did not answer within ${CATALOG_TIMEOUT_MS / 1000} s"); emptyList() }
+                noteCatalogPage("$type:$id:$genre", skip, page, results.size)
                 val filtered = if (api.supportedTypes.size > 1) {
                     results.filter { r -> cs3TvTypeToStremio(r.type) == type }
                         .ifEmpty { results }
                 } else results
-                filtered.map { it.toStremiMeta(nameSlug(api.name), type) }.also { rememberTitles(it) }
+                filtered.map { it.toStremiMeta(nameSlug(api.name), type) }.also { rememberTitles(it, api) }
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Throwable) {
             ServerState.warn("Catalog error for ${api.name}: ${e.message}")
             emptyList()
         }
+    }
+
+    /** An extension's catalog page or search is waited for this long (players give up after about as much). */
+    private const val CATALOG_TIMEOUT_MS = 25_000L
+
+    /** Catalog -> how many items its first page had, and "catalog|skip" -> the page that starts there. */
+    private val catalogPageSize = ConcurrentHashMap<String, Int>()
+    private val catalogPageAt = ConcurrentHashMap<String, Int>()
+
+    /**
+     * The page of an extension that starts at [skip]. Players ask by the number of items they have, extensions count pages of
+     * whatever size their site has. With "20 to a page" for all of them, a catalog of 60 to a page went from page 1 to page 4,
+     * and one of 12 showed its first page again.
+     */
+    private fun catalogPageFor(key: String, skip: Int): Int = when {
+        skip <= 0 -> 1
+        else -> catalogPageAt["$key|$skip"] ?: (skip / (catalogPageSize[key]?.takeIf { it > 0 } ?: 20) + 1).coerceAtLeast(2)
+    }
+
+    private fun noteCatalogPage(key: String, skip: Int, page: Int, items: Int) {
+        if (items <= 0) return
+        if (catalogPageAt.size > 5_000) catalogPageAt.clear()
+        if (skip <= 0) catalogPageSize[key] = items
+        catalogPageAt["$key|${skip.coerceAtLeast(0) + items}"] = page + 1
     }
 
     /**
@@ -2419,9 +2512,17 @@ object StremioServer {
     }
     private val LEADING_SYMBOLS = Regex("^[^\\p{L}\\p{N}]+")
 
-    private fun rememberTitles(metas: List<StremioMeta>) {
+    private fun rememberTitles(metas: List<StremioMeta>, from: MainApiWrapper? = null) {
         synchronized(metaTitles) { metas.forEach { m -> if (m.name.isNotBlank()) metaTitles[m.id] = m.name } }
+        // Ids carry the extension's name only, and two repositories can have an extension of the same name: which one an item came
+        // from is noted, so its page and links are not asked from the other one
+        if (from != null && loadedApis.count { nameSlug(it.name) == nameSlug(from.name) } > 1)
+            synchronized(metaOwner) { metas.forEach { m -> metaOwner[m.id] = from.internalName } }
     }
+    private val metaOwner = object : LinkedHashMap<String, String>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean = size > 10_000
+    }
+    private fun ownerOf(id: String): String? = synchronized(metaOwner) { metaOwner[id] }
 
     /** Remembered title for [id], minus leading status emoji like "🔴 ". */
     private fun titleForId(id: String): String? =
@@ -2488,6 +2589,17 @@ object StremioServer {
     }
 
     /**
+     * [block] of an extension, waited for at most [ms] (null = not done by then). It runs detached: a blocking call inside it
+     * cannot be interrupted, and a time limit around a child waits for the child all the same - one extension that hung kept a
+     * catalog search or a detail page waiting for ever. What comes in later still reaches the caches it writes to.
+     */
+    private suspend fun <T> extensionWithin(ms: Long, block: suspend () -> T): T? {
+        val d = streamSearchScope.async(Profiles.element()) { block() }
+        return try { withTimeoutOrNull(ms) { d.await() } }
+        catch (e: kotlinx.coroutines.CancellationException) { d.cancel(); throw e } // nobody waits for it any more
+    }
+
+    /**
      * Recent TMDB answers. One search asks the same things several times over - "which TMDB id is this IMDb id" alone is asked
      * by the running-time, episode-count, alternative-titles, IMDb-id and local-title lookups, each with its own request.
      */
@@ -2500,11 +2612,21 @@ object StremioServer {
         val cleanPath = endpointPathAndQuery.trimStart('/')
         synchronized(tmdbAnswers) { tmdbAnswers[cleanPath] }
             ?.takeIf { System.currentTimeMillis() - it.first < TMDB_ANSWER_TTL_MS }?.let { return it.second }
-        return fetchTmdbJsonNow(cleanPath)?.also { j ->
-            // (a season's full episode list is big and asked once: not kept)
-            if (!cleanPath.contains("/season/")) synchronized(tmdbAnswers) { tmdbAnswers[cleanPath] = System.currentTimeMillis() to j }
+        // The extensions of one search ask the same thing at the same moment: one request for all of them (it was one per
+        // extension, on both hosts - TMDB answers slowly, or not at all, to that many)
+        val mine = tmdbScope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            try {
+                fetchTmdbJsonNow(cleanPath)?.also { j ->
+                    // (a season's full episode list is big and asked once: not kept)
+                    if (!cleanPath.contains("/season/")) synchronized(tmdbAnswers) { tmdbAnswers[cleanPath] = System.currentTimeMillis() to j }
+                }
+            } finally { tmdbRunning.remove(cleanPath) }
         }
+        val running = tmdbRunning.putIfAbsent(cleanPath, mine)
+        if (running != null) mine.cancel() else mine.start()
+        return (running ?: mine).await()
     }
+    private val tmdbRunning = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<JsonObject?>>()
 
     private suspend fun fetchTmdbJsonNow(cleanPath: String): JsonObject? {
         val delimiter = if (cleanPath.contains("?")) "&" else "?"
@@ -2590,7 +2712,8 @@ object StremioServer {
         } catch (e: Throwable) { null }
         val sec = (minutes ?: 0).coerceIn(0, 600) * 60
         if (runtimeCache.size > 5_000) runtimeCache.clear()
-        runtimeCache[key] = sec
+        // (not known mostly means that TMDB could not be reached: asked again next time)
+        if (sec > 0) runtimeCache[key] = sec
         return sec.takeIf { it > 0 }
     }
 
@@ -2688,6 +2811,26 @@ object StremioServer {
             throw e
         } catch (e: Throwable) { null }
     }
+
+    private class KitsuKey(val key: String, val info: AnimeInfo)
+
+    /** "kitsu:ID:EPISODE" and the names of that entry for an episode of an anime (by its own id, or an IMDb / TMDB one the Kitsu add-on maps); null when it is none. */
+    private suspend fun kitsuKeyOf(type: String, id: String, ext: ExternalId): KitsuKey? = try {
+        withTimeoutOrNull(8_000L) {
+            val en = ext.episode
+            if (type == "movie" || en == null) return@withTimeoutOrNull null
+            val (kid, ep) = if (ext.scheme in ExternalIds.ANIME_SCHEMES)
+                (if (ext.scheme == "kitsu") ext.key else KitsuMap.kitsuOf(ext.scheme, ext.key) ?: return@withTimeoutOrNull null) to en
+            else {
+                val tt = imdbIdOf(ext) ?: return@withTimeoutOrNull null
+                KitsuMap.fromImdb(tt, ext.season ?: return@withTimeoutOrNull null, en) ?: return@withTimeoutOrNull null
+            }
+            malPagesOf(kid)
+            val names = KitsuMap.names(kid) ?: return@withTimeoutOrNull null
+            val info = AnimeInfo(names.titles, names.year, names.episodeCount, names.subtype?.uppercase(), AnimeMatcher.seasonNumber(AnimeMatcher.normalize(names.titles.first())))
+            KitsuKey(if (ext.scheme in ExternalIds.ANIME_SCHEMES) id else "kitsu:$kid:$ep", info)
+        }
+    } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Throwable) { null }
 
     /** Request id -> running (absolute) episode number, for extensions that number a long show 1, 2, ... 1000+ (One Piece). */
     private val absoluteEpisodes = java.util.concurrent.ConcurrentHashMap<String, Int>()
@@ -2803,7 +2946,8 @@ object StremioServer {
                 .distinctBy { AnimeMatcher.normalize(it) }
                 .take(10)
             if (tmdbAltTitles.size > 2_000) tmdbAltTitles.clear()
-            tmdbAltTitles[key] = names
+            // (only a real answer is kept: TMDB out of reach for a moment meant "no other titles" until the app was restarted)
+            if (details != null) tmdbAltTitles[key] = names
             names
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -3208,13 +3352,13 @@ object StremioServer {
             loadedApis.filter { it.internalName == pluginKey })
             .distinct()
             .filter { !isGloballyDisabled(it) }
+            .let { l -> ownerOf(id)?.let { o -> l.sortedBy { if (it.internalName == o) 0 else 1 } } ?: l }
         for (api in candidates) {
             val meta = try {
                 // Opening the same detail page again used to re-scrape the site every time
                 val key = apiKey(api)
                 val info = SearchLoadCache.getLoad(key, dataUrl)?.info
-                    ?: kotlinx.coroutines.withTimeoutOrNull(META_LOAD_TIMEOUT_MS) { api.load(dataUrl) }
-                        ?.also { SearchLoadCache.putLoad(key, dataUrl, it) }
+                    ?: extensionWithin(META_LOAD_TIMEOUT_MS) { api.load(dataUrl)?.also { SearchLoadCache.putLoad(key, dataUrl, it) } }
                 // The meta keeps the id it was asked for. toStremiMeta() names a movie by its
                 // load() data (often a JSON blob of players); clients that store the returned
                 // id (Nuvio) then asked meta for that blob, which load() can't open → 404.
@@ -3255,7 +3399,16 @@ object StremioServer {
         val keyed = streams.map { it to resolutionHeight(it) }
         // Never leave a title with no links just because every link is low quality
         val visible = keyed.filter { (_, h) -> h == null || h >= min }.ifEmpty { keyed }
-        return visible.sortedByDescending { (_, h) -> h ?: 0 }.map { it.first }
+        // Sorted "by extension": that order stays. The sort by resolution below undid it, so the setting changed nothing.
+        val sorted = if (streamPrefs.groupBy == "provider") visible else visible.sortedByDescending { (_, h) -> h ?: 0 }
+        return withinDevice(sorted, streamPrefs).map { it.first }
+    }
+
+    /** "Best quality for this device": links above the limit go after all the others, each part in the order it had. */
+    private fun <T> withinDevice(list: List<Pair<T, Int?>>, p: StreamPrefs): List<Pair<T, Int?>> {
+        val max = p.maxResolution.filter { it.isDigit() }.toIntOrNull() ?: return list
+        val (fits, above) = list.partition { (_, h) -> h == null || h <= max }
+        return fits + above
     }
 
     /**
@@ -3473,6 +3626,12 @@ object StremioServer {
     }
     private val searchStatus = java.util.concurrent.ConcurrentHashMap<String, SearchStatus>()
 
+    /** The name a running search and its links are kept under: per profile (two add-on links asking for one title at the same time mixed their lists). */
+    private fun liveKey(type: String, id: String): String = "$type:$id" + (Profiles.current.get()?.let { "@" + it.id } ?: "")
+
+    /** Saved list -> the newest search that fills it: an older one (before a refresh) that is still running does not write over it. */
+    private val latestSearch = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
     /**
      * Short-lived TTL cache for [search] and [load] results used in the generic
      * TMDB stream path. Avoids redundant plugin calls for the same title when
@@ -3588,6 +3747,33 @@ object StremioServer {
         }
 
         fun clear() { searchCache.clear(); loadCache.clear() }
+
+        private val running = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<List<SearchResult>>>()
+
+        /**
+         * The results of [query] on [api]: saved ones, those of the same search already on its way, or a new search. It runs on its own,
+         * so a search started ahead of time ([ahead]) is simply picked up when its turn comes.
+         */
+        suspend fun search(api: MainApiWrapper, query: String): List<SearchResult> =
+            getSearch(api.internalName, query) ?: start(api, query, kotlin.coroutines.coroutineContext).await()
+
+        /** Starts [query] without waiting for it. */
+        suspend fun ahead(api: MainApiWrapper, query: String) {
+            if (getSearch(api.internalName, query) == null) start(api, query, kotlin.coroutines.coroutineContext)
+        }
+
+        private fun start(api: MainApiWrapper, query: String, ctx: kotlin.coroutines.CoroutineContext): kotlinx.coroutines.Deferred<List<SearchResult>> {
+            val k = searchKey(api.internalName, query)
+            running[k]?.let { return it }
+            val d = streamSearchScope.async(ctx.minusKey(kotlinx.coroutines.Job), start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                try { kotlinx.coroutines.withTimeout(PROVIDER_TIMEOUT_MS) { api.searchTimed(query) }.also { putSearch(api.internalName, query, it) } }
+                finally { running.remove(k) }
+            }
+            val other = running.putIfAbsent(k, d)
+            if (other != null) { d.cancel(); return other }
+            d.start()
+            return d
+        }
     }
 
     /** Every extension's answer, with links that arrive JSON-escaped (`https:\/\/host\/x.m3u8`, seen from Anizone) put right. */
@@ -3608,6 +3794,7 @@ object StremioServer {
                 val slug = apiKey(api)
                 slug == pluginKey || nameSlug(api.name) == pluginKey || api.internalName == pluginKey
             }.filter { !isGloballyDisabled(it) }
+                .let { l -> ownerOf(id)?.let { o -> l.filter { it.internalName == o }.ifEmpty { null } } ?: l }
 
             if (matchingApis.isEmpty()) return emptyList()
 
@@ -3736,9 +3923,13 @@ object StremioServer {
         val aggList = profiledFetch(aggCacheKey, null) {
             fetchedHere = true
             try {
+                // An anime episode: its Kitsu entry and that entry's names are all the strict matching below needs. Asked for right away,
+                // next to the title: the extensions used to wait for AniList's franchise walk, MyAnimeList and TMDB as well (5-10 s)
+                val quickKitsu = streamSearchScope.async { kitsuKeyOf(type, id, ext) }
+                val kitsuFirst = if (ext.scheme in ExternalIds.ANIME_SCHEMES) quickKitsu.await() else null
                 // Anime ids: every title the show is known by (English, romaji, synonyms) for the matching
-                val animeInfo = if (ext.scheme in ExternalIds.ANIME_SCHEMES) AnimeResolver.resolve(ext) else null
-                val resolved = resolveExternal(type, ext) ?: animeInfo?.let { it.titles.first() to it.year }
+                val animeInfo = if (ext.scheme !in ExternalIds.ANIME_SCHEMES) null else kitsuFirst?.info ?: AnimeResolver.resolve(ext)
+                val resolved = kitsuFirst?.info?.let { it.titles.first() to it.year } ?: resolveExternal(type, ext) ?: animeInfo?.let { it.titles.first() to it.year }
                 if (resolved == null) {
                     ServerState.warn("Media resolve failed: no title/year found for $id")
                     return@profiledFetch com.cncverse.stremiobridge.cache.StreamCacheManager.FetchResult(emptyList())
@@ -3782,7 +3973,9 @@ object StremioServer {
                     named to target
                 }
                 var animeTimedOut = false
-                val (animeNames, animeTarget) = withTimeoutOrNull(ANIME_RESOLVE_BUDGET_MS) { animeResolution.await() }
+                val kitsuKey = kitsuFirst ?: quickKitsu.await()
+                if (kitsuKey != null) animeResolution.cancel()
+                val (animeNames, animeTarget) = kitsuKey?.let { it.info to null as AnimeTarget? } ?: withTimeoutOrNull(ANIME_RESOLVE_BUDGET_MS) { animeResolution.await() }
                     ?: run {
                         animeTimedOut = true
                         ServerState.warn("[Streams] '$title': anime lookup took longer than ${ANIME_RESOLVE_BUDGET_MS / 1000}s - searching with the plain title first, the anime names are added when the lookup finishes")
@@ -3826,7 +4019,9 @@ object StremioServer {
                 // strict mode - every extension only searches Kitsu's own names for that entry, takes only results named
                 // exactly like them and Kitsu's episode number in them. An extension without such an entry gives nothing
                 // (no TMDB / similar-name guessing, which brought the first season's episode for a later season).
-                val strictKitsuJob = streamSearchScope.async {
+                val strictKitsuJob = if (kitsuKey != null) kotlinx.coroutines.CompletableDeferred(kitsuKey.key).also {
+                    ServerState.info("[Streams] '$title': anime - searching Kitsu's names for ${kitsuKey.key} (${kitsuKey.info.titles.take(4).joinToString(" / ")})")
+                } else streamSearchScope.async {
                     val key = if (ext.scheme in ExternalIds.ANIME_SCHEMES && ext.episode != null) id
                         else altIdJob.await()?.takeIf { it.startsWith("kitsu:") }
                     val p = key?.let { ExternalIds.parse(it) } ?: return@async null
@@ -3838,14 +4033,19 @@ object StremioServer {
                     }
                 }
 
-                val sem = Semaphore(searchParallel())
+                val slots = searchParallel()
+                val turns = SearchTurns(streamSearchScope, slots, if (slots <= 4) 2 else 8)
+                val sem = Semaphore(slots)
                 val started = System.currentTimeMillis()
                 val accumulated = java.util.concurrent.CopyOnWriteArrayList<StremioStream>()
                 // Set once the request has been answered early: from then on every provider that
                 // finishes re-saves the cached list, so reloads see links arrive one by one.
                 val answered = java.util.concurrent.atomic.AtomicBoolean(false)
+                val thisSearch = Any()
+                if (latestSearch.size > 500) latestSearch.clear()
+                latestSearch[aggCacheKey] = thisSearch
                 val publish = {
-                    com.cncverse.stremiobridge.cache.StreamCacheManager.put(aggCacheKey, withLastGood(type, id, title, sortStreamsByQuality(accumulated), null))
+                    if (latestSearch[aggCacheKey].let { it == null || it === thisSearch }) com.cncverse.stremiobridge.cache.StreamCacheManager.put(aggCacheKey, withLastGood(type, id, title, sortStreamsByQuality(accumulated), null))
                 }
                 val status = SearchStatus(activePlugins.size + UpstreamAddons.active().size, lateJoin = notAnime, profileId = Profiles.current.get()?.id)
                 if (searchStatus.size > 100) searchStatus.keys.take(50).forEach { searchStatus.remove(it) }
@@ -3860,14 +4060,17 @@ object StremioServer {
                         .sortedBy { searchStatus[it]?.at ?: 0L }
                         .take(searchPartial.size - 12).forEach { searchPartial.remove(it) }
                 }
-                searchStatus["$type:$id"] = status
-                searchPartial["$type:$id"] = accumulated
+                searchStatus[liveKey(type, id)] = status
+                searchPartial[liveKey(type, id)] = accumulated
                 // UNDISPATCHED: every extension queues for its turn (a first-come, first-served queue) right here, in the order above
-                val jobs = activePlugins.map { api ->
+                val stages = activePlugins.map { SearchStage() }
+                val jobs = activePlugins.mapIndexed { apiIndex, api ->
                     // One request is one ask in the report card, however many paths (own id, other id, Kitsu entries) it took
                     val batch = StreamTracker.Batch()
-                    streamSearchScope.launch(StreamTracker.batchElement(batch), start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                        try { sem.withPermit {
+                    val stage = stages[apiIndex]
+                    streamSearchScope.launch(StreamTracker.batchElement(batch) + stage, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                        try { turns.withTurn {
+                            stage.startedAt = System.currentTimeMillis()
                             val limitMs = providerLimitMs(api)
                             val res = withTimeoutOrNull(limitMs) {
                                 try {
@@ -3897,10 +4100,8 @@ object StremioServer {
                                         }
                                     }
                                     // each link of this extension joins the answer the moment the extension finds it
-                                    // (movies and series: anime keeps handing over its links when the extension is done)
                                     fun sinkFor(side: String): kotlin.coroutines.CoroutineContext =
-                                        if (animeForSearch != null) kotlin.coroutines.EmptyCoroutineContext
-                                        else LinkSink { s -> synchronized(seenUrls) { take(listOf(s), side, streamed = true) } }
+                                        LinkSink { s -> synchronized(seenUrls) { take(listOf(s), side, streamed = true) } }
                                     val ownIsKitsu = ext.scheme in ExternalIds.ANIME_SCHEMES
                                     val ownPath: suspend () -> Unit = {
                                         // one side failing does not stop the other side
@@ -3917,7 +4118,7 @@ object StremioServer {
                                     }
                                     val strictKey = strictKitsuJob.await()
                                     if (strictKey != null) {
-                                        val r = try { kitsuExactStreams(api, strictKey, title, year) }
+                                        val r = try { withContext(sinkFor("kitsu")) { kitsuExactStreams(api, strictKey, title, year) } }
                                             catch (e: kotlinx.coroutines.CancellationException) { throw e }
                                             catch (e: Throwable) { ServerState.debug("[${api.name}] kitsu: ${e.message}"); null }
                                         if (r == null) StreamTracker.record(api.pluginInternalName, api.internalName, api.name, 0, "No entry named like Kitsu's names", noMatch = true)
@@ -3942,7 +4143,7 @@ object StremioServer {
                                 ServerState.debug("[STREAM_TIMEOUT] [${api.name}] Provider timed out after ${limitMs}ms")
                                 StreamTracker.record(api.pluginInternalName, api.internalName, api.name, 0, "Timed out after ${limitMs}ms")
                             }
-                        } } finally { StreamTracker.flush(batch) }
+                        } } finally { stage.done = true; StreamTracker.flush(batch) }
                         if (answered.get() && accumulated.isNotEmpty()) publish()
                     }
                 } + UpstreamAddons.active().map { up ->
@@ -4012,14 +4213,18 @@ object StremioServer {
                         // for a moment, or at 22 s (see AnswerTiming). Anime keeps its earlier rule.
                         if (accumulated.size != lastCount) { lastCount = accumulated.size; lastNewAt = now }
                         if (!waitAll && firstFoundAt != 0L) {
-                            if (animeForSearch != null) { if (t >= STREAM_SOFT_DEADLINE_MS && now - firstFoundAt >= 4_000L) break }
-                            else if (AnswerTiming.answerNow(t, status.counts.count { it.value > 0 }, now - lastNewAt)) break
+                            val withLinks = status.counts.count { it.value > 0 }
+                            if (animeForSearch != null) { if (AnswerTiming.answerAnime(t, withLinks, now - firstFoundAt, now - lastNewAt)) break }
+                            else if (AnswerTiming.answerNow(t, withLinks, now - lastNewAt)) break
+                            val open = stages.filter { !it.done }
+                            if (UpstreamAddons.active().isEmpty() && AnswerTiming.nothingPromisingLeft(t, withLinks, now - lastNewAt, turns.queued, open.count { it.linking },
+                                    open.minOfOrNull { if (it.startedAt == 0L) 0L else now - it.startedAt } ?: Long.MAX_VALUE)) break
                         }
                         // Never later than ANSWER_CAP after the request arrived (searching the title already took time) -
                         // but the providers always get STREAM_MIN_WINDOW_MS first: when the title lookup used up the
                         // cap, this used to break on the very first pass and answer 0 links with every provider
                         // still running. The hard stop leaves time to send before RESPONSE_CAP_MS cuts the request off.
-                        val sinceRequest = now - (streamRequestStart["$type:$id"]?.takeIf { now - it < 120_000L } ?: started)
+                        val sinceRequest = now - (streamRequestStart[liveKey(type, id)]?.takeIf { now - it < 120_000L } ?: started)
                         if (sinceRequest >= RESPONSE_CAP_MS - 2_000L) break
                         if (sinceRequest >= STREAM_ANSWER_CAP_MS && t >= STREAM_MIN_WINDOW_MS) break
                         delay(200)
@@ -4122,9 +4327,14 @@ object StremioServer {
      */
     private fun withLastGood(type: String, id: String, title: String, now: List<StremioStream>, why: String?): List<StremioStream> {
         // "k2": lists kept before the strict Kitsu matching (with other seasons' episodes) are never added back
-        val key = "k2:$type:$id"
+        // One list per profile: the NSFW add-on's links for a title were put into the main add-on's shorter list
+        val key = "k2:$type:$id" + (Profiles.current.get()?.let { "@" + it.id } ?: "")
         val t = System.currentTimeMillis()
-        val prev = lastGood[key]?.takeIf { t - it.at < LAST_GOOD_MS }
+        // Links of an extension that was switched off since then are not brought back either
+        val off = loadedApis.filter { isGloballyDisabled(it) }.map { it.name }.toSet() - loadedApis.filter { !isGloballyDisabled(it) }.map { it.name }.toSet()
+        val prev = lastGood[key]?.takeIf { t - it.at < LAST_GOOD_MS }?.let { g ->
+            if (off.isEmpty()) g else GoodList(g.at, g.streams.filter { (it.info?.providerName ?: it.info?.addonName) !in off })
+        }
         var out = now
         if (prev != null && prev.streams.size >= 8 && now.size < prev.streams.size / 2) {
             val have = now.mapNotNull { it.url ?: it.infoHash ?: it.externalUrl }.toHashSet()
@@ -4197,7 +4407,10 @@ object StremioServer {
         if (genericAltTitles.size > 2_000) genericAltTitles.clear()
         val job = genericAltTitles.getOrPut(key) {
             streamSearchScope.async {
+                // (nothing found is not kept: it mostly means that TMDB could not be reached, and the other titles were then
+                // missing from every later search of this one until the app was started again)
                 runCatching { if (type == "movie") tmdbMovieAltTitles(ext) else tmdbAlternativeTitles(ext) }.getOrDefault(emptyList())
+                    .also { if (it.isEmpty()) genericAltTitles.remove(key) }
             }
         }
         return withTimeoutOrNull(4_000L) { job.await() } ?: emptyList()
@@ -4264,7 +4477,9 @@ object StremioServer {
         val key = "$mediaType:$tt"
         tmdbOfImdbCache[key]?.let { return it.ifEmpty { null } }
         return try {
-            val found = ((fetchTmdbJson("find/$tt?external_source=imdb_id")?.get(if (mediaType == "tv") "tv_results" else "movie_results")
+            // (no answer from TMDB is not "TMDB has no such title": only a real answer is remembered)
+            val answer = fetchTmdbJson("find/$tt?external_source=imdb_id") ?: return null
+            val found = ((answer[if (mediaType == "tv") "tv_results" else "movie_results"]
                 as? kotlinx.serialization.json.JsonArray)?.firstOrNull() as? kotlinx.serialization.json.JsonObject)
                 ?.get("id")?.jsonPrimitive?.contentOrNull
             if (tmdbOfImdbCache.size > 5_000) tmdbOfImdbCache.clear()
@@ -4309,6 +4524,9 @@ object StremioServer {
     }
 
     /** The extension's language when it is not English ("de" for a German site), else null. */
+    private fun latinName(s: String) = s.count { it.code < 0x250 } * 10 >= s.length * 8
+    /** Languages whose sites list titles in their own letters. */
+    private val OWN_SCRIPT_SITES = setOf("ru", "uk", "bg", "sr", "ar", "fa", "he", "el", "th", "zh", "ja", "ko")
     private fun nonEnglishLanguage(api: MainApiWrapper): String? =
         (api.apiLang ?: api.pluginLanguage)?.trim()?.lowercase()?.substringBefore('-')
             ?.takeIf { it.length == 2 && it != "en" }
@@ -4397,8 +4615,28 @@ object StremioServer {
             return null
         }
 
-        // titles an episode's own entry can carry (the site's language's title joins later)
+        // titles an episode's own entry can carry (the site's language's title and TMDB's other titles join later)
         val entryTitles = mutableListOf(title)
+        fun fitOf(name: String): TitleCompare.Fit {
+            val b = TitleMatch.baseName(name)
+            return entryTitles.map { TitleCompare.fit(it, b) }.minByOrNull { it.ordinal } ?: TitleCompare.Fit.OTHER
+        }
+        // results a search by the IMDb id gave: whatever their name, the page's year decides
+        val byIdOnly = HashSet<String>()
+        // pages known to be the title (remembered, or its id is in the link): their name says nothing against them
+        val known = HashSet<String>()
+        // how far a page's year may be off: one year for the same name (a festival or a home release), none for a name that says
+        // more than a one-word title ("1917: The Real Story" of 2020 is not "1917")
+        fun yearsOff(c: SearchResult): Int {
+            if (c.url in known) return 1
+            val b = TitleMatch.baseName(c.name)
+            return when (fitOf(c.name)) {
+                TitleCompare.Fit.SAME -> 1
+                TitleCompare.Fit.LONGER -> if (entryTitles.any { TitleCompare.form(it).words.size >= 2 }) 1 else 0
+                TitleCompare.Fit.SHORTER -> if (TitleCompare.form(b).let { it.words.size >= 2 || it.numbers.isNotEmpty() }) 1 else 0
+                TitleCompare.Fit.NUMBERED, TitleCompare.Fit.OTHER -> 0
+            }
+        }
 
         fun accept(c: SearchResult, mi: MediaInfo): GenericMatch? {
             val verdict = idVerdict(mi)
@@ -4409,10 +4647,11 @@ object StremioServer {
             if (!isEpisode) {
                 if (verdict == null && type == "movie") {
                     val my = mi.year
-                    if (year != null && my != null && kotlin.math.abs(my - year) > 1) {
+                    if (year != null && my != null && kotlin.math.abs(my - year) > yearsOff(c)) {
                         ServerState.debug("[${api.name}] '${c.name}' is from $my, not $year")
                         return null
                     }
+                    if (my == null && c.url !in known && (c.url in byIdOnly || (fitOf(c.name) == TitleCompare.Fit.NUMBERED && (c.year ?: TitleMatch.yearOf(c.name, title)) != year))) return null
                     val t = mi.type.lowercase()
                     if ((mi.episodes?.size ?: 0) > 1 && (t.contains("series") || t.contains("anime") || t.contains("drama") || t.contains("cartoon"))) {
                         ServerState.debug("[${api.name}] '${c.name}' is a series page")
@@ -4431,6 +4670,14 @@ object StremioServer {
             // a post of several seasons ("S01-S03") is not one season's entry
             val entrySeason = if (TitleMatch.seasonRange(c.name) != null) null
                 else TitleMatch.seasonFromTitle(c.name) ?: TitleMatch.seasonFromTitle(mi.name)
+            // "The Boys Presents: Diabolical" (2022) also has a season 1 episode 1: a longer name of other years is another show
+            // and one from before the show began is an older show of the same name ("Avatar: The Last Airbender" of 2005 and 2024)
+            val my = mi.year ?: c.year ?: TitleMatch.yearOf(c.name, title)
+            if (verdict == null && c.url !in known && year != null && my != null && (my < year - 1 || (entrySeason == null && my > year + 1 && fitOf(c.name) != TitleCompare.Fit.SAME))) {
+                ServerState.debug("[${api.name}] '${c.name}' is from $my, not $year")
+                return null
+            }
+            if (verdict == null && c.url in byIdOnly && (my == null || year == null || kotlin.math.abs(my - year) > 1)) return null
             val ep = TitleMatch.findSeriesEpisode(mi.episodes, season!!, episode!!, entrySeason, absoluteEpisodes[id])
             if (ep == null) {
                 noEpisode = true
@@ -4460,6 +4707,7 @@ object StremioServer {
 
         // 1. the page that had this title / season last time
         MatchMemory.get(memKey)?.let { (url, name) ->
+            known += url
             tryCandidates(listOf(SearchResult(name, url, null, type, null)), "remembered page", 1)?.let { return it }
             MatchMemory.forget(memKey)
         }
@@ -4485,6 +4733,8 @@ object StremioServer {
         // 2. the scored results of the first search, plus today's picks (exact "<title> season N" post, exact / partial title, fuzzy)
         // every result of every search, for the CineStream fallback pass at the end
         val seenResults = LinkedHashMap<String, SearchResult>()
+        // "Up", "It", "Don": more words around such a name are another film ("Pitch Up")
+        val tinyTitle = title.trim().length <= 3
         fun candidatesOf(results: List<SearchResult>): List<SearchResult> {
             results.forEach { seenResults.putIfAbsent(it.url, it) }
             val episodeEntries = if (isEpisode) results.filter { isEpisodeEntry(it.name, listOf(title), season!!, episode!!) } else emptyList()
@@ -4497,7 +4747,7 @@ object StremioServer {
                 }
                 pickBestMatch(results, title, year)?.let { add(it) }
                 AnimeMatcher.pickFuzzy(results, title, year, season)?.let { add(it) }
-            }
+            }.filter { r -> fitOf(r.name).let { it < TitleCompare.Fit.NUMBERED && (it != TitleCompare.Fit.LONGER || !tinyTitle) } }
             return (ranked + legacy).distinctBy { it.url }
         }
         var budget = 5
@@ -4506,6 +4756,7 @@ object StremioServer {
         val idHits = idHitsOf(firstResults, wantImdb, tmdbKey(), type)
         if (idHits.isNotEmpty()) {
             ServerState.debug("[${api.name}] ${idHits.size} result(s) carry the title's id: ${idHits.take(3).joinToString { "'${it.name}'" }}")
+            known += idHits.map { it.url }
             tryCandidates(idHits, "id in the result's link", 3)?.let { return it }
         }
         val first = candidatesOf(firstResults)
@@ -4515,22 +4766,36 @@ object StremioServer {
         // 2b. the IMDb id itself (StreamPlay's way for MoviesDrive / VegaMovies / Bollyflix ...): many WordPress-style sites
         //     index it, so typing "tt1234567" into their search finds exactly that post. Its results still have to fit the
         //     title loosely, or be confirmed by the page's own IMDb id.
+        // The next spelling is searched next to it: a site that knows no ids (nearly all) used to be asked one after the other
+        val nextSpelling = TitleCompare.queries(title).drop(1).firstOrNull()?.takeIf { q ->
+            !q.equals(title.trim(), true) && (firstResults.isNotEmpty() || title.trim().length <= 3 || !q.lowercase().split(' ').toSet().containsAll(title.lowercase().split(' ').filter { it.isNotEmpty() }))
+        }
+        if (nextSpelling != null) SearchLoadCache.ahead(api, nextSpelling)
         val imdbForSearch = wantImdb ?: parsed?.let { runCatching { imdbOfAny(type, it) }.getOrNull() }
-        if (imdbForSearch != null) {
+        // (most sites do not know ids: one that never answered to them is only asked now and then)
+        val idTries = idSearches.getOrPut(cacheKey) { java.util.concurrent.atomic.AtomicInteger() }
+        if (imdbForSearch != null && (idTries.get() < 6 || idTries.incrementAndGet() % 10 == 0)) {
             val byId = try {
-                SearchLoadCache.getSearch(cacheKey, imdbForSearch)
-                    ?: api.search(imdbForSearch).also { SearchLoadCache.putSearch(cacheKey, imdbForSearch, it) }
+                SearchLoadCache.search(api, imdbForSearch)
             } catch (e: Throwable) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 emptyList()
             }
+            if (byId.isEmpty()) idTries.incrementAndGet()
             if (byId.isNotEmpty()) {
                 byId.forEach { seenResults.putIfAbsent(it.url, it) }
+                if (byId.size <= 2) {
+                    // one answer to an id: that is the title, also under a name nobody else gives it - the page's year has to agree
+                    val named = byId.filter { fitOf(it.name) == TitleCompare.Fit.OTHER && it.url !in tried }
+                    byIdOnly += named.map { it.url }
+                    tryCandidates(named, "the only answer to the IMDb id", 1)?.let { idTries.set(0); return it }
+                    byIdOnly.clear()
+                }
                 // a search by id answers with that title: a loose fit is enough here (the page check still applies)
                 val cands = TitleMatch.rank(byId, title, year, season, minScore = 0.45, loose = true).filter { it.url !in tried }
                 if (cands.isNotEmpty()) {
                     ServerState.debug("[${api.name}] IMDb id search '$imdbForSearch': ${byId.size} result(s)")
-                    tryCandidates(cands, "search by IMDb id", 2)?.let { return it }
+                    tryCandidates(cands, "search by IMDb id", 2)?.let { idTries.set(0); return it }
                 }
             }
         }
@@ -4540,25 +4805,48 @@ object StremioServer {
         // a site in another language: TMDB's title in that language first ("Haus des Geldes" on a German site)
         val local = nonEnglishLanguage(api)?.let { l -> parsed?.let { localizedTitle(type, it, l) } }
             ?.takeIf { normalizeTitle(it) != normalizeTitle(title) }
+            // Indian sites write their titles in Latin letters, so a title in Devanagari or Tamil finds nothing there
+            ?.takeIf { l -> latinName(l) || nonEnglishLanguage(api) in OWN_SCRIPT_SITES }
         local?.let { entryTitles += it }
-        val variants = TitleMatch.queryVariants(title, year, listOfNotNull(local) + altTitlesFor(type, id), max = if (local != null) 4 else 3)
-        for (q in variants) {
+        // titles that are really different, not the same words again
+        val others = (listOfNotNull(local) + altTitlesFor(type, id).filter { latinName(it) }).filter { it == local || TitleCompare.fit(title, TitleMatch.baseName(it)) != TitleCompare.Fit.SAME }
+            .distinctBy { o -> TitleCompare.form(o).let { it.words to it.numbers } }.take(if (local != null) 3 else 2)
+        entryTitles += others.filter { it != local }
+        class Q(val text: String)
+        val spellings = TitleCompare.queries(title)
+        // few words first: when "no way home" finds nothing, "spider man no way home" cannot find anything either and is not asked
+        val variants = (others.filter { it == local }.map { Q(TitleMatch.cleanQuery(it)) } +
+            spellings.drop(1).map { Q(it) } +
+            // nothing at all for the whole name: fewer words of it
+            (if (firstResults.isEmpty()) listOfNotNull(TitleCompare.fewerWords(title)).map { Q(it) } else emptyList()) +
+            others.filter { it != local }.map { Q(TitleCompare.queryOf(it)) } +
+            spellings.take(1).map { Q(it) } +
+            // the plain title with its year only helps where the title alone brought a whole page of others
+            // (or for a name of two letters, which many search boxes leave out)
+            (if (year != null && (firstResults.size >= 8 || tinyTitle)) listOf(Q("${TitleMatch.cleanQuery(title)} $year")) else emptyList()))
+            .filter { it.text.length >= 2 && !it.text.equals(title.trim(), true) }.distinctBy { it.text.lowercase() }
+        fun wordsOf(q: String) = q.lowercase().split(' ').filter { it.isNotEmpty() }.toSet()
+        val nothingFor = ArrayList<Set<String>>()
+        if (firstResults.isEmpty()) nothingFor += wordsOf(title)
+        for (v in variants) {
+            val q = v.text
+            if (!tinyTitle && nothingFor.any { wordsOf(q).containsAll(it) }) continue
             // Each other spelling is still searched when the first search's pages were all wrong (a site whose search box
             // breaks on the colon or the subtitle answers with other films, and those used up the pages): searches are
             // cheap, so only the pages are limited - 2 per spelling, at most 11 in all.
             if (tried.size >= MAX_MATCH_PAGES) break
             val more = try {
-                SearchLoadCache.getSearch(cacheKey, q)
-                    ?: api.searchTimed(q).also { SearchLoadCache.putSearch(cacheKey, q, it) }
+                SearchLoadCache.search(api, q)
             } catch (e: Throwable) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 emptyList()
             }
-            // the results of another title (the site's language, India / UK) are also scored against that title itself
-            val byQuery = if (q == local || !normalizeTitle(q).startsWith(normalizeTitle(title.substringBefore(":")))) {
-                (if (isEpisode) more.filter { isEpisodeEntry(it.name, listOf(q), season!!, episode!!) } else emptyList()) +
-                    TitleMatch.rank(more, q, year, season, minScore = 0.75)
-            } else emptyList()
+            if (more.isEmpty()) nothingFor += wordsOf(q)
+            // every result is also scored against the other titles (the site's language, India / UK)
+            val byQuery = others.flatMap { o ->
+                (if (isEpisode) more.filter { isEpisodeEntry(it.name, listOf(o), season!!, episode!!) } else emptyList()) +
+                    TitleMatch.rank(more, o, year, season, minScore = 0.75)
+            }.distinctBy { it.url }
             val cands = (byQuery + candidatesOf(more)).distinctBy { it.url }.filter { it.url !in tried }
             if (cands.isEmpty()) continue
             tryCandidates(cands, "search '$q'", budget.coerceAtLeast(2).coerceAtMost(MAX_MATCH_PAGES - tried.size))?.let { return it }
@@ -4607,6 +4895,9 @@ object StremioServer {
             }
         }
     }
+
+    /** Extension -> how many IMDb-id searches in a row brought nothing. */
+    private val idSearches = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
 
     /** Pages one extension may open while looking for one title (every search and spelling together). */
     private const val MAX_MATCH_PAGES = 11
@@ -4696,8 +4987,7 @@ object StremioServer {
             val firstSearch: suspend () -> List<SearchResult> = {
                 ServerState.debug("[${api.name}] Searching for '$title'")
                 try {
-                    SearchLoadCache.getSearch(cacheKey, title)
-                        ?: api.searchTimed(title).also { SearchLoadCache.putSearch(cacheKey, title, it) }
+                    SearchLoadCache.search(api, title)
                 } catch (e: Throwable) {
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
                     // the other spellings and the IMDb id are still searched (one spelling can break a site's search)
@@ -4711,8 +5001,7 @@ object StremioServer {
 
         ServerState.debug("[${api.name}] Searching for '$title'")
         val searchResults = try {
-            SearchLoadCache.getSearch(cacheKey, title)
-                ?: api.searchTimed(title).also { SearchLoadCache.putSearch(cacheKey, title, it) }
+            SearchLoadCache.search(api, title)
         } catch (e: Throwable) {
             // Cancelled by the bridge (request gone / 45 s stop): not the provider's failure
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
@@ -5024,15 +5313,20 @@ object StremioServer {
         val names = runCatching { KitsuMap.names(kid) }.getOrNull() ?: return null
         val wanted = names.titles.map { exactName(it) }.filter { it.isNotEmpty() }.toHashSet()
         // only Latin-script names are typed into the sites' searches
-        val queries = names.titles.filter { n -> n.count { c -> c.code < 0x250 } * 10 >= n.length * 8 }
-            .distinctBy { exactName(it) }.take(4)
         val cacheKey = api.internalName
+        // the way of writing this extension's site used last time first (AnimePahe has the romaji names, HiAnime the English ones)
+        val usual = nameStyles[cacheKey]
+        val queries = names.titles.filter { n -> n.count { c -> c.code < 0x250 } * 10 >= n.length * 8 }
+            .distinctBy { exactName(it) }.take(4).let { l -> if (usual != null && usual in l.indices) listOf(l[usual]) + l.filterIndexed { i, _ -> i != usual } else l }
         val matches = LinkedHashMap<String, SearchResult>()
+        val placeJob = kitsuPlaceOf(kid, ep, names)
         // MALSync first (StreamPlay's way): when it lists the anime's page on this extension's own site, that page is
         // opened directly - no search. A page the extension cannot open (its own address format) falls back to the names.
         val directPages = siteLabel(api.mainUrl)?.let { mine ->
-            val mal = runCatching { KitsuMap.malOf(kid) }.getOrNull()
-            mal?.let { runCatching { KitsuMap.sitePages(it) }.getOrDefault(emptyList()) }.orEmpty()
+            val pages = malPagesOf(kid)
+            // MALSync has not answered yet: the first name is searched meanwhile
+            if (!pages.isCompleted) queries.firstOrNull()?.let { SearchLoadCache.ahead(api, it) }
+            pages.await()
                 .filter { siteLabel(it.url) == mine }
                 .map { SearchResult(it.title ?: names.titles.first(), it.url, null, "anime", null) }
         }.orEmpty()
@@ -5040,21 +5334,153 @@ object StremioServer {
             ServerState.debug("[${api.name}] MALSync page for kitsu:$kid: ${directPages.first().url}")
             pickEpisodes(api, kid, ep, names, directPages, title, year)?.let { return it }
         }
-        for (q in queries) {
+        // everything the searches returned, for the entries a site writes its own way
+        val pool = LinkedHashMap<String, SearchResult>()
+        val nothingFor = ArrayList<String>()
+        suspend fun searchFor(q: String): List<SearchResult> {
             val results = try {
-                SearchLoadCache.getSearch(cacheKey, q) ?: api.searchTimed(q).also { SearchLoadCache.putSearch(cacheKey, q, it) }
+                SearchLoadCache.search(api, q)
             } catch (e: Throwable) {
                 kotlinx.coroutines.currentCoroutineContext().ensureActive()
                 emptyList()
             }
-            results.filter { exactName(it.name) in wanted }.forEach { matches.putIfAbsent(it.url, it) }
-            if (matches.isNotEmpty()) break
+            results.forEach { pool.putIfAbsent(it.url, it) }
+            if (results.isEmpty()) nothingFor += q.lowercase()
+            return results
         }
-        if (matches.isEmpty()) {
-            ServerState.debug("[${api.name}] No entry named exactly like kitsu:$kid (${queries.joinToString(" / ")})")
-            return null
+        // names that differ from another season's only by a sign: without one the exact name is enough
+        val signs = names.titles.any { AnimeNames.hasSigns(it) }
+        for ((qi, q) in queries.withIndex()) {
+            // no answer within a moment: the next name is asked for as well, instead of only after it
+            val next = queries.getOrNull(qi + 1)
+            val ctx = kotlin.coroutines.coroutineContext
+            val ahead = if (next != null) streamSearchScope.launch { delay(NEXT_NAME_MS); withContext(ctx.minusKey(kotlinx.coroutines.Job)) { SearchLoadCache.ahead(api, next) } } else null
+            val exact = try { searchFor(q) } finally { ahead?.cancel() }.filter { exactName(it.name) in wanted }
+            val twin = if (signs && exact.isNotEmpty()) placeJob.await()?.signed else null
+            exact.filter { twin == null || AnimeNames.signed(it.name) in twin }.forEach { matches.putIfAbsent(it.url, it) }
+            if (matches.isNotEmpty()) {
+                val l = names.titles.filter { n -> n.count { c -> c.code < 0x250 } * 10 >= n.length * 8 }.distinctBy { exactName(it) }.take(4)
+                matches.values.firstNotNullOfOrNull { m -> l.indexOfFirst { exactName(it) == exactName(m.name) }.takeIf { it >= 0 } }?.let { nameStyles[cacheKey] = it }
+                break
+            }
         }
-        return pickEpisodes(api, kid, ep, names, matches.values.toList(), title, year)
+        if (matches.isNotEmpty()) pickEpisodes(api, kid, ep, names, matches.values.toList(), title, year)?.let { return it }
+        // Nothing is named exactly like Kitsu's names: the same entry in the site's own writing ("Attack on Titan S2", "... 2nd
+        // Season", "... II", "... (Season 2) Hindi Dubbed"), then the whole show on one page
+        val place = placeJob.await()
+        val later = place?.imdb?.let { (_, s, e) -> s > 1 || e > ep } == true
+        val same = AnimeNames.Wanted(if (place?.signed != null) names.titles.map { "$it Season ${place.imdb!!.second}" } else names.titles, place?.show.orEmpty() + title, names.year, later)
+        val opened = HashSet<String>(matches.keys)
+        suspend fun ownWriting(): List<StremioStream>? {
+            val entries = pool.values.filter { it.url !in opened && same.isEntry(it.name, it.year) }
+            if (entries.isNotEmpty()) {
+                opened += entries.map { it.url }
+                ServerState.debug("[${api.name}] kitsu:$kid written the site's way: ${entries.take(2).joinToString { "'${it.name}'" }}")
+                pickEpisodes(api, kid, ep, names, entries, title, year)?.let { return it }
+            }
+            val shows = pool.values.filter { it.url !in opened && same.isShow(it.name, it.year) }.take(2)
+            if (shows.isEmpty()) return null
+            opened += shows.map { it.url }
+            return pickFromShowPage(api, place ?: return null, shows, title, year)
+        }
+        ownWriting()?.let { return it }
+        // (an entry that was there but has no such episode yet: more searches bring nothing)
+        val more = if (matches.isEmpty() && opened.isEmpty()) AnimeNames.queries(place?.show.orEmpty() + names.titles, asked = queries) else emptyList()
+        for ((qi, q) in more.withIndex()) {
+            val l = q.lowercase()
+            if (nothingFor.any { l.contains(it) }) continue
+            if (qi == 0) more.getOrNull(1)?.takeIf { n -> !n.lowercase().contains(l) && nothingFor.none { n.lowercase().contains(it) } }?.let { SearchLoadCache.ahead(api, it) }
+            if (searchFor(q).isEmpty()) continue
+            ownWriting()?.let { return it }
+            if (opened.isNotEmpty()) break
+        }
+        ServerState.debug("[${api.name}] No entry of kitsu:$kid (${queries.joinToString(" / ")})")
+        return null
+    }
+
+    private val malPages = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<List<KitsuMap.SitePage>>>()
+
+    /** The pages MALSync lists for Kitsu entry [kid], asked once for all extensions (kept by [KitsuMap]). */
+    private fun malPagesOf(kid: String): kotlinx.coroutines.Deferred<List<KitsuMap.SitePage>> {
+        if (malPages.size > 300) malPages.clear()
+        malPages[kid]?.let { if (!it.isCompleted) return it else malPages.remove(kid, it) }
+        return malPages.getOrPut(kid) {
+            streamSearchScope.async {
+                withTimeoutOrNull(8_000L) { runCatching { KitsuMap.malOf(kid)?.let { KitsuMap.sitePages(it) } }.getOrNull() }.orEmpty()
+            }
+        }
+    }
+
+    /** Extension -> which of Kitsu's names (its place in the list) its site used last. */
+    private val nameStyles = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private const val NEXT_NAME_MS = 700L
+
+    /**
+     * What is known about a Kitsu episode besides its names: [imdb] = its series, season and episode there, [show] = the names of the
+     * whole show, [counts] = TMDB's season sizes, [signed] = its names with their signs when an earlier season has the same name but
+     * for those ("K-ON!!" is the second season of "K-ON!", "Kaguya-sama: Love Is War?" that of "... Love Is War": the first season's
+     * episodes were given for the second).
+     */
+    private class KitsuPlace(val imdb: Triple<String, Int, Int>?, val show: List<String>, val counts: Map<Int, Int>?, val signed: Set<String>?)
+
+    /** Looked up once for all extensions that search the same episode, next to their first search. */
+    private val kitsuPlaces = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Deferred<KitsuPlace?>>()
+
+    private fun kitsuPlaceOf(kid: String, ep: Int, names: KitsuMap.Names): kotlinx.coroutines.Deferred<KitsuPlace?> {
+        if (kitsuPlaces.size > 300) kitsuPlaces.clear()
+        val key = "$kid:$ep"
+        kitsuPlaces[key]?.let { old -> if (!old.isCompleted || runCatching { @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class) old.getCompleted() }.getOrNull() != null) return old else kitsuPlaces.remove(key, old) }
+        return kitsuPlaces.getOrPut(key) {
+            streamSearchScope.async {
+                withTimeoutOrNull(12_000L) {
+                    val imdb = runCatching { KitsuMap.toImdb(kid, ep) }.getOrNull() ?: return@withTimeoutOrNull null
+                    val (tt, s, e) = imdb
+                    val ext = ExternalIds.parse("$tt:$s:$e") ?: return@withTimeoutOrNull null
+                    val title = async { runCatching { resolveExternal("series", ext)?.first }.getOrNull() }
+                    val counts = async { runCatching { tmdbAllSeasonCounts(ext) }.getOrNull() }
+                    val later = s > 1 || e > ep
+                    val mine = names.titles.map { exactName(it) }.toSet()
+                    // an entry named by its story ("... Entertainment District Arc"): the show's own names are those of its first entry
+                    val first = if (later && names.titles.none { (AnimeNames.key(it)?.season ?: 1) > 1 })
+                        runCatching { KitsuMap.fromImdb(tt, 1, 1) }.getOrNull()?.first?.takeIf { it != kid }?.let { runCatching { KitsuMap.names(it) }.getOrNull() } else null
+                    val signed = names.titles.map { AnimeNames.signed(it) }.toSet()
+                    val twin = first != null && names.titles.any { AnimeNames.hasSigns(it) } &&
+                        first.titles.any { exactName(it) in mine } && first.titles.none { AnimeNames.signed(it) in signed }
+                    KitsuPlace(imdb, (listOfNotNull(title.await()) + first?.titles.orEmpty()).distinct(), counts.await(), if (twin) signed else null)
+                }
+            }
+        }
+    }
+
+    /**
+     * The episode at [place] on a page that holds the whole show: by the season and episode Stremio's Kitsu add-on gives
+     * for it where the page's seasons are as long as TMDB's, or by the running number in one long list. Null for a page that is
+     * only the first season.
+     */
+    private suspend fun pickFromShowPage(api: MainApiWrapper, place: KitsuPlace, pages: List<SearchResult>, title: String, year: Int?): List<StremioStream>? {
+        val (_, s, e) = place.imdb ?: return null
+        val counts = place.counts ?: return null
+        for (m in pages) {
+            val mi = try {
+                SearchLoadCache.getLoad(api.internalName, m.url)?.info ?: api.loadTimed(m.url)?.also { SearchLoadCache.putLoad(api.internalName, m.url, it) }
+            } catch (x: Throwable) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                null
+            } ?: continue
+            val list = mi.episodes.orEmpty()
+            val hit = when (TitleMatch.numbering(list, counts)) {
+                TitleMatch.Numbering.TMDB -> list.firstOrNull { (it.season ?: 1) == s && TitleMatch.numberOf(it) == e }
+                // (a list as long as the wanted season alone is that season's own page: its numbers start at 1)
+                TitleMatch.Numbering.ABSOLUTE -> (1 until s).map { counts[it] }.takeIf { l -> l.all { it != null } && (s == 1 || kotlin.math.abs((counts[s] ?: 0) - list.size) > 1) }?.sumOf { it!! }
+                    ?.let { before -> list.firstOrNull { TitleMatch.numberOf(it) == before + e } }
+                // this season's own page with all its parts ("Season 3" of 22 episodes for "Season 3 Part 2")
+                else -> if (AnimeNames.key(m.name)?.season == s && counts[s]?.let { kotlin.math.abs(it - list.size) <= 1 } == true) list.firstOrNull { TitleMatch.numberOf(it) == e } else null
+            }
+            if (hit == null) { ServerState.debug("[${api.name}] '${m.name}' does not list S${s}E$e"); continue }
+            ServerState.debug("[${api.name}] S${s}E$e of '${m.name}' · ${episodeLabelOf(hit) ?: ""}")
+            return linksFor(api, m.name, hit.dataUrl, episodeLabelOf(hit), title, year)
+        }
+        return null
     }
 
     /** "hianime" for https://hianime.to/..., "animepahe" for https://www.animepahe.ru: the site's name without www / the ending. */
@@ -5108,6 +5534,7 @@ object StremioServer {
 
     private suspend fun linksFor(api: MainApiWrapper, matchName: String, dataUrlToLoad: String, matchedEpisode: String?, title: String, year: Int?): List<StremioStream> {
         ServerState.debug("[${api.name}] Loading links for $dataUrlToLoad")
+        kotlin.coroutines.coroutineContext[SearchStage]?.linking = true
         try {
             val named: (StremioStream) -> StremioStream = { stream ->
                 val newName = matchName + (if (!stream.name.isNullOrBlank()) "\n${stream.name}" else "")

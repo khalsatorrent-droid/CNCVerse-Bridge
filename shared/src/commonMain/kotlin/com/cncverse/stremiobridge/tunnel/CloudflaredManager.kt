@@ -1,11 +1,6 @@
 package com.cncverse.stremiobridge.tunnel
 
 import com.cncverse.stremiobridge.state.ServerState
-import io.ktor.client.*
-import io.ktor.client.engine.cio.*
-import io.ktor.client.plugins.onDownload
-import io.ktor.client.request.*
-import io.ktor.client.statement.*
 import kotlinx.coroutines.*
 import java.io.BufferedReader
 import java.io.File
@@ -28,10 +23,6 @@ object CloudflaredManager {
 
     private val QUICK_URL = Regex("https://(?!api\\.)[a-z0-9-]+\\.trycloudflare\\.com")
     private val QUICK_HOST = Regex("(?<![a-z0-9-])(?!api\\.)[a-z0-9-]+\\.trycloudflare\\.com")
-
-    private val httpClient by lazy {
-        HttpClient(CIO)
-    }
 
     /**
      * Oldest cloudflared accepted: Cloudflare asked every tunnel to run 2026.10.2 or later (third-party certificates
@@ -99,28 +90,39 @@ object CloudflaredManager {
         ServerState.info("Downloading Cloudflared from $downloadUrl ...")
 
         try {
-            val response = httpClient.get(downloadUrl) {
-                onDownload { bytesSentTotal, contentLength ->
-                    if (contentLength != null && contentLength > 0L) {
-                        onProgress(bytesSentTotal.toFloat() / contentLength.toFloat())
+            // (with a client that has no limit on the whole download: the one used before gave up after 15 seconds, too short for a
+            // 35 MB file on most connections; and a download that was cut off is not taken for the program)
+            val client = okhttp3.OkHttpClient.Builder().dns(com.cncverse.stremiobridge.network.AppDns).followRedirects(true)
+                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS).readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
+            client.newCall(okhttp3.Request.Builder().url(downloadUrl).build()).execute().use { r ->
+                val body = r.body
+                if (!r.isSuccessful || body == null) {
+                    ServerState.error("Cloudflared download failed: HTTP ${r.code}")
+                    return@withContext false
+                }
+                val total = body.contentLength()
+                var done = 0L
+                tempFile.outputStream().use { out ->
+                    val ins = body.byteStream()
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n); done += n
+                        if (total > 0) onProgress(done.toFloat() / total.toFloat())
                     }
                 }
+                if (total > 0 && done != total) throw java.io.IOException("the connection was cut off at ${done / 1_048_576} of ${total / 1_048_576} MB")
             }
-
-            if (response.status.value in 200..299) {
-                val bytes = response.readRawBytes()
-                tempFile.writeBytes(bytes)
-                if (targetFile.exists()) {
-                    targetFile.delete()
-                }
-                tempFile.renameTo(targetFile)
-                setFileExecutable(targetFile.absolutePath)
-                ServerState.info("Cloudflared downloaded successfully (${bytes.size / (1024 * 1024)} MB, version ${installedVersion() ?: "unknown"})")
-                return@withContext true
-            } else {
-                ServerState.error("Cloudflared download failed: HTTP ${response.status.value}")
-                return@withContext false
-            }
+            if (targetFile.exists()) targetFile.delete()
+            if (!tempFile.renameTo(targetFile)) { tempFile.copyTo(targetFile, overwrite = true); tempFile.delete() }
+            setFileExecutable(targetFile.absolutePath)
+            ServerState.info("Cloudflared downloaded successfully (${targetFile.length() / (1024 * 1024)} MB, version ${installedVersion() ?: "unknown"})")
+            return@withContext true
+        } catch (e: CancellationException) {
+            tempFile.delete()
+            throw e
         } catch (e: Exception) {
             ServerState.error("Cloudflared download error: ${e.message}")
             if (tempFile.exists()) tempFile.delete()

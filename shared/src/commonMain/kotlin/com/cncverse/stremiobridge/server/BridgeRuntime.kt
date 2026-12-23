@@ -129,7 +129,11 @@ object BridgeRuntime {
     private fun refreshRunningStatus() {
         val st = ServerState.status.value as? ServerStatus.Running ?: return
         val now = ServerState.globalLoadedPlugins.value
-        if (now != st.loadedPlugins) ServerState.updateStatus(st.copy(loadedPlugins = now))
+        // The address too: it was only read at the start. Started before the Wi-Fi was up (after a reboot) or moved to another
+        // network, the app went on showing an address that did not work.
+        val ip = getLocalIpAddress() ?: st.ipAddress
+        if (ip != st.ipAddress) { CloudflaredManager.deviceIp = ip; ServerState.info("This device's address is now $ip - add-on: http://$ip:${st.port}/manifest.json") }
+        if (now != st.loadedPlugins || ip != st.ipAddress) ServerState.updateStatus(st.copy(loadedPlugins = now, ipAddress = ip))
     }
 
     private var watchdogJob: Job? = null
@@ -204,6 +208,14 @@ object BridgeRuntime {
         PluginInstaller.autoUpdateInstalled(cacheDir)
         ServerState.info("Loading the updated extensions…")
         forceReloadPlugins()
+    }
+
+    /**
+     * Extensions whose file is gone are downloaded again. One change of the extensions at a time: the background checks ran next to
+     * an install by hand, and the reload of one read the saved list before the other had written its extension into it.
+     */
+    private suspend fun repairPlugins() = pluginMutationMutex.withLock {
+        if (PluginInstaller.repairMissingFiles(cacheDir) > 0) forceReloadPlugins()
     }
 
     /** Full plugin reload that waits for any install/uninstall in progress (nightly maintenance). */
@@ -288,12 +300,12 @@ object BridgeRuntime {
      * and hot-reloads the plugin set once at the end. Returns how many
      * extensions were newly installed.
      */
-    suspend fun installAllFromRepo(repoUrl: String, disableNewPluginsByDefault: Boolean = true): Int {
+    suspend fun installAllFromRepo(repoUrl: String, disableNewPluginsByDefault: Boolean = true): Int = pluginMutationMutex.withLock {
         val before = RepoState.installedPlugins.value.map { it.internalName }.toSet()
         val toInstall = RepoState.availablePlugins.value.filter {
             it.repoEntry.url == repoUrl && it.plugin.internalName !in before
         }
-        if (toInstall.isEmpty()) return 0
+        if (toInstall.isEmpty()) return@withLock 0
         ServerState.info("Downloading " + toInstall.size + " extension(s) from " + repoUrl)
         var ok = 0
         toInstall.forEach { ap ->
@@ -321,7 +333,7 @@ object BridgeRuntime {
             // Normalize the disabled set to remove any alias duplicates just created
             StremioServer.cleanupDisabledPlugins()
         }
-        return ok
+        ok
     }
 
     /**
@@ -361,14 +373,13 @@ object BridgeRuntime {
             runCatching {
                 RepoManager.refreshAllRepos()
                 // Installed extensions whose file is gone (e.g. an interrupted update) are re-fetched
-                if (PluginInstaller.repairMissingFiles(cacheDir) > 0) forceReloadPlugins()
+                repairPlugins()
                 val toUpdate = RepoState.installedPlugins.value.filter {
                     RepoState.getInstallState(it.internalName) is PluginInstallState.UpdateAvailable
                 }
                 if (toUpdate.isNotEmpty()) {
                     ServerState.info("Auto-updating ${toUpdate.size} plugin(s)…")
-                    PluginInstaller.autoUpdateInstalled(cacheDir)
-                    forceReloadPlugins()
+                    updateAllPlugins()
                 }
 
                 // Fresh headless install (no installed_plugins.json on disk yet):
@@ -450,7 +461,7 @@ object BridgeRuntime {
                 runCatching {
                     ServerState.info("Periodic update check — refreshing repos…")
                     RepoManager.refreshAllRepos()
-                    if (PluginInstaller.repairMissingFiles(cacheDir) > 0) forceReloadPlugins()
+                    repairPlugins()
                     val toUpdate = RepoState.installedPlugins.value.filter {
                         RepoState.getInstallState(it.internalName) is PluginInstallState.UpdateAvailable
                     }
@@ -459,8 +470,7 @@ object BridgeRuntime {
                         ServerState.info("Extension updates found (${toUpdate.size}) - installing them at the next check, a video is playing now")
                     } else if (toUpdate.isNotEmpty()) {
                         ServerState.info("Auto-updating ${toUpdate.size} plugin(s)…")
-                        PluginInstaller.autoUpdateInstalled(cacheDir)
-                        forceReloadPlugins()
+                        updateAllPlugins()
                         // Updated plugins need fresh home pages now rather than at the
                         // next 30-minute refresh
                         runCatching { StremioServer.preWarmHomepages() }

@@ -45,7 +45,7 @@ object KitsuMap {
     private val toAniList = ConcurrentHashMap<String, Pair<Long, Int>>()
 
     /** The names Kitsu stores for one entry, and its episode count. */
-    class Names(val titles: List<String>, val episodeCount: Int?, val subtype: String?)
+    class Names(val titles: List<String>, val episodeCount: Int?, val subtype: String?, val year: Int? = null)
 
     /** kitsu id -> (when, its names, or null when Kitsu does not know it). */
     private val names = ConcurrentHashMap<String, Pair<Long, Names?>>()
@@ -72,7 +72,7 @@ object KitsuMap {
                 t?.entries.orEmpty().filter { (k, _) -> k !in setOf("en", "en_us", "en_jp", "ja_jp") }.mapNotNull { (_, v) -> (v as? JsonPrimitive)?.contentOrNull?.trim() } +
                 abbr + listOfNotNull(t?.str("ja_jp")))
                 .filter { n -> n.isNotBlank() }.distinct()
-            if (all.isEmpty()) null else Names(all, it.int("episodeCount"), it.str("subtype"))
+            if (all.isEmpty()) null else Names(all, it.int("episodeCount"), it.str("subtype"), it.str("startDate")?.take(4)?.toIntOrNull())
         }
         if (names.size > 2_000) names.clear()
         names[kitsuId] = System.currentTimeMillis() to result
@@ -139,14 +139,18 @@ object KitsuMap {
     suspend fun kitsuIdsForImdb(imdb: String): List<String> = withContext(Dispatchers.IO) {
         byImdb[imdb]?.takeIf { fresh(it.first) }?.let { return@withContext it.second }
         val out = LinkedHashSet<String>()
-        var reached = false
-        fun get(url: String): JsonElement? = fetch(url).also { if (it != null) reached = true }
+        val answered = java.util.concurrent.atomic.AtomicBoolean()
+        fun get(url: String): JsonElement? = fetch(url).also { if (it != null) answered.set(true) }
         entries(get("$ARM/imdb?id=$imdb")).forEach { o -> o.str("kitsu")?.let { out.add(it) } }
-        if (out.isEmpty()) entries(get("$ARM/ids?source=imdb&id=$imdb")).forEach { o -> o.str("kitsu")?.let { out.add(it) } }
-        if (out.isEmpty()) get("https://api.ani.zip/mappings?imdb_id=$imdb").obj()?.get("mappings").obj()?.str("kitsu_id")?.let { out.add(it) }
+        // Any series that is no anime comes here: the two other places are asked at the same time
+        if (out.isEmpty()) coroutineScope {
+            val zip = async { get("https://api.ani.zip/mappings?imdb_id=$imdb").obj()?.get("mappings").obj()?.str("kitsu_id") }
+            entries(get("$ARM/ids?source=imdb&id=$imdb")).forEach { o -> o.str("kitsu")?.let { out.add(it) } }
+            zip.await()?.let { if (out.isEmpty()) out.add(it) }
+        }
         val list = out.filter { it.all(Char::isDigit) }.take(12)
         // no service answered at all (offline, a blip): that is not "this series has no Kitsu entry", and must not be kept for 12 hours
-        if (list.isEmpty() && !reached) return@withContext list
+        if (list.isEmpty() && !answered.get()) return@withContext list
         if (byImdb.size > 2_000) byImdb.clear()
         byImdb[imdb] = System.currentTimeMillis() to list
         list
