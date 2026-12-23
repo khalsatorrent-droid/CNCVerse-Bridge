@@ -25,6 +25,7 @@ import com.cncverse.stremiobridge.network.DohProviders
 import com.cncverse.stremiobridge.network.DohSettings
 import com.cncverse.stremiobridge.format.StreamFormatterConfig
 import com.cncverse.stremiobridge.format.TemplateException
+import com.cncverse.stremiobridge.server.FreeProxies
 import com.cncverse.stremiobridge.server.MediaServer
 import com.cncverse.stremiobridge.server.Relay
 import com.cncverse.stremiobridge.server.MediaServerPrefs
@@ -959,6 +960,15 @@ fun MediaServerCard() {
         }
         SwitchRow("Video files (mp4, mkv...)", "Download first, then play from this device", p.cacheFiles) { p = p.copy(cacheFiles = it); message = null }
         SwitchRow("Warm up the first links", "Open the first 2 video-file links of each result list ahead of time (about 8 MB each) so playback starts faster. Uses extra data.", p.prewarm) { p = p.copy(prewarm = it); message = null }
+        SwitchRow(
+            "Free proxies for slow hosts",
+            "For hosts that limit each address (fsl, pixeldrain...): the read-ahead uses a different free public proxy for each " +
+                "connection below; one always stays direct. Only for https video files that play without headers (these are then all " +
+                "served by the media server), only while the host is slow, and it stops when it does not help. The proxies are run by " +
+                "strangers: they see your IP address and the host's name, not the link or the video. How much it helps varies." +
+                (if (p.freeProxies) FreeProxies.counts().let { (g, u) -> if (g + u > 0) " Now: $g working, $u to try." else "" } else ""),
+            p.freeProxies,
+        ) { p = p.copy(freeProxies = it); message = null }
         SwitchRow("HLS streams (m3u8)", "Cache playlists and segments, fetch ahead of the player", p.cacheHls) { p = p.copy(cacheHls = it); message = null }
         Spacer(Modifier.height(6.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {

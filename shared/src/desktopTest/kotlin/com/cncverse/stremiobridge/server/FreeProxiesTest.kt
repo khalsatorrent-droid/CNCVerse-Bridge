@@ -1,0 +1,348 @@
+package com.cncverse.stremiobridge.server
+
+import com.cncverse.stremiobridge.server.FreeProxies.Px
+import com.cncverse.stremiobridge.server.FreeProxies.Verdict
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpsConfigurator
+import com.sun.net.httpserver.HttpsServer
+import io.ktor.server.cio.CIO
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.routing.get
+import io.ktor.server.routing.routing
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
+import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.SSLContext
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class FreeProxiesTest {
+    private val closers = ArrayList<() -> Unit>()
+
+    @BeforeTest fun clean() = FreeProxies.resetForTest()
+
+    @AfterTest fun close() {
+        closers.reversed().forEach { runCatching { it() } }
+        FreeProxies.fetchForTest = null
+        FreeProxies.resetForTest()
+    }
+
+    // ── the list ─────────────────────────────────────────────────────────────
+
+    @Test
+    fun `only real public addresses are taken from the list`() {
+        val got = FreeProxies.parse(
+            "8.8.4.4:8080\r\n# comment\n\n1.2.3.4:80\n1.2.3.4:80\nhttp://5.6.7.8:3128\n" +
+                "192.168.1.1:80\n10.0.0.1:8080\n127.0.0.1:8080\n172.20.1.1:80\n169.254.1.1:80\n100.64.0.1:80\n224.0.0.1:80\n" +
+                "300.1.1.1:80\n1.2.3.4:99999\n1.2.3.4\nevil.example:80\n<html>", false,
+        ).map { it.key }
+        assertEquals(listOf("8.8.4.4:8080", "1.2.3.4:80", "5.6.7.8:3128"), got)
+    }
+
+    @Test
+    fun `the list is asked again after half an hour, or sooner when it runs out`() {
+        val long = (1..100).joinToString("\n") { "20.0.0.$it:8080" }
+        var asked = 0
+        FreeProxies.fetchForTest = { asked++; if (it.endsWith("https.txt")) "30.0.0.1:443" else long }
+        val t = 1_000_000_000L
+        val min = 60_000L
+        FreeProxies.refreshIfDue(t)
+        assertEquals(2, asked)
+        assertEquals(101, FreeProxies.counts().second)
+        FreeProxies.refreshIfDue(t + 20 * min)
+        assertEquals(2, asked, "still fresh and plenty left")
+        FreeProxies.refreshIfDue(t + 31 * min)
+        assertEquals(4, asked)
+        // most of them used up: not before 5 minutes have passed, but well before the half hour
+        repeat(80) { assertNotNull(FreeProxies.take("h", t + 32 * min)).also { p -> FreeProxies.give(p, "h", Verdict.DEAD, t + 32 * min) } }
+        assertFalse(FreeProxies.isDue(t + 33 * min))
+        assertTrue(FreeProxies.isDue(t + 37 * min))
+        FreeProxies.refreshIfDue(t + 37 * min)
+        assertEquals(6, asked)
+        assertEquals(21, FreeProxies.counts().second, "the dead ones rest for half an hour, on the list or not")
+        FreeProxies.refreshIfDue(t + 70 * min)
+        assertEquals(101, FreeProxies.counts().second, "then they get another chance")
+    }
+
+    @Test
+    fun `a list that cannot be reached is asked for again a minute later, and the mirror is used`() {
+        val asked = ArrayList<String>()
+        FreeProxies.fetchForTest = { asked.add(it); null }
+        FreeProxies.refreshIfDue(1_000_000_000L)
+        assertEquals(4, asked.size, "two lists, each at its source and at the mirror")
+        assertFalse(FreeProxies.isDue(1_000_030_000L))
+        assertTrue(FreeProxies.isDue(1_000_061_000L))
+    }
+
+    @Test
+    fun `every connection gets a proxy of its own and good ones are used again`() {
+        FreeProxies.offer(listOf(Px("20.0.0.1", 80, false), Px("20.0.0.2", 8080, false), Px("20.0.0.3", 8443, true)))
+        val a = assertNotNull(FreeProxies.take("h")); val b = assertNotNull(FreeProxies.take("h")); val c = assertNotNull(FreeProxies.take("h"))
+        assertEquals(listOf("20.0.0.3:8443", "20.0.0.2:8080", "20.0.0.1:80"), listOf(a.key, b.key, c.key), "the https list first, port 80 last")
+        assertNull(FreeProxies.take("h"))
+        a.speed = 1e6; b.speed = 2e6
+        FreeProxies.give(a, "h", Verdict.GOOD); FreeProxies.give(b, "h", Verdict.GOOD); FreeProxies.give(c, "h", Verdict.DEAD)
+        assertEquals(b.key, FreeProxies.take("h")?.key, "the fastest known one")
+        assertEquals(a.key, FreeProxies.take("h")?.key)
+        assertNull(FreeProxies.take("h"))
+        // refused by one host: still good for another
+        FreeProxies.give(b, "h", Verdict.REFUSED)
+        assertFalse(FreeProxies.hasAny("h"))
+        assertEquals(b.key, FreeProxies.take("other")?.key)
+    }
+
+    // ── the decisions ────────────────────────────────────────────────────────
+
+    @Test
+    fun `one connection always stays direct`() {
+        assertEquals(7, LanePlan.lanes(8))
+        assertEquals(1, LanePlan.lanes(2))
+        assertEquals(0, LanePlan.lanes(1))
+    }
+
+    @Test
+    fun `only links without special headers qualify`() {
+        assertFalse(LanePlan.specialHeaders(emptyMap()))
+        assertFalse(LanePlan.specialHeaders(mapOf("User-Agent" to "x", "Accept" to "*/*", "X-Cnc-Pin-Height" to "720")))
+        assertTrue(LanePlan.specialHeaders(mapOf("Referer" to "https://a.example/")))
+        assertTrue(LanePlan.specialHeaders(mapOf("Cookie" to "a=b")))
+    }
+
+    @Test
+    fun `it is off unless switched on`() = assertFalse(MediaServerPrefs().freeProxies)
+
+    @Test
+    fun `with the option on a file without headers is served here in every mode`() {
+        val before = MediaServer.prefs
+        val dir = tempDir()
+        try {
+            MediaServer.init(dir.path)
+            val s = com.cncverse.stremiobridge.model.StremioStream(url = "https://files.example.com/movie.mkv")
+            for (mode in listOf("headers", "hls")) {
+                MediaServer.updatePrefs(MediaServerPrefs(enabled = true, mode = mode))
+                assertEquals(s.url, MediaServer.rewrite(s, "http://b").url, mode)
+                MediaServer.updatePrefs(MediaServerPrefs(enabled = true, mode = mode, freeProxies = true))
+                assertTrue(MediaServer.rewrite(s, "http://b").url!!.startsWith("http://b/media/"), mode)
+                val plain = s.copy(url = "http://files.example.com/movie.mkv")
+                assertEquals(plain.url, MediaServer.rewrite(plain, "http://b").url, "unencrypted links never go through a proxy")
+            }
+        } finally { MediaServer.updatePrefs(before) }
+    }
+
+    // ── real connections, on this machine ────────────────────────────────────
+
+    @Test
+    fun `a proxy has to deliver the very same file`() = withCertificate { tls ->
+        val host = FileHost(tls, 4_000_000, 50_000_000)
+        val plain = proxy("127.0.0.2", null)
+        val secure = proxy("127.0.0.3", tls)
+        val req = okhttp3.Request.Builder().url(host.url).header("Range", "bytes=1000-66535").build()
+        val right = ByteArray(65_536) { byteAt(1000L + it) }
+        val secureLane = Px("127.0.0.1", secure.port, true)
+        assertEquals(Verdict.GOOD, FreeProxies.check(secureLane, req, host.size, right))
+        assertTrue(secureLane.tls)
+        assertEquals(Verdict.GOOD, FreeProxies.check(Px("127.0.0.1", plain.port, false), req, host.size, right))
+        // listed as "https" but only speaks plain CONNECT: noticed, and remembered
+        val mislabelled = Px("127.0.0.1", plain.port, true)
+        assertEquals(Verdict.GOOD, FreeProxies.check(mislabelled, req, host.size, right))
+        assertFalse(mislabelled.tls)
+        assertEquals(setOf("127.0.0.2", "127.0.0.3"), host.served.keys.toSet(), "the host sees the proxies' addresses")
+
+        assertEquals(Verdict.REFUSED, FreeProxies.check(Px("127.0.0.1", plain.port, false), req, host.size, ByteArray(65_536)), "other bytes")
+        assertEquals(Verdict.REFUSED, FreeProxies.check(Px("127.0.0.1", plain.port, false), req, host.size + 1, right), "another size")
+        host.onlyFor = "127.0.0.1"
+        assertEquals(Verdict.REFUSED, FreeProxies.check(Px("127.0.0.1", plain.port, false), req, host.size, right), "a link tied to one address")
+        val nobody = ServerSocket(0).use { it.localPort }
+        assertEquals(Verdict.DEAD, FreeProxies.check(Px("127.0.0.1", nobody, false), req, host.size, right))
+        assertEquals(Verdict.DEAD, FreeProxies.check(Px("127.0.0.1", host.port, false), req, host.size, right), "not a proxy at all")
+    }
+
+    @Test
+    fun `a throttled file is read ahead over several proxies while one connection stays direct`() = withCertificate { tls ->
+        val before = MediaServer.prefs
+        // every address gets 1 MB/s, however many connections it opens
+        val host = FileHost(tls, 1_000_000, 160_000_000)
+        val proxies = listOf(proxy("127.0.0.2", null), proxy("127.0.0.3", tls), proxy("127.0.0.4", null))
+        val dead = ServerSocket(0).use { it.localPort }
+        FreeProxies.fetchForTest = { "" }
+        FreeProxies.offer(proxies.map { Px("127.0.0.1", it.port, it.secure) } + Px("127.0.0.1", dead, false))
+        MediaServer.proxiesForLocalTest = true
+        MediaServer.init(tempDir().path)
+        MediaServer.updatePrefs(MediaServerPrefs(enabled = true, mode = "all", connections = 4, freeProxies = true))
+        val bridgePort = ServerSocket(0).use { it.localPort }
+        val bridge = embeddedServer(CIO, port = bridgePort, host = "127.0.0.1") {
+            routing { get("/media/{id}/file/{name}") { MediaServer.serveFile(call, call.parameters["id"]!!, call.parameters["name"]!!) } }
+        }.start(wait = false)
+        closers += { bridge.stop(0, 0) }
+        try {
+            val id = MediaServer.register(host.url, emptyMap())
+            val proxied0 = MediaServer.proxiedBytes.get()
+            val player = URI("http://127.0.0.1:$bridgePort/media/$id/file/movie.mkv").toURL().openConnection() as HttpURLConnection
+            player.readTimeout = 30_000
+            player.setRequestProperty("Range", "bytes=0-")
+            assertEquals(206, player.responseCode)
+            var pos = 0L
+            val buf = ByteArray(50_000)
+            val end = System.currentTimeMillis() + 90_000
+            player.inputStream.use { input ->
+                // a video of about 0.4 MB/s
+                while (System.currentTimeMillis() < end && (MediaServer.proxiedBytes.get() - proxied0 < 30_000_000 || pos < 8_000_000)) {
+                    val n = input.read(buf)
+                    assertTrue(n > 0, "the player must never be cut off (at $pos)")
+                    for (i in 0 until n) if (buf[i] != byteAt(pos + i)) throw AssertionError("wrong byte at ${pos + i}")
+                    pos += n
+                    Thread.sleep(n / 400L)
+                }
+            }
+            val got = MediaServer.proxiedBytes.get() - proxied0
+            assertTrue(got >= 30_000_000, "only $got bytes came through the proxies; the host served ${host.served}")
+            assertTrue(listOf("127.0.0.2", "127.0.0.3", "127.0.0.4").all { (host.served[it]?.get() ?: 0L) > 1_000_000 }, "each proxy works: ${host.served}")
+            assertTrue((host.served["127.0.0.1"]?.get() ?: 0L) > 5_000_000, "and one connection stays direct: ${host.served}")
+
+            // what the proxies brought (12 MB on from the player, and more) is on disk and right
+            val from = pos + 12_000_000
+            val jump = URI("http://127.0.0.1:$bridgePort/media/$id/file/movie.mkv").toURL().openConnection() as HttpURLConnection
+            jump.readTimeout = 30_000
+            jump.setRequestProperty("Range", "bytes=$from-${from + 7_999_999}")
+            var p = from
+            jump.inputStream.use { input ->
+                while (true) {
+                    val n = input.read(buf); if (n < 0) break
+                    for (i in 0 until n) if (buf[i] != byteAt(p + i)) throw AssertionError("wrong byte at ${p + i}")
+                    p += n
+                }
+            }
+            assertEquals(from + 8_000_000, p)
+        } finally {
+            MediaServer.proxiesForLocalTest = false
+            MediaServer.updatePrefs(before.copy(freeProxies = false))
+        }
+    }
+
+    // ── toy servers ──────────────────────────────────────────────────────────
+
+    private fun tempDir(): File = kotlin.io.path.createTempDirectory("free-proxies").toFile().also { d -> closers += { d.deleteRecursively() } }
+
+    /** A certificate for 127.0.0.1 that this process trusts while [block] runs (as it would a real host's). */
+    private fun withCertificate(block: (SSLContext) -> Unit) {
+        val ks = File(tempDir(), "k.p12")
+        val made = ProcessBuilder(
+            File(System.getProperty("java.home"), "bin/keytool").path, "-genkeypair", "-alias", "t", "-keyalg", "RSA", "-keysize", "2048",
+            "-dname", "CN=127.0.0.1", "-ext", "san=ip:127.0.0.1", "-validity", "2", "-storetype", "PKCS12", "-keystore", ks.path, "-storepass", "secret",
+        ).redirectErrorStream(true).start()
+        val said = made.inputStream.bufferedReader().readText()
+        assertEquals(0, made.waitFor(), said)
+        val store = KeyStore.getInstance("PKCS12").apply { ks.inputStream().use { load(it, "secret".toCharArray()) } }
+        val trust = File(ks.parentFile, "t.p12")
+        KeyStore.getInstance("PKCS12").apply {
+            load(null, null); setCertificateEntry("t", store.getCertificate("t")); trust.outputStream().use { store(it, "secret".toCharArray()) }
+        }
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(store, "secret".toCharArray()) }
+        val ctx = SSLContext.getInstance("TLS").apply { init(kmf.keyManagers, null, null) }
+        val names = listOf("javax.net.ssl.trustStore", "javax.net.ssl.trustStoreType", "javax.net.ssl.trustStorePassword")
+        val old = names.map { System.getProperty(it) }
+        listOf(trust.path, "PKCS12", "secret").forEachIndexed { i, v -> System.setProperty(names[i], v) }
+        FreeProxies.resetForTest()
+        try { block(ctx) } finally { names.forEachIndexed { i, n -> old[i]?.let { System.setProperty(n, it) } ?: System.clearProperty(n) } }
+    }
+
+    /** A file host that gives every address [perAddress] bytes per second in all. */
+    private inner class FileHost(tls: SSLContext, private val perAddress: Long, val size: Long) {
+        val served = ConcurrentHashMap<String, AtomicLong>()
+        private val nextAt = ConcurrentHashMap<String, AtomicLong>()
+        @Volatile var onlyFor: String? = null
+        private val server = HttpsServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 50)
+        private val pool = Executors.newCachedThreadPool { r -> Thread(r).apply { isDaemon = true } }
+        val port get() = server.address.port
+        val url get() = "https://127.0.0.1:$port/movie.mkv"
+
+        init {
+            server.httpsConfigurator = HttpsConfigurator(tls)
+            server.executor = pool
+            server.createContext("/") { ex -> runCatching { answer(ex) }; runCatching { ex.close() } }
+            server.start()
+            closers += { server.stop(0); pool.shutdownNow() }
+        }
+
+        private fun answer(ex: HttpExchange) {
+            val who = ex.remoteAddress.address.hostAddress
+            if (onlyFor != null && onlyFor != who) { ex.sendResponseHeaders(403, -1); return }
+            val m = Regex("bytes=(\\d+)-(\\d*)").matchEntire(ex.requestHeaders.getFirst("Range") ?: "bytes=0-")!!
+            val from = m.groupValues[1].toLong()
+            val to = m.groupValues[2].toLongOrNull()?.coerceAtMost(size - 1) ?: (size - 1)
+            ex.responseHeaders.add("Content-Range", "bytes $from-$to/$size")
+            ex.responseHeaders.add("Content-Type", "video/x-matroska")
+            ex.responseHeaders.add("Accept-Ranges", "bytes")
+            ex.sendResponseHeaders(206, to - from + 1)
+            if (ex.requestMethod == "HEAD") return
+            val clock = nextAt.getOrPut(who) { AtomicLong(0) }
+            val count = served.getOrPut(who) { AtomicLong(0) }
+            var off = from
+            val b = ByteArray(16_384)
+            while (off <= to) {
+                val n = minOf(b.size.toLong(), to - off + 1).toInt()
+                for (i in 0 until n) b[i] = byteAt(off + i)
+                // this address's turn
+                val step = n * 1_000_000_000L / perAddress
+                val now = System.nanoTime()
+                val at = clock.updateAndGet { maxOf(it, now) + step }
+                val wait = (at - now) / 1_000_000
+                if (wait > 0) Thread.sleep(wait)
+                ex.responseBody.write(b, 0, n); ex.responseBody.flush()
+                count.addAndGet(n.toLong())
+                off += n
+            }
+        }
+    }
+
+    private companion object {
+        fun byteAt(o: Long): Byte = ((o * 1_103_515_245L + 12_345L) ushr 16).toByte()
+    }
+
+    private class ToyProxy(val port: Int, val secure: Boolean, val tunnels: AtomicInteger)
+
+    /** A CONNECT proxy whose connections come from [address] (Linux answers on all of 127.x.x.x); [tls]: spoken to over TLS. */
+    private fun proxy(address: String, tls: SSLContext?): ToyProxy {
+        val loop = InetAddress.getByName("127.0.0.1")
+        val ss: ServerSocket = tls?.serverSocketFactory?.createServerSocket(0, 50, loop) ?: ServerSocket(0, 50, loop)
+        val made = ToyProxy(ss.localPort, tls != null, AtomicInteger())
+        closers += { ss.close() }
+        fun daemon(work: () -> Unit) = Thread { runCatching(work) }.apply { isDaemon = true; start() }
+        daemon {
+            while (true) {
+                val c = ss.accept()
+                daemon {
+                    c.use {
+                        val input = c.getInputStream()
+                        val head = StringBuilder()
+                        while (!head.endsWith("\r\n\r\n")) { val k = input.read(); if (k < 0 || head.length > 8_000) return@use; head.append(k.toChar()) }
+                        val to = Regex("^CONNECT ([^:]+):(\\d+) ").find(head) ?: return@use
+                        Socket(to.groupValues[1], to.groupValues[2].toInt(), InetAddress.getByName(address), 0).use { far ->
+                            made.tunnels.incrementAndGet()
+                            c.getOutputStream().apply { write("HTTP/1.1 200 OK\r\n\r\n".toByteArray()); flush() }
+                            daemon { try { input.copyTo(far.getOutputStream()) } finally { far.close() } }
+                            far.getInputStream().copyTo(c.getOutputStream(), 16_384)
+                        }
+                    }
+                }
+            }
+        }
+        return made
+    }
+}
