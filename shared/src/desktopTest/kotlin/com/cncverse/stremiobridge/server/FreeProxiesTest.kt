@@ -200,20 +200,20 @@ class FreeProxiesTest {
 
     @Test
     fun `where direct connections are faster the proxies leave again`() = withCertificate { tls ->
-        // 1.5 MB/s for each connection, wherever it comes from - and proxies that manage 0.15
-        val host = FileHost(tls, 1_500_000, 600_000_000, perConnection = true)
-        val proxies = listOf(proxy("127.0.0.2", null, 150_000), proxy("127.0.0.3", null, 150_000), proxy("127.0.0.4", null, 150_000))
+        // 0.7 MB/s for each connection, wherever it comes from - and proxies that manage 0.1
+        val host = FileHost(tls, 700_000, 600_000_000, perConnection = true)
+        val proxies = listOf(proxy("127.0.0.2", null, 100_000), proxy("127.0.0.3", null, 100_000), proxy("127.0.0.4", null, 100_000))
         playing(host, proxies, connections = 4) { player, base ->
-            player.watch(90_000) { MediaServer.proxiesUseless.containsKey("127.0.0.1") }
+            player.watch(90_000, bytesPerMs = 200) { MediaServer.proxiesUseless.containsKey("127.0.0.1") }
             assertTrue(MediaServer.proxiesUseless.containsKey("127.0.0.1"), "still at it; the host served ${host.served}")
             assertTrue(MediaServer.proxiedBytes.get() > base, "they were given a try")
-            player.watch(3_000) { false }
+            player.watch(3_000, bytesPerMs = 200) { false }
             val proxied = MediaServer.proxiedBytes.get()
             val direct = host.served["127.0.0.1"]!!.get()
-            player.watch(5_000) { false }
+            player.watch(5_000, bytesPerMs = 200) { false }
             assertEquals(proxied, MediaServer.proxiedBytes.get(), "nothing goes through them any more")
             val rate = (host.served["127.0.0.1"]!!.get() - direct) / 5
-            assertTrue(rate > 3_000_000, "all the direct connections are back: $rate bytes/s")
+            assertTrue(rate > 1_400_000, "all the direct connections are back: $rate bytes/s")
         }
     }
 
@@ -233,6 +233,22 @@ class FreeProxiesTest {
                 it.watch(25_000) { false }
                 assertTrue(it.pos >= 45_000_000, "played only ${it.pos - 40_000_000} bytes in 25 s; the host served ${host.served}")
             }
+        }
+    }
+
+    @Test
+    fun `the end of the file can be read while the connection at the start is still open`() = withCertificate { tls ->
+        // bigger than the read-ahead window, so that the end is "too far ahead" as seen from the start
+        val host = FileHost(tls, 1_000_000, 900_000_000)
+        val proxies = listOf(proxy("127.0.0.2", null), proxy("127.0.0.3", null), proxy("127.0.0.4", null))
+        playing(host, proxies, connections = 4) { player, _ ->
+            player.watch(20_000, bytesPerMs = 100_000) { player.pos >= 500_000 }
+            val end = Player(player.url, host.size - 300_000, null, patience = 25_000)
+            end.use { it.watch(30_000, bytesPerMs = 100_000) { false } }
+            assertEquals(host.size, end.pos, "the index at the end of the file")
+            val from = player.pos
+            player.watch(25_000) { false }
+            assertTrue(player.pos - from >= 5_000_000, "played only ${player.pos - from} bytes in 25 s; the host served ${host.served}")
         }
     }
 
@@ -279,11 +295,11 @@ class FreeProxiesTest {
     }
 
     /** Reads like a player and checks every byte. */
-    private class Player(val url: String, from: Long, to: Long?) : java.io.Closeable {
+    private class Player(val url: String, from: Long, to: Long?, patience: Int = 30_000) : java.io.Closeable {
         val startedAt = System.currentTimeMillis()
         var pos = from
         private val conn = (URI(url).toURL().openConnection() as HttpURLConnection).apply {
-            readTimeout = 30_000
+            readTimeout = patience
             setRequestProperty("Range", "bytes=$from-${to ?: ""}")
         }
         private val input = run { assertEquals(206, conn.responseCode); conn.inputStream }
