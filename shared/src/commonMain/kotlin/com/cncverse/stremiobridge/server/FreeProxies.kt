@@ -399,6 +399,9 @@ internal object LanePlan {
     /** A proxy this fast may also fetch what the player needs soon (at the start, after a seek), in small pieces. */
     const val NEAR_LANE_RATE = 200.0 * 1024
 
+    /** This many of them, and the extra direct connections step back. */
+    const val FAST_CREW = 3
+
     /** About 2 s of work, for a piece the player needs soon. */
     fun nearPiece(speed: Double): Long = (speed * 2).coerceIn(MB / 4, 1 * MB).toLong()
 

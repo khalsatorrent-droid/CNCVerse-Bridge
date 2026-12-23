@@ -1297,10 +1297,15 @@ object MediaServer {
     private fun directExtras(e: FileEntry): Int {
         val all = (connectionsFor(e) - 1).coerceIn(0, 19)
         val c = e.crew ?: return all
-        // A connection that goes through a proxy takes the place of a direct one - but not while the player is about to run dry:
-        // what it needs next only ever comes directly.
+        if (c.resting) return all
+        // A connection that goes through a proxy takes the place of a direct one - but not while the player is about to run dry...
         val pos = maxOf(playPos(e), e.floor)
-        return if (c.resting || c.before == 0.0 || e.have.contiguousEnd(pos) - pos < LanePlan.handBack(e.outRate)) all else (all - c.lanes.get()).coerceAtLeast(0)
+        val short = e.have.contiguousEnd(pos) - pos < LanePlan.handBack(e.outRate)
+        // ...unless several of the proxies have shown to be fast: then they bring what is needed soon, and the one direct connection
+        // has all that the host gives this address for what is needed next. Extra direct ones would only take that apart, and hold
+        // the parts closest to the player at a fraction of the speed.
+        if (short && c.fast.get() >= LanePlan.FAST_CREW) return 0
+        return if (short || c.before == 0.0) all else (all - c.lanes.get()).coerceAtLeast(0)
     }
 
     private fun startBoosters(e: FileEntry) {
@@ -1636,6 +1641,8 @@ object MediaServer {
         /** Connections with a proven proxy, and the ones still looking for one. */
         val lanes = java.util.concurrent.atomic.AtomicInteger(0)
         val looking = java.util.concurrent.atomic.AtomicInteger(0)
+        /** How many of the [lanes] have shown to be fast enough for what the player needs soon. */
+        val fast = java.util.concurrent.atomic.AtomicInteger(0)
         val holds: MutableSet<Hold> = java.util.Collections.newSetFromMap(ConcurrentHashMap())
         val bytes = AtomicLong()
         val tried = java.util.concurrent.atomic.AtomicInteger(0)
@@ -1883,7 +1890,10 @@ object MediaServer {
         val buf = ByteArray(64 * 1024)
         var failures = 0
         var idleSince = System.currentTimeMillis()
-        e.store.rw(true).use { wr ->
+        var fast = false
+        fun rate(isFast: Boolean) { if (isFast != fast) { fast = isFast; c.fast.addAndGet(if (isFast) 1 else -1) } }
+        rate(px.speed >= LanePlan.NEAR_LANE_RATE)
+        try { e.store.rw(true).use { wr ->
             while (proxiesWanted(e, c)) {
                 if (c.resting) { idleSince = System.currentTimeMillis(); Thread.sleep(100); continue }
                 val pos = maxOf(playPos(e), e.floor)
@@ -1906,6 +1916,7 @@ object MediaServer {
                     val v = fetchHold(e, c, client, px, hold, buf, wr)
                     if (v != FreeProxies.Verdict.GOOD) return v
                     failures = 0
+                    rate(px.speed >= LanePlan.NEAR_LANE_RATE)
                 } catch (_: IOException) {
                     if (++failures >= 2) return FreeProxies.Verdict.DEAD
                 } finally {
@@ -1915,7 +1926,7 @@ object MediaServer {
                 }
                 idleSince = System.currentTimeMillis()
             }
-        }
+        } } finally { rate(false) }
         return FreeProxies.Verdict.GOOD
     }
 
