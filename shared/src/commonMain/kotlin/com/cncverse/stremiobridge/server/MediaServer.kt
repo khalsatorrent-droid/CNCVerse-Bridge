@@ -228,7 +228,7 @@ object MediaServer {
             // moving it every 5 s while the window refilled made it fetch the same parts as the extra connections, over and over)
             val low = maxOf(24L * 1_048_576L, (e.outRate * 10).toLong())
             val gap = e.have.firstGapFrom(maxOf(pos, e.floor))
-            if (contiguous < low && gap < want && !isClaimed(e, gap) && e.writePos !in (gap - 1)..(gap + NEAR_SEG) &&
+            if (contiguous < low && gap < want && !isClaimed(e, gap) && mainSpot(e) !in (gap - 1)..(gap + NEAR_SEG) &&
                 (now - e.lastFocusAt > 15_000 || contiguous < 2L * ChunkStore.CHUNK) && (!isHeavy(e) || contiguous < 16L * 1_048_576L)) {
                 e.lastFocusAt = now
                 e.focus = gap
@@ -1114,6 +1114,7 @@ object MediaServer {
         /** The connections of this file that go through free proxies (null = none wanted right now), see [considerProxies]. */
         @Volatile var crew: ProxyCrew? = null
         @Volatile var noProxiesUntil = 0L
+        @Volatile var lastWaitLog = 0L
         val have = RangeSet()
         val store = ChunkStore(File(dir, "pieces2"))
         /** Bytes before this offset were watched and deleted (never counted as missing). */
@@ -1160,7 +1161,9 @@ object MediaServer {
          * value jumped between connections, so the data behind the real position was deleted and downloaded again, over and over.
          */
         val readers = ConcurrentHashMap<Long, LongArray>()
+        /** Where the main download is (or is asking the host to go on from), and when it was last seen moving there: see [mainSpot]. */
         @Volatile var writePos = 0L
+        @Volatile var writeAt = 0L
         @Volatile var worker: Thread? = null
         val lock = Any()
         val complete: Boolean get() = total >= 0 && have.firstGapFrom(floor) >= total
@@ -1369,7 +1372,7 @@ object MediaServer {
      * download is writing.
      */
     private fun claimNext(e: FileEntry, from: Long, to: Long): Pair<Long, Long>? = synchronized(e.claims) {
-        val mainAt = if (e.worker != null) e.writePos else -1L
+        val mainAt = mainSpot(e)
         var off = e.have.firstGapFrom(from)
         var guard = 0
         while (off < to && guard++ < 10_000) {
@@ -1401,6 +1404,29 @@ object MediaServer {
         }
         return to
     }
+
+    /**
+     * Where the main download is writing, or -1 when it is not writing anywhere right now. The other connections leave the next
+     * part after this spot to it, so it has to be true: the position of a main download that had moved on without writing yet
+     * (it waited at the end of a full window), or that hung on a silent host, kept everybody away from a part nobody was
+     * fetching - the very part the player was waiting for.
+     */
+    private fun mainSpot(e: FileEntry): Long =
+        if (e.worker != null && System.currentTimeMillis() - e.writeAt < (if (isHeavy(e)) 15_000L else 4_000L)) e.writePos else -1L
+
+    /**
+     * How far past the read-ahead limit a download at [off] is (> 0 = it has to wait). The limit counts from the reader it works
+     * for: the closest one at or before it. A player that reads the end of the file (its index) while another connection of it is
+     * still open at the start gets that part too - counted from the lowest reader alone, the end was always "too far ahead".
+     */
+    private fun beyondWindow(e: FileEntry, off: Long, ahead: Long): Long {
+        val now = System.currentTimeMillis()
+        val low = playPos(e)
+        var mine = -1L
+        for (r in e.readers.values) if (now - r[1] < 60_000L && r[0] in (mine + 1)..off) mine = r[0]
+        return if (mine > low) off - mine - minOf(ahead, SIDE_READ_AHEAD) else off - low - ahead
+    }
+    private const val SIDE_READ_AHEAD = 16L * 1024 * 1024
 
     private fun isClaimed(e: FileEntry, off: Long): Boolean = synchronized(e.claims) {
         val c = e.claims.floorEntry(off); c != null && c.value > off
@@ -1437,7 +1463,7 @@ object MediaServer {
             // connection to the host (a new handshake each 512 KB) exactly when the buffer was thin and many connections sat side by side.
             val nextFree = e.have.contiguousEnd(s1) == s1 && synchronized(e.claims) {
                 val c = e.claims.floorEntry(s1)
-                val mainAt = if (e.worker != null) e.writePos else -1L
+                val mainAt = mainSpot(e)
                 !(c != null && c.value > s1) && !(mainAt >= 0 && s1 >= mainAt && s1 < mainAt + NEAR_SEG)
             }
             val reqEnd = if (nextFree) minOf(hardEnd, pos + REQUEST_SPAN) else minOf(hardEnd, maxOf(s1, pos + 1))
@@ -1526,7 +1552,7 @@ object MediaServer {
         // the next bytes are already taken (another connection, the main download, or they are on disk)
         val covering = e.claims.floorEntry(end)
         if (covering != null && covering.value > end) return null
-        val mainAt = if (e.worker != null) e.writePos else -1L
+        val mainAt = mainSpot(e)
         if (mainAt >= 0 && end >= mainAt && end < mainAt + NEAR_SEG) return null
         if (e.have.contiguousEnd(end) > end) return null
         val near = end < playPos(e) + NEAR_BYTES
@@ -1545,6 +1571,9 @@ object MediaServer {
 
     /** Tests run their file host on this machine, which is never reached through a proxy otherwise. */
     @Volatile internal var proxiesForLocalTest = false
+
+    /** What was learned about hosts (how slow, how many connections they take): each test starts without it, they share one address. */
+    internal fun forgetHostsForTest() { hostTtfb.clear(); hostRefused.clear(); hostStalled.clear(); proxiesUseless.clear() }
 
     /** A part of the file a proxied connection is fetching. [revoked]: taken back, the player is close and the direct ones do it. */
     private class Hold(val start: Long, val end: Long) {
@@ -1689,8 +1718,11 @@ object MediaServer {
             var trialBytes = 0L
             var told = 0
             var measuredAgain = false
+            FreeProxies.refreshIfDue()
             while (proxiesWanted(e, c)) {
-                FreeProxies.refreshIfDue()
+                // beside the crew: a slow answer must not keep it from handing parts back to the direct connections
+                val due = FreeProxies.isDue()
+                if (due) Thread({ runCatching { FreeProxies.refreshIfDue() } }, "media-px-list").apply { isDaemon = true; start() }
                 val now = System.currentTimeMillis()
                 val pos = playPos(e)
                 // The player has come close to something a proxy is still fetching: the direct connections take it over at once
@@ -1712,7 +1744,7 @@ object MediaServer {
                 val lanes = c.lanes.get()
                 if (lanes < target) {
                     // nothing left to try, and nobody at work or still trying: the list has to change first
-                    if (lanes == 0 && c.looking.get() == 0 && !FreeProxies.hasAny(host)) {
+                    if (lanes == 0 && c.looking.get() == 0 && !FreeProxies.hasAny(host) && !due && !FreeProxies.isRefreshing()) {
                         giveUp("no free proxy left to try for now - looking at the list again in 5 minutes", 5 * 60_000L); break
                     }
                     // several look at once: most proxies of a free list do not answer (fewer once it has gone on for long)
@@ -1858,7 +1890,7 @@ object MediaServer {
 
     /** The next missing part from [from] on that nobody is fetching, at most [size] long; not right in front of the main download. */
     private fun claimFar(e: FileEntry, c: ProxyCrew, from: Long, to: Long, size: Long): Hold? = synchronized(e.claims) {
-        val mainAt = if (e.worker != null) e.writePos else -1L
+        val mainAt = mainSpot(e)
         var off = e.have.firstGapFrom(from)
         var guard = 0
         while (off < to && guard++ < 10_000) {
@@ -2014,7 +2046,7 @@ object MediaServer {
                 if (released) {
                     val ahead = aheadFor(e)
                     val gap = e.have.firstGapFrom(maxOf(cursor, e.floor))
-                    if (e.focus < 0 && ahead > 0 && e.total > 0 && gap < e.total && gap - playPos(e) > ahead - RESUME_ROOM) {
+                    if (e.focus < 0 && ahead > 0 && e.total > 0 && gap < e.total && beyondWindow(e, gap, ahead) > -RESUME_ROOM) {
                         if (e.readers.isEmpty()) { e.stop = true; break }
                         Thread.sleep(400)
                         continue
@@ -2048,6 +2080,8 @@ object MediaServer {
                 if (e.ready && !e.ranges && pos != 0L) { pos = 0L } // origin cannot seek: only a straight download works
                 val t0 = System.currentTimeMillis()
                 val wroteBefore = e.dlBytes.get()
+                // from here on this is its place, not where it wrote last
+                e.writePos = pos; e.writeAt = t0
                 try {
                 client.newCall(requestFor(e.src, e.url, range)).execute().use { r ->
                     noteTtfb(e.url, System.currentTimeMillis() - t0)
@@ -2110,13 +2144,16 @@ object MediaServer {
                     var fullSince = 0L
                     while (!e.stop) {
                         val f = e.focus
-                        if (f >= 0 && e.ranges && f != off && e.have.contiguousEnd(f) == f) break // a seek: reconnect there
+                        if (f >= 0 && e.ranges) {
+                            if (f != off && e.have.contiguousEnd(f) == f) break // a seek: reconnect there
+                            e.focus = -1 // it is there already, or the part has come in meanwhile: done (a leftover would block the next wish)
+                        }
                         // A heavy source's request ends by itself after HEAVY_REQUEST (the first one is open-ended: it is cut here)
                         if (e.ranges && off - startAt >= HEAVY_REQUEST && isHeavy(e)) break
                         // Do not run far past what is being watched
                         val ahead = aheadFor(e)
                         // An origin that cannot seek is downloaded completely, at full speed: stopping would mean starting over
-                        if (ahead > 0 && e.ranges && off - playPos(e) > ahead) {
+                        if (ahead > 0 && e.ranges && beyondWindow(e, off, ahead) > 0) {
                             // The window is full. With a player reading, keep the connection and wait for room (a player whose own
                             // buffer is full stops reading for a while but still has its connection open: that is not idle).
                             // With nobody reading, stop the download instead of holding a socket to the host open for up to
@@ -2130,6 +2167,7 @@ object MediaServer {
                             // the video stopped there. It is opened again (from the first missing byte) once the window has room.
                             if (fullSince == 0L) fullSince = System.currentTimeMillis()
                             else if (System.currentTimeMillis() - fullSince > RELEASE_AFTER_MS) { released = true; break }
+                            e.writeAt = System.currentTimeMillis() // still its place: it goes on here as soon as there is room
                             Thread.sleep(400)
                             continue
                         }
@@ -2140,7 +2178,7 @@ object MediaServer {
                         e.have.add(off, off + n)
                         e.dlBytes.addAndGet(n.toLong())
                         off += n
-                        e.writePos = off
+                        e.writePos = off; e.writeAt = System.currentTimeMillis()
                         sinceSave += n
                         if (sinceSave > 32L * 1024 * 1024) {
                             sinceSave = 0; trimBehind(e); saveMeta(e)
@@ -2298,8 +2336,20 @@ object MediaServer {
                         // (also when the main download is alive: the extra connections may have left while the window was full)
                         if (e.worker == null || System.currentTimeMillis() - lastEnsure > 1_000L) { lastEnsure = System.currentTimeMillis(); ensureWorker(e) }
                         // nobody is fetching this spot (the main download is elsewhere and no extra connection has it): send the main one here
-                        val near = e.writePos in (pos - 1)..(pos + 8L * 1024 * 1024)
-                        if (e.ranges && !near && e.focus < 0 && !isClaimed(e, pos)) e.focus = pos
+                        val waited = System.currentTimeMillis() - lastProgress
+                        val near = mainSpot(e) in (pos - 1)..(pos + 8L * 1024 * 1024)
+                        // (for the reader furthest back the extra connections are quicker than moving the main one, which another
+                        // reader may be waiting for: they get a second to pick it up)
+                        val now = System.currentTimeMillis()
+                        val lowest = e.boosters.get() > 0 && e.readers.size > 1 && e.readers.values.none { now - it[1] < 20_000L && it[0] < pos }
+                        if (e.ranges && !near && e.focus < 0 && (!lowest || waited > 1_000L) && !isClaimed(e, pos)) e.focus = pos
+                        if (waited > 8_000L && now - e.lastWaitLog > 15_000L) {
+                            e.lastWaitLog = now
+                            val claim = synchronized(e.claims) { e.claims.floorEntry(pos)?.takeIf { it.value > pos } }
+                            ServerState.warn("[MediaServer] ${hostOf(e.url)}: the player has been waiting ${waited / 1000} s at ${pos / 1_048_576} MB " +
+                                "(${if (claim != null) "an extra connection is on it" else if (near) "the main connection is on it" else "nobody is on it"}, main at ${e.writePos / 1_048_576} MB, " +
+                                "${e.boosters.get()} extra, ${e.crew?.lanes?.get() ?: 0} through proxies, ${e.readers.size} reader(s))")
+                        }
                         // A failed download is started again (ensureWorker, above); only one that keeps failing ends the answer.
                         // It used to end at the first failure, which after a pause - the host had dropped the idle connection -
                         // left the player stuck where its buffer ended.

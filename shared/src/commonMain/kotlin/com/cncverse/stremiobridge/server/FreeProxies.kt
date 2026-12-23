@@ -101,7 +101,9 @@ internal object FreeProxies {
 
     // ── the list ─────────────────────────────────────────────────────────────
 
-    internal fun isDue(now: Long): Boolean = synchronized(lock) {
+    fun isRefreshing(): Boolean = refreshing.get()
+
+    internal fun isDue(now: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
         val age = now - listAt
         when {
             now - triedAt < LIST_RETRY_MS -> false
