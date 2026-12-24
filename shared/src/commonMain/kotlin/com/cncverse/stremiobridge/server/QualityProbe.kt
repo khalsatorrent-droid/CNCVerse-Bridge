@@ -24,13 +24,15 @@ import java.util.concurrent.TimeUnit
  */
 object QualityProbe {
     /** [videoOnly]: its CODECS name no sound codec (the sound comes from somewhere else in the master). */
-    class Variant(val url: String, val height: Int, val bandwidth: Long, val videoOnly: Boolean = false, val ease: Int = 2)
+    class Variant(val url: String, val height: Int, val bandwidth: Long, val videoOnly: Boolean = false, val ease: Int = 2, /** [bandwidth] is the stated average, not the peak */ val average: Boolean = false)
 
     /**
      * What a master playlist lists; [externalAudio] = the sound lives in separate playlists (the master must stay), [subtitles] = it
      * brings its own subtitle playlists, [guessed] = it names no resolutions: the heights are worked out from the bitrate.
      */
-    class Probe(val variants: List<Variant>, val externalAudio: Boolean, val languages: List<String> = emptyList(), val subtitles: Boolean = false, val guessed: Boolean = false)
+    class Probe(val variants: List<Variant>, val externalAudio: Boolean, val languages: List<String> = emptyList(), val subtitles: Boolean = false, val guessed: Boolean = false,
+        /** Not a list of renditions but the pieces of the one there is. */ val media: Boolean = false,
+        /** A DASH manifest: read for its resolution and bitrate only. */ val dash: Boolean = false)
 
     private class Cached(val at: Long, val probe: Probe, val ttl: Long = TTL_MS)
 
@@ -112,6 +114,7 @@ object QualityProbe {
         val raw = ArrayList<Triple<String, Int, Long>>() // url, height tier (0 = unknown), bandwidth
         val ease = HashMap<String, Int>()
         val videoOnly = HashSet<String>()
+        val averages = HashSet<String>()
         var i = 0
         while (i < lines.size) {
             val line = lines[i]
@@ -129,6 +132,7 @@ object QualityProbe {
                     raw += Triple(abs, tier, bw)
                     val codecs = attrs["CODECS"]?.lowercase()
                     ease[abs] = easeOf(codecs)
+                    if (attrs["AVERAGE-BANDWIDTH"]?.toLongOrNull()?.let { !PlaylistRate.madeUp(it) || it.toString() != attrs["BANDWIDTH"] } == true) averages += abs
                     if (codecs != null && AUDIO_CODECS.none { it in codecs }) videoOnly += abs
                 }
                 i = j
@@ -138,7 +142,7 @@ object QualityProbe {
         if (raw.isEmpty()) return emptyList()
         val noRes = raw.all { it.second == 0 }
         // a rendition whose address could not be made absolute is useless (and must never become a link's address)
-        return raw.filter { it.first.startsWith("http", true) }.map { (u, t, bw) -> Variant(u, if (noRes) tierFromBandwidth(bw) else t, bw, u in videoOnly, ease[u] ?: 2) }
+        return raw.filter { it.first.startsWith("http", true) }.map { (u, t, bw) -> Variant(u, if (noRes) tierFromBandwidth(bw) else t, bw, u in videoOnly, ease[u] ?: 2, u in averages) }
     }
 
     private fun isHlsCandidate(s: StremioStream): Boolean {
@@ -147,7 +151,30 @@ object QualityProbe {
         if (!url.startsWith("http", true)) return false
         val host = runCatching { java.net.URI(url).host?.lowercase() }.getOrNull() ?: return false
         if (ServerState.isOwnUrl(url) || host == "127.0.0.1" || host == "localhost") return false
-        return s.info?.linkType.equals("M3U8", true) || url.substringBefore('?').endsWith(".m3u8", true)
+        return s.info?.linkType.equals("M3U8", true) || url.substringBefore('?').endsWith(".m3u8", true) || isDash(s)
+    }
+
+    private fun isDash(s: StremioStream) = s.info?.linkType.equals("DASH", true) || s.url?.substringBefore('?')?.endsWith(".mpd", true) == true
+
+    private val DASH_SET = Regex("<AdaptationSet\\b.*?</AdaptationSet>", RegexOption.DOT_MATCHES_ALL)
+    private val DASH_REP = Regex("<Representation\\b[^>]*>")
+    private val XML_ATTR = Regex("([A-Za-z:]+)\\s*=\\s*[\"']([^\"']*)[\"']")
+
+    /** The renditions of a DASH manifest: every picture size with the bitrate of picture and best sound together. */
+    internal fun parseDash(text: String, url: String): List<Variant> {
+        class R(val w: Int, val h: Int, val bw: Long)
+        val video = ArrayList<R>(); var sound = 0L
+        for (set in DASH_SET.findAll(text)) {
+            val setAttrs = XML_ATTR.findAll(set.value.substringBefore('>')).associate { it.groupValues[1] to it.groupValues[2] }
+            for (rep in DASH_REP.findAll(set.value)) {
+                val a = setAttrs + XML_ATTR.findAll(rep.value).associate { it.groupValues[1] to it.groupValues[2] }
+                val bw = a["bandwidth"]?.toLongOrNull() ?: continue
+                val kind = (a["contentType"] ?: a["mimeType"]).orEmpty()
+                val h = a["height"]?.toIntOrNull() ?: 0
+                if (kind.startsWith("audio")) sound = maxOf(sound, bw) else if (h > 0 || kind.startsWith("video")) video += R(a["width"]?.toIntOrNull() ?: 0, h, bw)
+            }
+        }
+        return video.filter { it.h > 0 }.map { Variant(url, tierOf(it.w, it.h), it.bw + sound) }
     }
 
     /** At most [max] bytes of [input] as text (a master playlist is a few KB). */
@@ -209,8 +236,17 @@ object QualityProbe {
                 if (!r.isSuccessful) { failed = true; Probe(emptyList(), false) } else {
                     val text = readLimited(r.body?.byteStream(), 512 * 1024)
                     // kept for the player's first request of this playlist (see MediaServer.rememberPlaylist)
-                    if (MediaServer.isM3u(text)) MediaServer.rememberPlaylist(url, r.request.url.toString(), text)
-                    Probe(parseMaster(text, r.request.url.toString()), hasAudioGroup(text), audioLanguagesOf(text), hasSubtitleGroup(text), guessed = !text.contains("RESOLUTION=", true))
+                    val finalUrl = r.request.url.toString()
+                    if (MediaServer.isM3u(text)) MediaServer.rememberPlaylist(url, finalUrl, text)
+                    if (isDash(s) && "<MPD" in text) Probe(parseDash(text, url), false, dash = true) else {
+                        val variants = parseMaster(text, finalUrl)
+                        val media = variants.isEmpty() && MediaServer.isM3u(text) && "#EXTINF" in text
+                        // the bitrate, where the playlist does not (really) say it: worked out next to the rest of the request
+                        val headers = sent.filterKeys { !it.equals("range", true) }
+                        if (media) { if (text.length < 512 * 1024) PlaylistRate.start(url, headers, text, finalUrl) else PlaylistRate.start(url, headers) }
+                        else topVariant(variants)?.let { v -> if (!v.average && PlaylistRate.madeUp(v.bandwidth)) PlaylistRate.start(v.url, headers) }
+                        Probe(variants, hasAudioGroup(text), audioLanguagesOf(text), hasSubtitleGroup(text), guessed = !text.contains("RESOLUTION=", true), media = media)
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -253,6 +289,7 @@ object QualityProbe {
         val out = ArrayList<StremioStream>(streams.size + 4)
         val seen = HashSet<String>()
         for (s in streams) {
+            if (found[s]?.media == true) { out += s.copy(info = (s.info ?: com.cncverse.stremiobridge.model.StreamInfo()).copy(playlist = s.url)); continue }
             val probe = found[s]?.takeIf { it.variants.isNotEmpty() }
             if (probe == null) { out += s; continue }
             val variants = probe.variants
@@ -260,6 +297,15 @@ object QualityProbe {
             val said = if (probe.guessed) StreamVariables.resolutionOf(s)?.removeSuffix("p")?.toIntOrNull() else null
             val best = variants.maxOf { it.height }
             if (best <= 0) { out += s; continue }
+            if (probe.dash) {
+                val top = topVariant(variants)!!
+                val i = s.info ?: com.cncverse.stremiobridge.model.StreamInfo()
+                out += s.copy(info = i.copy(quality = i.quality?.takeIf { it > 0 } ?: best.takeIf { StreamVariables.resolutionOf(s) == null }, bandwidth = top.bandwidth, bandwidthRough = true))
+                continue
+            }
+            /** What is known of the bitrate of [v], for the link that plays it. */
+            fun com.cncverse.stremiobridge.model.StreamInfo.rated(v: Variant?) =
+                if (v == null) this else copy(bandwidth = v.bandwidth.takeIf { it > 0 }, bandwidthRough = !v.average, playlist = v.url)
             val info = (s.info ?: com.cncverse.stremiobridge.model.StreamInfo())
                 .let { i -> if (probe.languages.isNotEmpty() && i.audioLanguages == null) i.copy(audioLanguages = probe.languages) else i }
             val heights = variants.map { it.height }.distinct()
@@ -268,12 +314,13 @@ object QualityProbe {
                 // playlists of their own the master has to stay: it is handed out with that one resolution only
                 val top = if (bestOnly) topVariant(variants) else null
                 val quality = said ?: best
+                val rated = info.copy(quality = quality).rated(topVariant(variants))
                 out += when {
-                    top == null || top.url == s.url -> s.copy(info = info.copy(quality = quality))
+                    top == null || top.url == s.url -> s.copy(info = rated)
                     probe.externalAudio || probe.subtitles || top.videoOnly ->
-                        if (heights.size < 2) s.copy(info = info.copy(quality = quality))
-                        else s.copy(url = MediaServer.withPin(s.url!!, best), info = info.copy(quality = quality, linkType = "M3U8", bandwidth = top.bandwidth.takeIf { it > 0 }))
-                    else -> s.copy(url = top.url, info = info.copy(quality = quality, linkType = s.info?.linkType ?: "M3U8", bandwidth = top.bandwidth.takeIf { it > 0 }))
+                        if (heights.size < 2) s.copy(info = rated)
+                        else s.copy(url = MediaServer.withPin(s.url!!, best), info = rated.copy(linkType = "M3U8"))
+                    else -> s.copy(url = top.url, info = rated.copy(linkType = s.info?.linkType ?: "M3U8"))
                 }
                 continue
             }
@@ -289,7 +336,7 @@ object QualityProbe {
                 out += s.copy(
                     url = MediaServer.withPin(s.url!!, v.height),
                     name = (s.name ?: "") + " " + label,
-                    info = info.copy(quality = v.height, linkType = "M3U8", linkName = (base + " " + label).trim(), bandwidth = v.bandwidth.takeIf { it > 0 }),
+                    info = info.copy(quality = v.height, linkType = "M3U8", linkName = (base + " " + label).trim()).rated(v),
                 )
             }
             out += s.copy(

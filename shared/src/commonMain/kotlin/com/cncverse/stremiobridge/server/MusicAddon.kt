@@ -534,6 +534,30 @@ object MusicAddon {
 
     private val LOSSLESS = Regex("flac|lossless|hi-?res|alac|24.?bit", RegexOption.IGNORE_CASE)
     private val HI_RES = Regex("""hi-?res|24.?bit|(88|96|176|192)(\.\d)?\s*khz""", RegexOption.IGNORE_CASE)
+    /** "MP3 320", "AAC_256", "OGG-320": the sound's kbps right behind its format. */
+    private val FORMAT_KBPS = Regex("""(?<![a-z0-9])(?:mp3|aac|m4a|ogg|vorbis|opus|cbr|vbr)[\s_\-:.(\[]*(\d{2,3})(?!\d|\s*k?hz)""", RegexOption.IGNORE_CASE)
+    /** "..._320.mp4", "/128.mp3", "song-160.m4a" */
+    private val URL_KBPS = Regex("""[_/\-.](320|256|192|160|128|96|64|48)(?:kbps|k)?\.(?:mp3|m4a|mp4|aac|ogg|opus)$""", RegexOption.IGNORE_CASE)
+    /** The usual steps; a measured 316 or 324 is a 320 file with its cover picture and its uneven frames. */
+    private val STEPS = intArrayOf(48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
+
+    /** What the file itself says about its sound (link -> kbps; 2000 = lossless, 3000 = hi-res), read while the link is checked. */
+    private val heard = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    /** Links whose file is a 30-second sample although nothing in their name says so. */
+    private val samples = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /** The rank of a sound file from its first bytes; null when they do not tell. */
+    internal fun rankOf(f: FileFacts.Facts, total: Long?): Int? {
+        if (f.lossless) return if (f.hiRes) 3000 else 2000
+        val k = f.kbps ?: run {
+            val s = f.seconds ?: return null
+            if (total == null || s < 20) return null
+            (total * 8 / s / 1000).toInt()
+        }
+        if (k !in 24..1_500) return null
+        return STEPS.minByOrNull { Math.abs(it - k) }!!.takeIf { Math.abs(it - k) <= it * 0.08 } ?: k
+    }
+
     private val KBPS = Regex("""(\d{2,4})\s*k(?:bps|b/s|bit/s|bits)?\b""", RegexOption.IGNORE_CASE)
     private val PREVIEW = Regex("""preview|30.?s(ec)?\b|snippet""", RegexOption.IGNORE_CASE)
 
@@ -544,19 +568,29 @@ object MusicAddon {
      * How good a link sounds: hi-res FLAC 3000, FLAC / lossless 2000, otherwise the kbps the extension names (999, 320, 256...),
      * an .mp3 / .m4a without one 128, unknown 100; a preview (30-second sample) always comes last.
      * The quality the extension set on the link counts as kbps (MusicBox "1411p" = CD FLAC: 1000-1999 is lossless, 2000+ hi-res).
+     * What the file itself says ([heard]) wins over all of it: many sites call a 128 kbps file "320kbps" or an MP3 "FLAC".
      */
     internal fun qualityRank(st: StremioStream): Int {
-        val label = "${st.name.orEmpty()} ${st.title.orEmpty()} ${st.description.orEmpty()}"
-        val ext = st.url.orEmpty().substringBefore('?').substringAfterLast('.', "").lowercase()
+        val rank = heard[st.url.orEmpty()] ?: statedRank(st)
+            ?: if (st.url.orEmpty().substringBefore('?').substringAfterLast('.', "").lowercase() in setOf("mp3", "m4a", "aac", "mp4", "ogg", "opus")) 128 else 100
+        return if (PREVIEW.containsMatchIn(labelOf(st)) || st.url in samples) rank - 10_000 else rank
+    }
+
+    private fun labelOf(st: StremioStream) = "${st.name.orEmpty()} ${st.title.orEmpty()} ${st.description.orEmpty()}"
+
+    /** What the link's name, address and extension say about its sound; null when they say nothing. */
+    private fun statedRank(st: StremioStream): Int? {
+        val label = labelOf(st)
+        val path = st.url.orEmpty().substringBefore('?')
+        val ext = path.substringAfterLast('.', "").lowercase()
         val q = st.info?.quality ?: 0
-        val rank = when {
+        return when {
             (LOSSLESS.containsMatchIn(label) || ext == "flac") && HI_RES.containsMatchIn(label) -> 3000
             q >= 2000 -> 3000
             LOSSLESS.containsMatchIn(label) || ext == "flac" || ext == "alac" || q >= 1000 -> 2000
-            else -> (KBPS.findAll(label).mapNotNull { it.groupValues[1].toIntOrNull() } + q).filter { it in 32..1999 }.maxOrNull()
-                ?: if (ext in setOf("mp3", "m4a", "aac", "mp4", "ogg", "opus")) 128 else 100
+            else -> ((KBPS.findAll(label) + FORMAT_KBPS.findAll(label)).mapNotNull { it.groupValues[1].toIntOrNull() } + q).filter { it in 32..1999 }.maxOrNull()
+                ?: URL_KBPS.find(path)?.groupValues?.get(1)?.toIntOrNull()
         }
-        return if (PREVIEW.containsMatchIn(label)) rank - 10_000 else rank
     }
 
     /** The link to play: the best [qualityRank]; links that are not audio files are skipped. */
@@ -753,15 +787,38 @@ object MusicAddon {
         val url = st.url.orEmpty()
         if (!url.startsWith("http", true) || com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(url)) return 0
         fun ask(headers: Map<String, String>): Int? = try {
-            val b = okhttp3.Request.Builder().url(url).header("Range", "bytes=0-1")
+            val b = okhttp3.Request.Builder().url(url).header("Range", "bytes=0-${FileFacts.HEAD - 1}")
             headers.forEach { (k, v) -> if (!k.equals("range", true) && !k.equals("host", true)) runCatching { b.header(k, v) } }
-            probeClient.newCall(b.build()).execute().use { it.code }
+            probeClient.newCall(b.build()).execute().use { r -> if (r.isSuccessful && heard[url] == null) listen(url, headers, r); r.code }
         } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Throwable) { null }
         val none = ask(emptyMap())
         if (none == null || none in 200..299) return 0
         val h = st.behaviorHints?.proxyHeaders?.request.orEmpty()
         if (h.isNotEmpty()) { val withH = ask(h); if (withH != null && withH in 200..299) return 1 }
         return if (none in 400..499 || none >= 500) -1 else 0
+    }
+
+    /** Notes how the file behind [url] is stored, from the first bytes the check gets anyway. */
+    private fun listen(url: String, headers: Map<String, String>, r: okhttp3.Response) = runCatching {
+        val type = r.header("Content-Type").orEmpty().lowercase()
+        if (type.startsWith("text/") || "mpegurl" in type || "dash" in type) return@runCatching
+        fun bytes(x: okhttp3.Response, n: Int): ByteArray? {
+            val src = x.body?.source() ?: return null
+            runCatching { src.request(n.toLong()) }
+            return src.buffer.readByteArray(minOf(n.toLong(), src.buffer.size))
+        }
+        val total = if (r.code == 206) r.header("Content-Range")?.substringAfter('/')?.trim()?.toLongOrNull() else r.header("Content-Length")?.toLongOrNull()
+        val facts = FileFacts.read(bytes(r, FileFacts.HEAD) ?: return@runCatching, total) { from, n ->
+            if (r.code != 206) null else runCatching {
+                val b = okhttp3.Request.Builder().url(url).header("Range", "bytes=$from-${from + n - 1}")
+                headers.forEach { (k, v) -> if (!k.equals("range", true) && !k.equals("host", true)) runCatching { b.header(k, v) } }
+                probeClient.newCall(b.build()).execute().use { x -> if (x.code == 206) bytes(x, n) else null }
+            }.getOrNull()
+        } ?: return@runCatching
+        // (a video file's bitrate says nothing about its sound)
+        if (type.startsWith("video/") && !facts.lossless && facts.kbps == null && !url.substringBefore('?').endsWith(".m4a", true) && (total ?: 0) > 40_000_000L) return@runCatching
+        if (facts.seconds != null && facts.seconds in 28.0..31.5) { if (samples.size > 3_000) samples.clear(); samples.add(url) }
+        rankOf(facts, total)?.let { if (heard.size > 3_000) heard.clear(); heard[url] = it }
     }
 
     private class Checked(val at: Long, val answer: kotlinx.coroutines.Deferred<Int>)
@@ -802,6 +859,7 @@ object MusicAddon {
     private fun forgetOld(since: Long, links: Set<String?>): Boolean =
         synchronized(linkJobs) { linkJobs.entries.removeIf { (_, j) -> j.at < since && j.links.any { it.url in links } } }
 
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     suspend fun stream(call: ApplicationCall) {
         val rawId = call.parameters["id"].orEmpty()
         awaitPlugins()
@@ -812,10 +870,10 @@ object MusicAddon {
         val started = System.currentTimeMillis()
         fun ranked(all: List<Pair<MainApiWrapper, List<StremioStream>>>) = all.flatMap { (a, links) -> links.filter(::playable).map { a to it } }
             // the right recording first, the best quality among those
-            .sortedWith { x, y ->
-                val kx = rankKey(x.first.name, x.second); val ky = rankKey(y.first.name, y.second)
-                kx.indices.firstNotNullOfOrNull { i -> (ky[i] - kx[i]).takeIf { it != 0 } } ?: 0
-            }
+            // (each key once: what is known of a file can change while the list is being sorted)
+            .map { rankKey(it.first.name, it.second) to it }
+            .sortedWith { (kx, _), (ky, _) -> kx.indices.firstNotNullOfOrNull { i -> ky[i].compareTo(kx[i]).takeIf { it != 0 } } ?: 0 }
+            .map { it.second }
         var all = collectLinks(api, kind, url, others, title, artist, query)
         var ranked = ranked(all)
         // the best link is asked for its first bytes before it is handed out: a dead or refused one (expired, a host that wants the
@@ -828,6 +886,19 @@ object MusicAddon {
             checked = if (ranked.isEmpty()) null else firstWorking(ranked)
         }
         if (ranked.isEmpty()) return call.reply(error("No playable link for this track"), HttpStatusCode.NotFound)
+        // the checks also told how the files really sound: a better one that was checked too goes first. When the chosen one turned
+        // out worse than its name says, or its name says nothing, the checks of the others get a moment to finish
+        val chosen = checked?.first?.second
+        if (chosen != null && ranked.size > 1) {
+            val said = statedRank(chosen)
+            if (said == null || (heard[chosen.url.orEmpty()] ?: said) < said || chosen.url in samples)
+                withTimeoutOrNull(700L) { ranked.distinctBy { it.second.url }.take(4).map { checkLater(it.second) }.forEach { it.await() } }
+        }
+        val again = ranked(all)
+        if (again.first().second.url != checked?.first?.second?.url) again.take(4).firstNotNullOfOrNull { c ->
+            checks[c.second.url.orEmpty()]?.answer?.takeIf { it.isCompleted && !it.isCancelled }?.getCompleted()?.takeIf { it >= 0 }?.let { c to (it == 1) }
+        }?.let { checked = it }
+        ranked = again
         val (bestApi, best) = checked?.first ?: ranked.first() // all refused: nothing to lose
         val needsHelp = checked?.second == true
         readyNext(api, url)
@@ -843,8 +914,10 @@ object MusicAddon {
         val hls = best.info?.linkType.equals("M3U8", true) || rawUrl.substringBefore('?').endsWith(".m3u8", true)
         call.reply(buildJsonObject {
             put("url", outUrl)
-            formatOf(rawUrl, label)?.let { put("format", it) }
-            if (LOSSLESS.containsMatchIn(label)) put("quality", "lossless")
+            // what the file really is, where the check has read it: an MP3 announced as FLAC does not play in every app
+            val real = heard[rawUrl]
+            formatOf(rawUrl, if (real != null && real < 2000) "" else label)?.let { put("format", it) }
+            if (if (real != null) real >= 2000 else LOSSLESS.containsMatchIn(label)) put("quality", "lossless")
             if (hls) put("manifest", "hls")
         })
     }

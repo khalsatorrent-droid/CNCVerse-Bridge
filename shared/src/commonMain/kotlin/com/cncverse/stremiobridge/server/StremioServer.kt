@@ -1442,10 +1442,12 @@ object StremioServer {
             // the running time gives each link's bitrate (size / time); a slow lookup is skipped, the next request has it cached
             // (looked up together with the files' sizes, which the links' own text rarely gives)
             val skipBitrate = type == "tv" || own.isEmpty()
-            val (runtime, fileSizes) = if (skipBitrate) Pair<Int?, Map<String, Long>>(null, emptyMap()) else coroutineScope {
+            val runtime: Int? = if (skipBitrate) null else coroutineScope {
                 val r = async { withTimeoutOrNull(2_500L) { runtimeSec(type, id) } }
-                val z = async { runCatching { SizeProbe.fill(own, 2_500L) }.getOrDefault(emptyMap()) }
-                r.await() to z.await()
+                val z = async { runCatching { SizeProbe.fill(own, 2_500L) } }
+                val h = async { runCatching { PlaylistRate.await(own, 900L) } }
+                z.await(); h.await()
+                r.await()
             }
             // No answer for the running time: a usual length for the kind of title, and the bitrate is shown with a "~"
             val usualSec = when {
@@ -1457,7 +1459,10 @@ object StremioServer {
             val ownFormatted = com.cncverse.stremiobridge.format.StreamFormatter.applyFor(
                 own,
                 com.cncverse.stremiobridge.format.StreamFormatter.contextFromId(type, id)
-                    .copy(runtimeSec = runtime ?: usualSec, runtimeApprox = runtime == null && usualSec != null, sizes = fileSizes,
+                    .copy(runtimeSec = runtime ?: usualSec, runtimeApprox = runtime == null && usualSec != null,
+                        sizes = own.mapNotNull { s -> SizeProbe.known(s.url)?.let { s.url!! to it } }.toMap(),
+                        seconds = own.mapNotNull { s -> SizeProbe.seconds(s.url)?.let { s.url!! to it } }.toMap(),
+                        rates = own.mapNotNull { s -> s.info?.playlist?.let { p -> PlaylistRate.known(p)?.let { p to it } } }.toMap(),
                         preferredLanguages = p.audioLangs.split(',', '/', '|').mapNotNull { AudioLangs.canonical(it) }),
                 null,
             ).associateBy { it.url ?: it.infoHash ?: it.hashCode().toString() }
@@ -1900,6 +1905,7 @@ object StremioServer {
         runCatching {
             if (p.probeHls || p.splitHls) QualityProbe.early(if (p.hideHlsLinks) emptyList() else found)
             if (p.readAudioTracks && !p.hideDirectFiles) MkvProbe.early(found)
+            if (!p.hideDirectFiles) SizeProbe.early(found, mkvToo = !p.readAudioTracks)
             PixeldrainResolver.early(found, p.pixeldrainBypass)
         }
     }

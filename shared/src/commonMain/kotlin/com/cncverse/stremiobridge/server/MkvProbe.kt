@@ -58,7 +58,7 @@ object MkvProbe {
     private val MKV_HINT = Regex("\\.mkv\\b|\\bmkv\\b", RegexOption.IGNORE_CASE)
 
     /** A direct MKV file (by its link or name) whose audio languages are not known yet: only those are read (256 KB each). */
-    private fun candidate(s: StremioStream) =
+    internal fun candidate(s: StremioStream) =
         s.info?.audioLanguages == null && SeekProbe.isDirectFile(s) && !SeekProbe.isDownloadOnlyUrl(s.url) &&
             listOfNotNull(s.url?.substringBefore('?'), s.info?.linkName, s.behaviorHints?.filename, s.title).any { it.contains("mkv", ignoreCase = true) && MKV_HINT.containsMatchIn(it) }
 
@@ -97,7 +97,7 @@ object MkvProbe {
             val f = cached(s.url!!)?.first ?: return@map s
             val info = s.info ?: com.cncverse.stremiobridge.model.StreamInfo()
             // the file's real size feeds the bitrate (SizeProbe), the track list the audio line
-            f.sizeBytes?.let { SizeProbe.remember(s.url!!, it) }
+            f.sizeBytes?.let { SizeProbe.remember(s.url!!, it, f.durationSec) }
             val langs = f.languages?.takeIf { it.isNotEmpty() } ?: return@map s
             s.copy(info = info.copy(audioLanguages = langs))
         }
@@ -242,6 +242,24 @@ object MkvProbe {
             }
         }
         return tracksOffset?.let { Parsed.SeekTo(it, duration) }
+    }
+
+    /** An MKV's / WebM's running time in seconds, from its first bytes [b] (or from where they say it is, through [more]). */
+    internal fun secondsOf(b: ByteArray, more: (Long, Int) -> ByteArray?): Double? {
+        val header = element(b, 0)?.takeIf { it.id == EBML } ?: return null
+        val segment = element(b, header.end.toInt())?.takeIf { it.id == SEGMENT } ?: return null
+        var infoAt: Long? = null
+        for (e in children(b, segment.data, if (segment.unknownSize) Long.MAX_VALUE else segment.end)) when (e.id) {
+            INFO -> { durationOf(b, e)?.let { return it }; return null }
+            SEEK_HEAD -> for (seek in children(b, e.data, e.end).filter { it.id == SEEK }) {
+                val parts = children(b, seek.data, seek.end).toList()
+                val target = parts.firstOrNull { it.id == SEEK_ID }?.let { id -> uint(b, id) }
+                if (target == INFO) parts.firstOrNull { it.id == SEEK_POSITION }?.let { infoAt = segment.data + uint(b, it) }
+            }
+            CLUSTER -> break
+        }
+        val piece = more(infoAt?.takeIf { it + 64 > b.size } ?: return null, 2048) ?: return null
+        return element(piece, 0)?.takeIf { it.id == INFO }?.let { durationOf(piece, it) }
     }
 
     /** Info's Duration (a float in TimestampScale units, 1 ms by default) in seconds. */
