@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.0
 
 Every part of the app was tested with simulations (without a phone, so battery use and pop-ups on a real device are not measured). The most important changes since 1.10.78:
 
