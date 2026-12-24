@@ -109,11 +109,13 @@ object Relay {
 
     private fun linkName(url: String) = (LinkUrl.host(url) ?: "?") + " / " + LinkUrl.lastSegment(url).take(60)
 
-    /** "[Play] <link>: relay | media server (why)", once per link. */
-    internal fun logPlay(id: String, url: String, how: String, why: String = "") {
+    /** "[Play] <link>: relay | media server (why); free proxies: ...", once per link. */
+    internal fun logPlay(id: String, url: String, how: String, why: String = "", hls: Boolean = MediaServer.looksLikeHls(url, null)) {
         if (logged.size > 5_000) logged.clear()
         if (!logged.add(id)) return
-        ServerState.info("[Play] ${linkName(url)}: playing via $how" + if (why.isNotEmpty()) " - $why" else "")
+        val from = TitleLinks.refOf(id)?.provider?.let { "$it, " }.orEmpty()
+        ServerState.info("[Play] $from${linkName(url)}: playing via $how" + (if (why.isNotEmpty()) " - $why" else "") +
+            "; " + MediaServer.proxyNote(url, hls, how == "media server"))
     }
 
     private fun decide(id: String, url: String, kind: String, speedBps: Double?, bitrate: Double?, tookMs: Long, how: String): Int {
@@ -128,13 +130,13 @@ object Relay {
         val sp = speedBps?.takeIf { it > 0 }?.let { mbit(it) } ?: "no data in time"
         val br = bitrate?.let { "~" + mbit(it) } ?: "unknown"
         val why = "$kind, host $sp ($how) vs video $br, decided in $tookMs ms"
-        logPlay(id, url, if (choice == RELAY) "relay" else "media server", why)
+        logPlay(id, url, if (choice == RELAY) "relay" else "media server", why, hls = kind == "HLS")
         return choice
     }
 
     private fun relayNow(id: String, url: String, why: String): Int {
         decisions[id] = RELAY
-        logPlay(id, url, "relay", why)
+        logPlay(id, url, "relay", why, hls = true)
         return RELAY
     }
 
@@ -528,7 +530,7 @@ object Relay {
             if (decisions[id] == null && mediaCan(true)) {
                 val choice = withContext(Dispatchers.IO) { decideHls(id, src, url, finalUrl, text, t0) }
                 if (choice == MEDIA) return MediaServer.servePlaylist(call, id, tok)
-            } else if (decisions[id] == null) logPlay(id, url, "relay")
+            } else if (decisions[id] == null) logPlay(id, url, "relay", hls = true)
         }
         respondPlaylist(call, id, src, finalUrl, text)
     }

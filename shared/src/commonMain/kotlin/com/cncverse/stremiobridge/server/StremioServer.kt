@@ -1761,7 +1761,7 @@ object StremioServer {
             if (beyond) { ServerState.info("[Streams] No next episode to prepare: $id is the last one of its season"); return@launch }
             runCatching {
                 ServerState.info("[Streams] Preparing the next episode in the background: $next" + if (waited > 0) " (after the current episode's search finished)" else "")
-                withContext(pluginDispatcher) { buildStreams(type, next) }
+                withContext(pluginDispatcher) { buildStreams(type, next, newLocalLinks = false) }
             }.onFailure { kotlinx.coroutines.currentCoroutineContext().ensureActive() }
         }
     }
@@ -2029,7 +2029,11 @@ object StremioServer {
             respond(StremioSubtitleResponse(emptyList()))
             return
         }
-        val streams = mediaBaseForRequest().let { b -> withContext(pluginDispatcher) { buildStreams(type, id) }.map { withStreamBase(it, b) } }
+        ServerState.info("[Request] subtitles for $type/$id")
+        // The player asks for subtitles the moment a video opens. Only the subtitles are needed here: asking the extensions with a
+        // local server for new links as well started new sessions on their sites while the old one was being watched - and a site
+        // that allows one session per viewer (Pahenime) ended the one that played.
+        val streams = mediaBaseForRequest().let { b -> withContext(pluginDispatcher) { buildStreams(type, id, newLocalLinks = false) }.map { withStreamBase(it, b) } }
         val subtitles = SubtitleTools.process(streams.flatMap { it.subtitles ?: emptyList() }.distinctBy { it.id }, streamPrefs, mediaBaseForRequest(), isAnime(type, id))
 
         respond(StremioSubtitleResponse(subtitles.map { it.copy(id = cleanText(it.id) ?: "", lang = cleanText(it.lang) ?: "", url = cleanText(it.url) ?: "") }))
@@ -3890,15 +3894,15 @@ object StremioServer {
     }
 
     /** Every extension's answer, with links that arrive JSON-escaped (`https:\/\/host\/x.m3u8`, seen from Anizone) put right. */
-    private suspend fun buildStreams(type: String, id: String): List<StremioStream> =
-        buildStreamsRaw(type, id).map { st ->
+    private suspend fun buildStreams(type: String, id: String, newLocalLinks: Boolean = true): List<StremioStream> =
+        buildStreamsRaw(type, id, newLocalLinks).map { st ->
             val u = st.url
             if (u != null && (u.contains("\\/") || u.contains("\\u0026")))
                 st.copy(url = u.replace("\\/", "/").replace("\\u0026", "&").replace("\\u003d", "="))
             else st
         }
 
-    private suspend fun buildStreamsRaw(type: String, id: String): List<StremioStream> {
+    private suspend fun buildStreamsRaw(type: String, id: String, newLocalLinks: Boolean = true): List<StremioStream> {
         val decoded = StremioIds.decode(id)
         if (decoded != null && decoded.first == TV_GROUP_KEY) return tvGroupStreams(type, decoded.second)
         if (decoded != null) {
@@ -4390,7 +4394,7 @@ object StremioServer {
         }
         // A list from the cache: extensions whose links live on their own local server (ReAnime, GoTaku keep only their
         // last 10-20 streams) hand out fresh links now - their search and episode are cached, only the link step runs (upstream)
-        return if (fetchedHere) aggList else withFreshLocalLinks(aggList, type, id)
+        return if (fetchedHere || !newLocalLinks) aggList else withFreshLocalLinks(aggList, type, id)
     }
 
     /** Extensions whose links point at their own local server (ReAnime, GoTaku...), as last seen. */
@@ -4405,35 +4409,66 @@ object StremioServer {
 
     private val localLinkProviders: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
+    private class LocalRun(val at: Long, val links: kotlinx.coroutines.Deferred<List<StremioStream>>)
+    /** "type:id" (and the extensions) -> the last time their local links were asked for again */
+    private val localRuns = java.util.concurrent.ConcurrentHashMap<String, LocalRun>()
+    private const val LOCAL_RUN_KEEP_MS = 60_000L
+
     private suspend fun withFreshLocalLinks(list: List<StremioStream>, type: String, id: String): List<StremioStream> {
+        // an extension whose link of this very title is being watched right now keeps its links: new ones could end that session
+        val watched = MediaServer.watchedProviders(type, id)
         val apis = loadedApis.filter { api ->
-            api.internalName in localLinkProviders && !isGloballyDisabled(api) && api.supportedTypes.any { it != "tv" }
+            api.internalName in localLinkProviders && !isGloballyDisabled(api) && api.supportedTypes.any { it != "tv" } && api.name !in watched
         }
         if (apis.isEmpty()) return list
         val ext = ExternalIds.parse(id) ?: return list
-        val (title, year) = runCatching { resolveExternal(type, ext) }.getOrNull() ?: return list
-        // an anime opened from a TMDB / IMDb catalog: its Kitsu episode, matched the strict way (both are anime sites)
-        val kitsuId = if (ext.scheme in setOf("imdb", "tmdb", "tvdb") && ext.season != null && ext.episode != null)
+        // Players ask for one list several times at once (over the home address and the tunnel, a retry): one look-up for all of
+        // them. Each used to start its own, and a site that allows one session per viewer ended the links of the one before.
+        val key = "$type:$id:" + (Profiles.current.get()?.id ?: "") + ":" + apis.map { it.internalName }.sorted()
+        val now = System.currentTimeMillis()
+        localRuns.values.removeIf { it.links.isCompleted && now - it.at > LOCAL_RUN_KEEP_MS }
+        val run = localRuns.compute(key) { _, old ->
+            if (old != null && !old.links.isCancelled) old
+            else LocalRun(now, streamSearchScope.async(pluginDispatcher + Profiles.element(), start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                runCatching { localLinksNow(apis, type, id, ext) }.getOrDefault(emptyList())
+            })
+        }!!
+        run.links.start()
+        val fresh = run.links.await()
+        // nothing came: the next request may ask again at once
+        if (fresh.isEmpty()) { localRuns.remove(key, run); return list }
+        // the cached local links of those extensions are replaced by the fresh ones
+        // (only of those that answered: one that did not in time keeps the links it had)
+        val answered = fresh.mapNotNullTo(HashSet()) { it.info?.addonName }
+        val old = list.filterNot { com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(it.url) && it.info?.addonName in answered }
+        return sortStreamsByQuality(old + fresh)
+    }
+
+    /** The Kitsu entry and episode of an anime opened from a TMDB / IMDb catalog ("kitsu:50850:10"), or null. */
+    private suspend fun kitsuIdOf(ext: ExternalId): String? =
+        if (ext.scheme in setOf("imdb", "tmdb", "tvdb") && ext.season != null && ext.episode != null)
             runCatching { imdbIdOf(ext)?.let { tt -> KitsuMap.fromImdb(tt, ext.season, ext.episode) } }.getOrNull()?.let { "kitsu:${it.first}:${it.second}" }
         else null
-        val fresh = withTimeoutOrNull(12_000L) {
+
+    private suspend fun localLinksNow(apis: List<MainApiWrapper>, type: String, id: String, ext: ExternalId): List<StremioStream> {
+        val (title, year) = runCatching { resolveExternal(type, ext) }.getOrNull() ?: return emptyList()
+        // an anime opened from a TMDB / IMDb catalog: its Kitsu episode, matched the strict way (both are anime sites)
+        val kitsuId = kitsuIdOf(ext)
+        // (what the quick ones found is kept when a slow one runs into the limit: it used to be thrown away with it)
+        val found = java.util.concurrent.CopyOnWriteArrayList<StremioStream>()
+        withTimeoutOrNull(12_000L) {
             coroutineScope {
-                apis.map { api ->
-                    async {
-                        try {
-                            if (kitsuId != null) kitsuExactStreams(api, kitsuId, title, year).orEmpty()
+                for (api in apis) launch {
+                    try {
+                        found += if (kitsuId != null) kitsuExactStreams(api, kitsuId, title, year).orEmpty()
                             else doBuildGenericStreamsForApi(api, type, id, title, year)
-                        }
-                        catch (e: kotlinx.coroutines.CancellationException) { throw e }
-                        catch (e: Throwable) { emptyList() }
                     }
-                }.awaitAll().flatten()
+                    catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                    catch (e: Throwable) { }
+                }
             }
-        }.orEmpty().filter { com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(it.url) }
-        if (fresh.isEmpty()) return list
-        // the cached local links of those extensions are replaced by the fresh ones
-        val old = list.filterNot { com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(it.url) && apis.any { a -> a.name == it.info?.addonName } }
-        return sortStreamsByQuality(old + fresh)
+        }
+        return found.filter { com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(it.url) }
     }
 
     private class GoodList(val at: Long, val streams: List<StremioStream>)
@@ -4549,20 +4584,22 @@ object StremioServer {
     private val localTitleCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /**
-     * A fresh link for a file whose host refuses it now (it ran out during a long pause): the extension that found it searches
-     * the title again, past every saved result. Movies and series only (anime finds its entries another way).
+     * A fresh link for a file or stream whose host refuses it now (it ran out during a long pause, its session ended): the
+     * extension that found it searches the title again, past every saved result - an anime the way its list was made.
      */
-    private suspend fun freshLinksFor(ref: TitleLinks.Ref): List<MediaSource> = withContext(ref.ctx) {
-        if (ref.type != "movie" && ref.type != "series") return@withContext emptyList()
+    private suspend fun freshLinksFor(ref: TitleLinks.Ref): List<TitleLinks.Fresh> = withContext(ref.ctx) {
+        if (ref.type != "movie" && ref.type != "series" && ref.type != "anime") return@withContext emptyList()
         val provider = ref.provider ?: return@withContext emptyList()
         val ext = ExternalIds.parse(ref.id) ?: return@withContext emptyList()
         val (title, year) = resolveExternal(ref.type, ext) ?: return@withContext emptyList()
         val apis = loadedApis.filter { it.name == provider && !isGloballyDisabled(it) }
+        val kitsuId = if (ref.type == "movie") null else kitsuIdOf(ext)
         apis.flatMap { api ->
-            runCatching { doBuildGenericStreamsForApi(api, ref.type, ref.id, title, year) }.getOrDefault(emptyList())
+            val exact = if (kitsuId != null) runCatching { kitsuExactStreams(api, kitsuId, title, year) }.getOrNull().orEmpty() else emptyList()
+            exact.ifEmpty { runCatching { doBuildGenericStreamsForApi(api, ref.type, ref.id, title, year) }.getOrDefault(emptyList()) }
         }.mapNotNull { st ->
             val u = st.url?.takeIf { it.startsWith("http") } ?: return@mapNotNull null
-            MediaSource(u, st.behaviorHints?.proxyHeaders?.request.orEmpty())
+            TitleLinks.Fresh(MediaSource(u, st.behaviorHints?.proxyHeaders?.request.orEmpty()), TitleLinks.labelOf(st))
         }
     }
 
