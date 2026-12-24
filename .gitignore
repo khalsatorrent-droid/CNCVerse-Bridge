@@ -18,3 +18,7 @@ serverApp/dist/
 key/
 *.jks
 *.keystore
+
+# output of local test builds
+/out/
+/gen/
