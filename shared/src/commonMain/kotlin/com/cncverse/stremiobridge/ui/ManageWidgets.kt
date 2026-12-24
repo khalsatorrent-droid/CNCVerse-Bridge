@@ -27,7 +27,12 @@ private val fallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.Default
  * keep going when the user switches tabs.
  */
 fun launchBackground(block: suspend CoroutineScope.() -> Unit) {
-    (BridgeRuntime.appScope ?: fallbackScope).launch(Dispatchers.IO, block = block)
+    (BridgeRuntime.appScope ?: fallbackScope).launch(Dispatchers.IO) {
+        // a failure here must not close the app
+        try { block() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Throwable) {
+            com.cncverse.stremiobridge.state.ServerState.error("That did not work: ${e.message ?: e::class.simpleName}")
+        }
+    }
 }
 
 @Composable

@@ -336,7 +336,8 @@ private fun RowScope.BottomNavItem(
         Text(
             dest.label,
             color = color,
-            fontSize = 10.sp,
+            // five words side by side: they grow only a little with the phone's text size, or they would be cut off
+            fontSize = with(androidx.compose.ui.platform.LocalDensity.current) { minOf(10.sp.toPx(), 11.dp.toPx()).toSp() },
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             softWrap = false,

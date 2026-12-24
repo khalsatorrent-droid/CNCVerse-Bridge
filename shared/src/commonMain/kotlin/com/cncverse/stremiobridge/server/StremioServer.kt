@@ -969,10 +969,14 @@ object StremioServer {
     }
     private val JSON_HEAD = object : io.ktor.http.content.OutgoingContent.NoContent() { override val contentType = ContentType.Application.Json }
 
-    /** Runs [block] as the profile named in the link (/u/{profileId}/…), or as the main profile. */
+    /** Runs [block] as the profile named in the link (/u/{profileId}/…), or as the main profile when there is none in it. */
     private suspend fun ApplicationCall.asProfile(block: suspend () -> Unit) {
         // the NSFW link answers only while it is switched on (never as the main add-on)
-        if (parameters["profileId"] == Profiles.NSFW_ID && !Profiles.nsfwAddon) return respond(HttpStatusCode.NotFound)
+        val asked = parameters["profileId"]
+        if (asked == Profiles.NSFW_ID && !Profiles.nsfwAddon) return respond(HttpStatusCode.NotFound)
+        // the link of a deleted profile stops (it must not turn into the main add-on with every extension);
+        // while profiles are switched off, the links of those kept act as the main add-on
+        if (asked != null && asked != Profiles.NSFW_ID && !Profiles.exists(asked)) return respond(HttpStatusCode.NotFound)
         Profiles.run(Profiles.find(parameters["profileId"])) { block() }
     }
 
@@ -2881,6 +2885,17 @@ object StremioServer {
     private val imdbOfMovie = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** The IMDb id of a movie or series id (tt as is; tmdb / tvdb through TMDB's external ids), or null. */
+    /** The (type, id) other add-ons know a title by: "tt123" / "tt123:2:5" for a TMDB or anime id; null when it is one already or there is none. */
+    private suspend fun imdbFormOf(type: String, id: String, altId: kotlinx.coroutines.Deferred<String?>): Pair<String, String>? {
+        val ext = ExternalIds.parse(id) ?: return null
+        if (ext.scheme == "imdb") return null
+        val known = if (ext.scheme == "tmdb") id else altId.await() ?: return null
+        val e = ExternalIds.parse(known) ?: return null
+        val t = if (type == "movie" && e.episode == null) "movie" else "series"
+        val tt = (if (e.scheme == "imdb") e.key else withTimeoutOrNull(8_000L) { runCatching { imdbOfAny(t, e) }.getOrNull() }) ?: return null
+        return t to (if (e.episode != null) "$tt:${e.season ?: 1}:${e.episode}" else tt)
+    }
+
     private suspend fun imdbOfAny(type: String, ext: ExternalId): String? {
         if (ext.scheme == "imdb") return ext.key
         if (type != "movie") return imdbIdOf(ext)
@@ -4242,7 +4257,10 @@ object StremioServer {
                     streamSearchScope.launch {
                         withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
                             try {
-                                val got = UpstreamAddons.fetch(up, type, id)
+                                // most add-ons only know IMDb ids: asked with a TMDB or anime id they answer with nothing
+                                val got = UpstreamAddons.fetch(up, type, id).ifEmpty {
+                                    imdbFormOf(type, id, altIdJob)?.let { (t2, tt) -> UpstreamAddons.fetch(up, t2, tt) }.orEmpty()
+                                }
                                 accumulated.addAll(got)
                                 status.counts[up.name] = got.size
                                 ServerState.info("[Upstream] ${up.name}: ${got.size} stream(s)")
@@ -4307,11 +4325,13 @@ object StremioServer {
                         val open = stages.filter { !it.done }
                         val youngest = open.minOfOrNull { if (it.startedAt == 0L) 0L else now - it.startedAt } ?: Long.MAX_VALUE
                         val withLinks = status.counts.count { it.value > 0 }
-                        if (waitAll && UpstreamAddons.active().isEmpty() && AnswerTiming.onlyHangingLeft(withLinks, now - lastNewAt, turns.queued, open.count { it.linking }, youngest)) break
+                        // (another add-on gets ten seconds; one that hangs no longer than that)
+                        val othersDone = t >= 10_000L || jobs.drop(activePlugins.size).none { it.isActive }
+                        if (waitAll && othersDone && AnswerTiming.onlyHangingLeft(withLinks, now - lastNewAt, turns.queued, open.count { it.linking }, youngest)) break
                         if (!waitAll && firstFoundAt != 0L) {
                             if (animeForSearch != null) { if (AnswerTiming.answerAnime(t, withLinks, now - firstFoundAt, now - lastNewAt)) break }
                             else if (AnswerTiming.answerNow(t, withLinks, now - lastNewAt)) break
-                            if (UpstreamAddons.active().isEmpty() &&
+                            if (othersDone &&
                                 AnswerTiming.nothingPromisingLeft(t, withLinks, now - lastNewAt, turns.queued, open.count { it.linking }, youngest)) break
                         }
                         // Never later than ANSWER_CAP after the request arrived (searching the title already took time) -

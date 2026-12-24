@@ -83,6 +83,9 @@ object Profiles {
         else -> list.firstOrNull { it.id == id }
     }
 
+    /** True for a profile that was made and not deleted (also while profiles are switched off). */
+    fun exists(id: String): Boolean = list.any { it.id == id }
+
     fun load(cacheDir: String) {
         val f = File(cacheDir, "profiles.json").also { file = it }
         if (!f.exists()) return
