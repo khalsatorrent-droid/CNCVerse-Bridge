@@ -40,6 +40,16 @@ internal object AnswerTiming {
             else -> false
         }
 
+    /**
+     * "Show results once, after all extensions answered": whether the extensions still busy are only sites that hang. Every extension
+     * has had its turn, the ones that have the title have handed over their links, and the others have been looking for it for
+     * [HANGING_MS] without a match. Without this the list came at the 32 s limit nearly every time, although nothing was added to it
+     * for the last ten to twenty seconds: in a long list of extensions there is always one whose site does not answer.
+     */
+    fun onlyHangingLeft(withLinks: Int, quietMs: Long, queued: Int, linking: Int, youngestSearchMs: Long): Boolean =
+        withLinks > 0 && queued == 0 && linking == 0 && quietMs >= QUIET_MS && youngestSearchMs >= HANGING_MS
+    const val HANGING_MS = 10_000L
+
     /** Anime: from 8 s on once the flow pauses, at 16 s in any case (it used to be 4 s after the first link, with a few of the links). */
     fun answerAnime(searchedMs: Long, withLinks: Int, sinceFirstMs: Long, quietMs: Long): Boolean = when {
         withLinks <= 0 || sinceFirstMs < 3_000L -> false

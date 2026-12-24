@@ -4292,13 +4292,15 @@ object StremioServer {
                         // Something found: movies and series answer once enough extensions have given links and no new link has come
                         // for a moment, or at 22 s (see AnswerTiming). Anime keeps its earlier rule.
                         if (accumulated.size != lastCount) { lastCount = accumulated.size; lastNewAt = now }
+                        val open = stages.filter { !it.done }
+                        val youngest = open.minOfOrNull { if (it.startedAt == 0L) 0L else now - it.startedAt } ?: Long.MAX_VALUE
+                        val withLinks = status.counts.count { it.value > 0 }
+                        if (waitAll && UpstreamAddons.active().isEmpty() && AnswerTiming.onlyHangingLeft(withLinks, now - lastNewAt, turns.queued, open.count { it.linking }, youngest)) break
                         if (!waitAll && firstFoundAt != 0L) {
-                            val withLinks = status.counts.count { it.value > 0 }
                             if (animeForSearch != null) { if (AnswerTiming.answerAnime(t, withLinks, now - firstFoundAt, now - lastNewAt)) break }
                             else if (AnswerTiming.answerNow(t, withLinks, now - lastNewAt)) break
-                            val open = stages.filter { !it.done }
-                            if (UpstreamAddons.active().isEmpty() && AnswerTiming.nothingPromisingLeft(t, withLinks, now - lastNewAt, turns.queued, open.count { it.linking },
-                                    open.minOfOrNull { if (it.startedAt == 0L) 0L else now - it.startedAt } ?: Long.MAX_VALUE)) break
+                            if (UpstreamAddons.active().isEmpty() &&
+                                AnswerTiming.nothingPromisingLeft(t, withLinks, now - lastNewAt, turns.queued, open.count { it.linking }, youngest)) break
                         }
                         // Never later than ANSWER_CAP after the request arrived (searching the title already took time) -
                         // but the providers always get STREAM_MIN_WINDOW_MS first: when the title lookup used up the
