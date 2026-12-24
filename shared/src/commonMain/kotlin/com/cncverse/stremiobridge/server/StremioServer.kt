@@ -3259,7 +3259,8 @@ object StremioServer {
                     description = "${ms.size} sources of this channel",
                 )
             }
-        }
+            // (a channel first found as "IN: STAR PLUS" stands under S, not under I)
+        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { m -> m.name.replace(LEADING_SYMBOLS, "").trim().ifEmpty { m.name } })
     }
 
     /**

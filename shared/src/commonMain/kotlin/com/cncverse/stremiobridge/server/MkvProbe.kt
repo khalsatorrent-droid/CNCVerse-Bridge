@@ -33,6 +33,7 @@ object MkvProbe {
     private const val BUDGET_MS = 2_500L
     private const val HEAD_BYTES = 256 * 1024
     private const val TRACKS_BYTES = 128 * 1024
+    private const val MAX_TRACKS_BYTES = 2L * 1024 * 1024
 
     /** What one read of a file's start told. */
     class Facts(val languages: List<String>?, val sizeBytes: Long?, val durationSec: Double?) {
@@ -133,7 +134,7 @@ object MkvProbe {
                 val facts = when (val r = parse(head.bytes)) {
                     is Parsed.Tracks -> Facts(r.languages, head.total, r.durationSec)
                     is Parsed.SeekTo -> Facts(
-                        if (!head.ranged) null else fetch(s, r.offset, TRACKS_BYTES)?.bytes?.let { tracksAt(it) },
+                        if (!head.ranged) null else fetch(s, r.offset, r.length)?.bytes?.let { tracksAt(it) },
                         head.total, r.durationSec,
                     )
                     null -> Facts(null, head.total, null) // not an MKV: its size is still worth having
@@ -167,7 +168,7 @@ object MkvProbe {
         abstract val durationSec: Double?
         class Tracks(val languages: List<String>, override val durationSec: Double? = null) : Parsed()
         /** The track list is not in the bytes read; it starts at this file offset. */
-        class SeekTo(val offset: Long, override val durationSec: Double? = null) : Parsed()
+        class SeekTo(val offset: Long, override val durationSec: Double? = null, val length: Int = TRACKS_BYTES) : Parsed()
     }
 
     /** Variable-length integer at [pos]: (value, length). IDs keep their length marker, sizes don't. */
@@ -223,10 +224,15 @@ object MkvProbe {
         val segEnd = if (segment.unknownSize) Long.MAX_VALUE else segment.end
         var tracksOffset: Long? = null
         var duration: Double? = null
+        var at = segment.data
         for (e in children(b, segment.data, segEnd)) {
+            // (where this element starts: its id and size come before its data)
+            val start = at.also { at = minOf(e.end, Int.MAX_VALUE.toLong()).toInt() }
             when (e.id) {
                 INFO -> duration = durationOf(b, e)
-                TRACKS -> return Parsed.Tracks(audioLanguages(b, e), duration)
+                // cut off in the middle (many subtitle tracks bring long headers): read again as a whole, or the tracks at its end are missing
+                TRACKS -> return if (e.end > b.size && e.size in 1..MAX_TRACKS_BYTES) Parsed.SeekTo(start.toLong(), duration, (e.end - start).toInt())
+                    else Parsed.Tracks(audioLanguages(b, e), duration)
                 SEEK_HEAD -> for (seek in children(b, e.data, e.end).filter { it.id == SEEK }) {
                     val parts = children(b, seek.data, seek.end).toList()
                     val target = parts.firstOrNull { it.id == SEEK_ID }?.let { id -> (0 until id.size.toInt()).fold(0L) { v, i -> (v shl 8) or (b[id.data + i].toLong() and 0xFF) } }

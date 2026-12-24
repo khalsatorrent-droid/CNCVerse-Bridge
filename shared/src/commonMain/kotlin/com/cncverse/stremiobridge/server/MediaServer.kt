@@ -638,6 +638,13 @@ object MediaServer {
         // left as it was, though the player could not tell it is a playlist: it goes out through the relay, whose address
         // ends in ".m3u8" (whatever the relay / media server settings say; the relay passes it through, nothing is stored)
         if (out.url == s.url && isHiddenHls(s)) Relay.rewrite(s, base, forWeb, runtimeMin, force = true)?.let { return it }
+        // The website plays in a browser, which cannot send an extension's headers and reads a playlist only from a server that allows
+        // it: such a link has to come through this bridge, or it does not play there at all (whatever the two switches say)
+        if (forWeb && out.url == s.url && s.url != null) {
+            val headers = s.behaviorHints?.proxyHeaders?.request.orEmpty()
+            if (looksLikeHls(s.url, s.info?.linkType) || (headers.isNotEmpty() && HeaderNeed.verdict(s.url, headers) != false))
+                Relay.rewrite(s, base, forWeb, runtimeMin, force = true)?.let { return it }
+        }
         return out
     }
 
