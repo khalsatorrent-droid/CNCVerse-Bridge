@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.1
 
 Better playback from hosts that allow only a few connections or slow down over time (for example the "fsl" workers.dev links).
 
