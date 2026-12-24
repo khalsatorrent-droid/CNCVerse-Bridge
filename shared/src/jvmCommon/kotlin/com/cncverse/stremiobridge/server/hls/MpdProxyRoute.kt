@@ -35,7 +35,7 @@ private suspend fun handleMpdProxy(call: ApplicationCall, converter: MpdConverte
     var mpdUrl: String? = null
     try {
         val destinationUrl = call.parameters["d"] ?: call.parameters["url"]
-            ?: return call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'd' or 'url' parameter"))
+            ?: return call.respondText("Missing 'd' or 'url' parameter", status = HttpStatusCode.BadRequest)
 
         // Strip trailing '?' or '&' — Jio/Akamai stream URLs sometimes end with a bare '?'
         // which gets URL-decoded and included in the __hdnea__ HMAC query value, corrupting
@@ -100,7 +100,7 @@ private suspend fun handleMpdProxy(call: ApplicationCall, converter: MpdConverte
         respondGeoBlocked(call, e)
     } catch (e: Exception) {
         ServerState.warn("MPD_PROXY_ERR: ${e.message} | url=$mpdUrl")
-        try { call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "MPD proxy error: ${e.message}")) } catch (_: Exception) {}
+        try { call.respondText("MPD proxy error: ${e.message}", status = HttpStatusCode.InternalServerError) } catch (_: Exception) {}
     }
 }
 
@@ -135,7 +135,7 @@ private val SRT_TIME_RX = Regex("\\d{1,2}:\\d{2}:\\d{2},\\d{1,3}\\s*-->")
 private suspend fun handleSubtitleProxy(call: ApplicationCall) {
     try {
         val destinationUrl = call.request.queryParameters["url"]
-            ?: return call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'url' parameter"))
+            ?: return call.respondText("Missing 'url' parameter", status = HttpStatusCode.BadRequest)
             
         val decodedUrl = HttpClientManager.urlParam(destinationUrl)
         if (!com.cncverse.stremiobridge.server.OutsideAccess.allows(call, decodedUrl)) return call.respond(HttpStatusCode.Forbidden)
@@ -178,6 +178,6 @@ private suspend fun handleSubtitleProxy(call: ApplicationCall) {
         respondGeoBlocked(call, e)
     } catch (e: Exception) {
         ServerState.warn("SUBTITLE_PROXY_ERR: ${e.message}")
-        try { call.respond(HttpStatusCode.InternalServerError, mapOf("error" to "Subtitle proxy error: ${e.message}")) } catch (_: Exception) {}
+        try { call.respondText("Subtitle proxy error: ${e.message}", status = HttpStatusCode.InternalServerError) } catch (_: Exception) {}
     }
 }

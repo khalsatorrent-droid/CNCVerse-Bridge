@@ -260,7 +260,7 @@ object WebSite {
                 }
             }
             if (!allowed) return@post call.respond(HttpStatusCode.TooManyRequests)
-            val pw = call.receiveParameters()["password"].orEmpty()
+            val pw = with(WebConfigure) { call.form() }["password"].orEmpty()
             val ok = prefs.password.length >= 4 &&
                 MessageDigest.isEqual(pw.toByteArray(), prefs.password.toByteArray())
             if (!ok) {

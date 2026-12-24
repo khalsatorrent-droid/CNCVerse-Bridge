@@ -302,7 +302,25 @@ object StremioServer {
             .getOrDefault(StreamPrefs())
     }
 
+    private val allFieldsJson = kotlinx.serialization.json.Json { encodeDefaults = true; ignoreUnknownKeys = true }
+
+    /**
+     * [edited] as a settings screen wants it saved, on top of what is saved now: only what was changed on that screen since it was
+     * opened ([opened]) counts. The app's screen used to write everything it had loaded, and undid what the configure page had
+     * changed in the meantime.
+     */
+    internal fun mergePrefs(opened: StreamPrefs, edited: StreamPrefs): StreamPrefs {
+        fun fields(p: StreamPrefs) = allFieldsJson.encodeToJsonElement(StreamPrefs.serializer(), p) as kotlinx.serialization.json.JsonObject
+        val was = fields(opened); val mine = fields(edited)
+        return allFieldsJson.decodeFromJsonElement(StreamPrefs.serializer(), kotlinx.serialization.json.JsonObject(fields(streamPrefs).mapValues { (k, now) -> mine[k]?.takeIf { it != was[k] } ?: now }))
+    }
+
+    /** One change at a time: two saves at the same moment each started from the old settings, and the second undid the first. */
+    @Synchronized
+    fun changeStreamPrefs(change: (StreamPrefs) -> StreamPrefs) = updateStreamPrefs(change(streamPrefs))
+
     /** Validates, applies and saves [p]. */
+    @Synchronized
     fun updateStreamPrefs(p: StreamPrefs) {
         val max = p.maxSizeGb.coerceIn(0.0, 1000.0)
         val min = p.minSizeGb.coerceIn(0.0, 1000.0).let { if (max > 0 && it > max) max else it }

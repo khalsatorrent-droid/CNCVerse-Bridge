@@ -59,3 +59,21 @@ class SavedLinksTest {
         assertEquals("http://192.168.1.5:${port + 7}/proxy/mpd/manifest.m3u8?d=https%3A%2F%2Fx%2Fa.mpd", other.url)
     }
 }
+
+class StreamPrefsMergeTest {
+    /** The app's settings screen, opened before the configure page saved something, keeps what the page saved. */
+    @Test
+    fun onlyWhatWasChangedHereIsSaved() {
+        val before = StremioServer.streamPrefs
+        try {
+            val opened = StremioServer.streamPrefs.copy(minResolution = "", audioLangs = "", sortBy = "default")
+            StremioServer.updateStreamPrefs(opened.copy(minResolution = "720p", audioLangs = "hi"))
+            StremioServer.changeStreamPrefs { StremioServer.mergePrefs(opened, opened.copy(sortBy = "size", audioLangs = "en")) }
+            val now = StremioServer.streamPrefs
+            assertEquals("720p", now.minResolution); assertEquals("size", now.sortBy); assertEquals("en", now.audioLangs)
+            // back to the default is a change too
+            StremioServer.changeStreamPrefs { StremioServer.mergePrefs(now, now.copy(minResolution = "")) }
+            assertEquals("", StremioServer.streamPrefs.minResolution); assertEquals("size", StremioServer.streamPrefs.sortBy)
+        } finally { StremioServer.updateStreamPrefs(before) }
+    }
+}

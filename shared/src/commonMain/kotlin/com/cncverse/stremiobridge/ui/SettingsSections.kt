@@ -464,6 +464,7 @@ fun DnsCard() {
 @Composable
 fun StreamsCard() {
     var p by remember { mutableStateOf(StremioServer.streamPrefs) }
+    var opened by remember { mutableStateOf(p) }
     var minGb by remember { mutableStateOf(p.minSizeGb.takeIf { it > 0 }?.toString().orEmpty()) }
     var maxGb by remember { mutableStateOf(p.maxSizeGb.takeIf { it > 0 }?.toString().orEmpty()) }
     var maxPer by remember { mutableStateOf(p.maxStreamsPerResolution.takeIf { it > 0 }?.toString().orEmpty()) }
@@ -710,22 +711,16 @@ fun StreamsCard() {
 
         Spacer(Modifier.height(8.dp))
         ActionButton("Save", primary = true) {
-            StremioServer.updateStreamPrefs(
-                p.copy(
-                    maxStreamsPerResolution = maxPer.toIntOrNull() ?: 0,
-                    minSizeGb = minGb.toDoubleOrNull() ?: 0.0,
-                    maxSizeGb = maxGb.toDoubleOrNull() ?: 0.0,
-                    subtitleOffsetMs = subOffset.toIntOrNull() ?: 0,
-                ).let { n ->
-                    // the Catalogs card's settings may have changed since this card was opened: keep them
-                    val cur = StremioServer.streamPrefs
-                    n.copy(
-                        disabledCatalogs = cur.disabledCatalogs, combineTv = cur.combineTv, combineShortDrama = cur.combineShortDrama,
-                        shortDramaOn = cur.shortDramaOn, shortDramaOff = cur.shortDramaOff, tvOff = cur.tvOff,
-                    )
-                }
+            // What the Catalogs card or the configure page changed since this card was opened stays (mergePrefs)
+            val mine = p.copy(
+                maxStreamsPerResolution = maxPer.toIntOrNull() ?: 0,
+                minSizeGb = minGb.replace(',', '.').toDoubleOrNull() ?: 0.0,
+                maxSizeGb = maxGb.replace(',', '.').toDoubleOrNull() ?: 0.0,
+                subtitleOffsetMs = subOffset.toIntOrNull() ?: 0,
             )
+            StremioServer.changeStreamPrefs { StremioServer.mergePrefs(opened, mine) }
             p = StremioServer.streamPrefs
+            opened = p
             saved = "Saved — applies to the next stream request"
         }
         saved?.let { Text(it, color = Green400, fontSize = 11.sp, modifier = Modifier.padding(top = 4.dp)) }

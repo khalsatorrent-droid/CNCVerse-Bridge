@@ -1,5 +1,6 @@
 package com.cncverse.stremiobridge.format
 
+import com.cncverse.stremiobridge.server.Remembered
 import com.cncverse.stremiobridge.state.writeTextAtomic
 import com.cncverse.stremiobridge.model.StreamInfo
 import com.cncverse.stremiobridge.model.StremioStream
@@ -357,24 +358,41 @@ object StreamVariables {
 
     /** The audio languages of a stream: its own tracks (read from the stream), then the ones its names mention. */
     fun languagesOf(stream: StremioStream): List<String> {
+        val own = stream.info?.audioLanguages.orEmpty()
         val text = listOfNotNull(stream.info?.linkName ?: stream.title, stream.name?.substringBeforeLast('\n', "")?.takeIf { it.isNotBlank() }, stream.name).joinToString(" ")
-        val spoken = SUBTITLE_LANGUAGE_RX.replace(text, " ")
-        return (stream.info?.audioLanguages.orEmpty() + LANGUAGES.filter { (_, r) -> r.containsMatchIn(spoken) }.map { it.first }).distinct()
+        val named = namedLanguages.of(text) {
+            val spoken = if (it.contains("sub", ignoreCase = true)) SUBTITLE_LANGUAGE_RX.replace(it, " ") else it
+            val found = LANGUAGE_RX.findAll(spoken).mapTo(HashSet()) { m -> m.value.lowercase() }
+            if (found.isEmpty()) emptyList() else LANGUAGES.filter { l -> l.lowercase() in found }
+        }
+        return if (own.isEmpty()) named else (own + named).distinct()
     }
+
+    // What the names say is worked out once per name: the same lists are sent again and again (going back to the title, the next
+    // profile, the website), and a hundred searches in every name of 200 links took over a second on a TV stick each time
+    private val namedLanguages = Remembered<List<String>>()
+    private val namedTags = Remembered<List<String>>(6_000)
+    private val namedResolution = Remembered<String>()
+    private val namedFile = Remembered<String>()
+    private val namedKind = Remembered<Pair<String, String>>()
 
     private val LANGUAGES = listOf(
         "Hindi", "English", "Tamil", "Telugu", "Malayalam", "Kannada", "Bengali", "Marathi", "Punjabi",
         "Gujarati", "Urdu", "Japanese", "Korean", "Chinese", "Mandarin", "Cantonese", "Spanish", "French",
         "German", "Italian", "Portuguese", "Russian", "Arabic", "Turkish", "Thai", "Indonesian", "Vietnamese",
         "Filipino", "Tagalog", "Polish", "Dutch", "Swedish", "Persian", "Hebrew", "Greek", "Ukrainian",
-    ).map { it to rx(it) }
+    )
+    private val LANGUAGE_RX = rx(LANGUAGES.joinToString("|"))
 
     /** "English Subbed", "[English Sub]", "Subtitles: English": the language of the subtitles, not of the sound. */
-    private val SUBTITLE_LANGUAGE_RX = LANGUAGES.joinToString("|") { it.first }.let { l ->
+    private val SUBTITLE_LANGUAGE_RX = LANGUAGES.joinToString("|").let { l ->
         Regex("(?<![A-Za-z0-9])(?:(?:$l)[ ._-]?(?:(?:hard|soft)[ ._-]?)?sub(?:s|bed|titles?|titled)?(?!\\w|\\s?:)|sub(?:s|titles?)?\\s?:\\s?(?:$l)(?:\\s?[,/&+]\\s?(?:$l))*)(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
     }
 
-    private fun tags(text: String, table: List<Pair<String, Regex>>, firstOnly: Boolean = false): List<String> {
+    private fun tags(text: String, table: List<Pair<String, Regex>>, firstOnly: Boolean = false): List<String> =
+        if (text.isBlank()) emptyList() else namedTags.of(table[0].first + "|" + text) { tagsNow(text, table) }.let { if (firstOnly) it.take(1) else it }
+
+    private fun tagsNow(text: String, table: List<Pair<String, Regex>>): List<String> {
         val found = table.filter { (_, r) -> r.containsMatchIn(text) }.map { it.first }
         // Keep the most specific of overlapping tags (HDR10+ over HDR10 over HDR, DTS-HD over DTS, DD+ over DD)
         val pruned = found.filterNot { t ->
@@ -383,7 +401,7 @@ object StreamVariables {
                 (t == "DTS" && "DTS-HD" in found) ||
                 (t == "DD" && "DD+" in found)
         }
-        return if (firstOnly) pruned.take(1) else pruned
+        return pruned
     }
 
     private fun resolutionFrom(quality: Int?, vararg texts: String?): String? {
@@ -392,17 +410,21 @@ object StreamVariables {
             quality >= 1080 -> "1080p"; quality >= 720 -> "720p"; quality >= 576 -> "576p"; quality >= 540 -> "540p"
             quality >= 480 -> "480p"; quality >= 360 -> "360p"; else -> "${quality}p"
         }
-        for (t in texts) {
-            if (t.isNullOrBlank()) continue
-            RES_RX.find(t)?.let { return it.groupValues[1] + "p" }
-            if (UHD_RX.containsMatchIn(t)) return "2160p"
-            if (FHD_RX.containsMatchIn(t)) return "1080p"
-            FRAME_RX.find(t)?.let { m ->
-                val w = m.groupValues[1].toInt(); val h = m.groupValues[2].toInt()
-                if (w > h && w >= 426) return when { w >= 3200 || h >= 2000 -> "2160p"; w >= 2400 -> "1440p"; w >= 1700 || h >= 1000 -> "1080p"; w >= 1100 || h >= 700 -> "720p"; w >= 700 -> "480p"; else -> "360p" }
-            }
-        }
+        for (t in texts) if (!t.isNullOrBlank()) namedResolution.of(t) { resolutionIn(it).orEmpty() }.ifEmpty { null }?.let { return it }
         return null
+    }
+
+    private fun resolutionIn(t: String): String? {
+        RES_RX.find(t)?.let { return it.groupValues[1] + "p" }
+        if (UHD_RX.containsMatchIn(t)) return "2160p"
+        if (FHD_RX.containsMatchIn(t)) return "1080p"
+        val m = FRAME_RX.find(t) ?: return null
+        val w = m.groupValues[1].toInt(); val h = m.groupValues[2].toInt()
+        if (w <= h || w < 426) return null
+        return when {
+            w >= 3200 || h >= 2000 -> "2160p"; w >= 2400 -> "1440p"; w >= 1700 || h >= 1000 -> "1080p"
+            w >= 1100 || h >= 700 -> "720p"; w >= 700 -> "480p"; else -> "360p"
+        }
     }
 
     private fun parseSizeMatch(m: MatchResult): Long? {
@@ -482,7 +504,10 @@ object StreamVariables {
      * the right one: the last part of the link's path, a file name carried in the link's query (?file=...), or the
      * link's own name when that is a file name. Null for adaptive streams, magnets and links without a file name.
      */
-    fun fileNameOf(stream: StremioStream): String? {
+    fun fileNameOf(stream: StremioStream): String? =
+        namedFile.of(stream.url.orEmpty() + "\n" + stream.info?.linkName + "\n" + stream.title) { fileNameNow(stream).orEmpty() }.ifEmpty { null }
+
+    private fun fileNameNow(stream: StremioStream): String? {
         val url = stream.url
         if (url != null && url.startsWith("http", ignoreCase = true)) {
             val uri = runCatching { java.net.URI(url) }.getOrNull()
@@ -538,24 +563,30 @@ object StreamVariables {
         return h
     }
 
-    /** "Dub" / "Sub" for anime links the extension labelled; null when it did not say. */
-    fun audioKindOf(stream: StremioStream): String? {
-        val t = listOfNotNull(stream.info?.linkName, stream.title, stream.name, stream.info?.source).joinToString(" ")
-        return when {
-            DUB_RX.containsMatchIn(t) -> "Dub"
-            SUB_RX.containsMatchIn(t) || HARDSUB_RX.containsMatchIn(t) || SOFTSUB_RX.containsMatchIn(t) -> "Sub"
-            else -> null
+    /** ("Dub" / "Sub" / "", "Hardsub" / "Softsub" / "") as the link's names say it. */
+    private fun kindOf(stream: StremioStream): Pair<String, String> =
+        namedKind.of(listOfNotNull(stream.info?.linkName, stream.title, stream.name, stream.info?.source).joinToString(" ")) { t ->
+            val sub = t.contains("sub", ignoreCase = true)
+            val hard = sub && HARDSUB_RX.containsMatchIn(t)
+            val soft = sub && SOFTSUB_RX.containsMatchIn(t)
+            val kind = when {
+                t.contains("dub", ignoreCase = true) && DUB_RX.containsMatchIn(t) -> "Dub"
+                hard || soft || sub && SUB_RX.containsMatchIn(t) -> "Sub"
+                else -> ""
+            }
+            kind to (if (hard) "Hardsub" else if (soft) "Softsub" else "")
         }
-    }
+
+    /** "Dub" / "Sub" for anime links the extension labelled; null when it did not say. */
+    fun audioKindOf(stream: StremioStream): String? = kindOf(stream).first.ifEmpty { null }
 
     /** "Hardsub" (subtitles burned into the video) or "Softsub"; null when unknown. */
     fun subTypeOf(stream: StremioStream): String? {
-        val t = listOfNotNull(stream.info?.linkName, stream.title, stream.name, stream.info?.source).joinToString(" ")
+        val (kind, type) = kindOf(stream)
         return when {
-            HARDSUB_RX.containsMatchIn(t) -> "Hardsub"
-            SOFTSUB_RX.containsMatchIn(t) -> "Softsub"
+            type.isNotEmpty() -> type
             // AnimePahe (kwik) always burns the subtitles into its non-dub video
-            audioKindOf(stream) == "Sub" && (stream.info?.addonName ?: stream.info?.providerName).orEmpty().contains("animepahe", true) -> "Hardsub"
+            kind == "Sub" && (stream.info?.addonName ?: stream.info?.providerName).orEmpty().contains("animepahe", true) -> "Hardsub"
             else -> null
         }
     }

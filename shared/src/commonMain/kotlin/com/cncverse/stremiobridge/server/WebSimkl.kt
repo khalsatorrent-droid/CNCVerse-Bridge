@@ -271,7 +271,7 @@ object WebSimkl {
         }
         post("/web/api/simkl/config") {
             if (!call.guard()) return@post
-            val id = call.receiveParameters()["client_id"].orEmpty().trim()
+            val id = with(WebConfigure) { call.form() }["client_id"].orEmpty().trim()
             if (id.isNotEmpty() && !CLIENT_ID.matches(id)) return@post call.respond(HttpStatusCode.BadRequest)
             // another app's id: the old token does not belong to it
             if (id != saved.clientId) save(Saved(id, ""))
@@ -313,7 +313,7 @@ object WebSimkl {
         }
         post("/web/api/simkl/watched") {
             if (!call.guard()) return@post
-            val p = call.receiveParameters()
+            val p = with(WebConfigure) { call.form() }
             val type = p["type"]
             val id = p["id"].orEmpty()
             val s = p["s"]?.toIntOrNull()

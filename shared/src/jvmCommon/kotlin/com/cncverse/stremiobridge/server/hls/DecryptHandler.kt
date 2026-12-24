@@ -52,13 +52,13 @@ object DecryptHandler {
 
         try {
             val segmentUrl = call.request.queryParameters["url"]
-                ?: return call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'url' parameter"))
+                ?: return call.respondText("Missing 'url' parameter", status = HttpStatusCode.BadRequest)
 
             val initUrl = call.request.queryParameters["init_url"]
             val keyId = call.request.queryParameters["key_id"]
-                ?: return call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'key_id' parameter"))
+                ?: return call.respondText("Missing 'key_id' parameter", status = HttpStatusCode.BadRequest)
             val key = call.request.queryParameters["key"]
-                ?: return call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'key' parameter"))
+                ?: return call.respondText("Missing 'key' parameter", status = HttpStatusCode.BadRequest)
 
             // Parameters for URL refresh if 403 (expired token)
             val mpdUrl = call.request.queryParameters["mpd_url"]?.let { HttpClientManager.urlParam(it) }
@@ -160,10 +160,7 @@ object DecryptHandler {
         } catch (e: Exception) {
             ServerState.warn("DECRYPT_ERR: ${e.message}")
             try {
-                call.respond(
-                    HttpStatusCode.InternalServerError,
-                    mapOf("error" to "Decrypt error: ${e.message}")
-                )
+                call.respondText("Decrypt error: ${e.message}", status = HttpStatusCode.InternalServerError)
             } catch (_: Exception) { }
         }
     }
@@ -182,7 +179,7 @@ object DecryptHandler {
 
         try {
             val initUrl = call.request.queryParameters["url"]
-                ?: return call.respond(HttpStatusCode.BadRequest, mapOf("error" to "Missing 'url' parameter"))
+                ?: return call.respondText("Missing 'url' parameter", status = HttpStatusCode.BadRequest)
 
             val decodedInitUrl = HttpClientManager.urlParam(initUrl)
             if (!com.cncverse.stremiobridge.server.OutsideAccess.allows(call, decodedInitUrl)) return call.respond(HttpStatusCode.Forbidden)
@@ -230,10 +227,7 @@ object DecryptHandler {
         } catch (e: Exception) {
             ServerState.warn("INIT_DECRYPT_ERR: ${e.message}")
             try {
-                call.respond(
-                    HttpStatusCode.InternalServerError,
-                    mapOf("error" to "InitDecrypt error: ${e.message}")
-                )
+                call.respondText("InitDecrypt error: ${e.message}", status = HttpStatusCode.InternalServerError)
             } catch (_: Exception) { }
         }
     }
