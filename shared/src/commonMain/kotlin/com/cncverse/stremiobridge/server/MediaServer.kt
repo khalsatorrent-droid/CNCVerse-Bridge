@@ -1,5 +1,6 @@
 package com.cncverse.stremiobridge.server
 
+import com.cncverse.stremiobridge.network.answer
 import com.cncverse.stremiobridge.state.writeTextAtomic
 import com.cncverse.stremiobridge.model.StremioStream
 import com.cncverse.stremiobridge.state.ServerState
@@ -2774,8 +2775,9 @@ object MediaServer {
     private suspend fun passthrough(call: ApplicationCall, e: FileEntry) {
         val rangeHeader = call.request.header("Range")
         val resp = try {
-            withContext(Dispatchers.IO) { clientFor(e.id, e.src).newCall(requestFor(e.src, e.url, rangeHeader)).execute() }
+            clientFor(e.id, e.src).newCall(requestFor(e.src, e.url, rangeHeader)).answer()
         } catch (t: Exception) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             return call.respondText("Upstream unavailable", status = HttpStatusCode.BadGateway)
         }
         resp.use { r ->

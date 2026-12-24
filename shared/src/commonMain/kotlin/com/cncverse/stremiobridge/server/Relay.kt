@@ -1,5 +1,6 @@
 package com.cncverse.stremiobridge.server
 
+import com.cncverse.stremiobridge.network.answer
 import com.cncverse.stremiobridge.model.StremioStream
 import com.cncverse.stremiobridge.network.CfCookieStore
 import com.cncverse.stremiobridge.state.ServerState
@@ -239,7 +240,7 @@ object Relay {
             var tries = 0
             var first: okhttp3.Response? = null
             while (first == null) {
-                val r = try { withContext(Dispatchers.IO) { okCall.execute() } } catch (t: java.io.IOException) {
+                val r = try { okCall.answer() } catch (t: java.io.IOException) {
                     if (stalled.get() || tries >= FIRST_TRIES_MS.size) throw t
                     null
                 }
@@ -257,7 +258,7 @@ object Relay {
             val size = got.body?.contentLength() ?: -1L
             if (got.code == 200 && !head && fileName != null && openFrom != null && openFrom > 0 && size > openFrom && firstRange == asked) {
                 val second = relayClient(id, src).newCall(MediaServer.requestFor(src, url, closed(size)))
-                val r2 = runCatching { withContext(Dispatchers.IO) { second.execute() } }.getOrNull()
+                val r2 = try { second.answer() } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; null }
                 if (r2 != null && r2.code == 206 && r2.header("Content-Range")?.let { CR_START.find(it)?.groupValues?.get(1)?.toLongOrNull() } == openFrom) {
                     okCall.cancel(); got.close()
                     okCall = second; got = r2

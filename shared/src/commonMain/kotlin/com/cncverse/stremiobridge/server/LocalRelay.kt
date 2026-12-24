@@ -1,5 +1,6 @@
 package com.cncverse.stremiobridge.server
 
+import com.cncverse.stremiobridge.network.answer
 import com.cncverse.stremiobridge.model.StremioStream
 import com.cncverse.stremiobridge.state.ServerState
 import io.ktor.http.ContentType
@@ -149,8 +150,9 @@ object LocalRelay {
         call.request.header("User-Agent")?.let { reqB.header("User-Agent", it) }
 
         val resp = try {
-            withContext(Dispatchers.IO) { client.newCall(reqB.build()).execute() }
+            client.newCall(reqB.build()).answer()
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             ServerState.warn("[LocalRelay] 127.0.0.1:$port/$path - ${e.javaClass.simpleName}: ${e.message}. The extension's own server is not answering (a link from before the app or extension restarted is dead - open the title again)")
             return call.respondText("Upstream unavailable", status = HttpStatusCode.BadGateway)
         }
