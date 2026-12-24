@@ -424,6 +424,13 @@ internal object LanePlan {
     fun nearTime(size: Long, speed: Double, wait: Long): Long =
         1_500L + (if (wait > 0) wait * 3 / 2 else 1_500L) + (size * 1_500.0 / maxOf(speed, NEAR_LANE_RATE)).toLong()
 
+    /**
+     * The proxies were sent away because the host was as fast without them ([withProxies] bytes a second with them). It no longer
+     * is: it brings [direct], less than the video needs ([video]), and what is in stock lasts [stockSec] - they get another chance.
+     */
+    fun worthAgain(direct: Double, video: Double, withProxies: Double, stockSec: Double, sinceMs: Long): Boolean =
+        sinceMs > 45_000 && withProxies > 0 && video > 0 && stockSec < 90 && direct < video && direct * 1.3 < withProxies
+
     /** Whether the proxies earn their keep: [rate] with them against [before] without. */
     fun helps(before: Double, rate: Double): Boolean = rate >= before * 1.1
 

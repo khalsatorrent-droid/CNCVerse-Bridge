@@ -1906,6 +1906,7 @@ object StremioServer {
             if (p.probeHls || p.splitHls) QualityProbe.early(if (p.hideHlsLinks) emptyList() else found)
             if (p.readAudioTracks && !p.hideDirectFiles) MkvProbe.early(found)
             if (!p.hideDirectFiles) SizeProbe.early(found, mkvToo = !p.readAudioTracks)
+            if (!p.hideDirectFiles && p.filterNonSeekable) SeekProbe.early(found)
             PixeldrainResolver.early(found, p.pixeldrainBypass)
         }
     }

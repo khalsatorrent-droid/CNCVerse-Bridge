@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Better playback from hosts that allow only a few connections or slow down over time (for example the "fsl" workers.dev links).
+
+- **The picture comes sooner.** The index at the end of a file is fetched on a connection of its own, before the player asks for it. On such a host the player could wait more than a minute for that small piece.
+- **Fewer refusals (HTTP 403 / 429).** A host that refuses connections is asked far less often, for longer parts; a host the bridge does not know yet gets its connections one group after the other, and what it accepted is remembered for the next video.
+- **Connections that have slowed down are replaced early,** while there is still video in stock, not when it has run out.
+- **Free proxies come back** when a host that was fast enough without them collapses, instead of staying off for the full ten minutes.
+- **The list opens faster the second time:** links whose host does not answer the seek check are no longer waited for each time.
+
 ## 2.0.0
 
 Every part of the app was tested with simulations (without a phone, so battery use and pop-ups on a real device are not measured). The most important changes since 1.10.78:

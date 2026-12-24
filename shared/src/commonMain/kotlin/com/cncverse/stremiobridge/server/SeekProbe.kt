@@ -29,7 +29,15 @@ object SeekProbe {
 
     /** host -> (seekable, checkedAt) */
     private val verdicts = ConcurrentHashMap<String, Pair<Boolean, Long>>()
-    private val probeLimit = Semaphore(8)
+    private val probeLimit = Semaphore(12)
+
+    /**
+     * Links whose check gave no answer (the host hangs, refuses, is gone): such a link is kept, and it is not asked again for a while -
+     * a single one of them made every opening of the list wait for the whole time limit.
+     */
+    private val unknown = ConcurrentHashMap<String, Long>()
+    private const val UNKNOWN_TTL_MS = 10 * 60_000L
+    private fun isUnknown(key: String) = unknown[key]?.let { System.currentTimeMillis() - it < UNKNOWN_TTL_MS } == true
 
     /**
      * Hosts whose links only redirect to a download page on another site (HubCloud "10Gbps":
@@ -46,7 +54,7 @@ object SeekProbe {
     private val inFlight = ConcurrentHashMap<String, kotlinx.coroutines.Deferred<Unit>>()
 
     /** Tests only: forget every host verdict. */
-    internal fun resetForTest() { verdicts.clear(); pageHosts.clear() }
+    internal fun resetForTest() { verdicts.clear(); pageHosts.clear(); unknown.clear() }
 
     private val client by lazy {
         okhttp3.OkHttpClient.Builder().dns(com.cncverse.stremiobridge.network.AppDns)
@@ -182,25 +190,39 @@ object SeekProbe {
     fun isInstantDownload(s: StremioStream): Boolean =
         listOfNotNull(s.info?.linkName, s.name, s.title).any { INSTANT_DOWNLOAD.containsMatchIn(it) }
 
+    private fun start(s: StremioStream, key: String): kotlinx.coroutines.Deferred<Unit> {
+        val job = probeScope.async(start = CoroutineStart.LAZY) {
+            val v = probe(s)
+            if (v != null) verdicts[key] = v to System.currentTimeMillis()
+            else { if (unknown.size > 5_000) unknown.clear(); unknown[key] = System.currentTimeMillis() }
+        }
+        // (the spare job is cancelled: created but never started, it stayed attached to the scope for good)
+        return inFlight.putIfAbsent(key, job)?.also { job.cancel() } ?: job.also {
+            it.invokeOnCompletion { inFlight.remove(key, job) }
+            it.start()
+        }
+    }
+
+    /** Starts checking links that have just been found, so the answers are there by the time the list goes out. */
+    fun early(streams: List<StremioStream>) {
+        for (s in streams) {
+            if (inFlight.size > 80) return
+            if (isInstantDownload(s)) continue
+            val key = verdictKey(s) ?: continue
+            if (cached(key) == null && !isUnknown(key) && !isPageHost(s) && inFlight[key] == null) start(s, key)
+        }
+    }
+
     /** [streams] without the direct files that cannot seek or are not playable (pages, archives). */
     suspend fun dropNonSeekable(all: List<StremioStream>): List<StremioStream> {
         val streams = all.filterNot { isInstantDownload(it) }
         if (verdicts.size > 20_000) { val now = System.currentTimeMillis(); verdicts.entries.removeIf { now - it.value.second > HOST_TTL_MS } }
         val keyOf = streams.associateWith { s -> verdictKey(s) }
         // One probe per unknown key (host, or the link itself), all at once, within a small time budget
-        val toProbe = keyOf.entries.filter { (s, k) -> k != null && cached(k) == null && !isPageHost(s) }
+        val toProbe = keyOf.entries.filter { (s, k) -> k != null && cached(k) == null && !isUnknown(k) && !isPageHost(s) }
             .distinctBy { it.value }.map { it.key to it.value!! }
         if (toProbe.isNotEmpty()) {
-            val jobs = toProbe.map { (s, key) ->
-                val job = probeScope.async(start = CoroutineStart.LAZY) {
-                    probe(s)?.let { verdicts[key] = it to System.currentTimeMillis() }; Unit
-                }
-                // (the spare job is cancelled: created but never started, it stayed attached to the scope for good)
-                inFlight.putIfAbsent(key, job)?.also { job.cancel() } ?: job.also {
-                    it.invokeOnCompletion { inFlight.remove(key, job) }
-                    it.start()
-                }
-            }
+            val jobs = toProbe.map { (s, key) -> start(s, key) }
             withTimeoutOrNull(BUDGET_MS) { jobs.awaitAll() }
         }
         return streams.filter { s ->
