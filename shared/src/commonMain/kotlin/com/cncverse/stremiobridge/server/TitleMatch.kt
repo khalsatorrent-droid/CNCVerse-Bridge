@@ -48,6 +48,45 @@ object TitleMatch {
 
     private val COMBINING_MARKS = Regex("\\p{Mn}+")
 
+    // ── Seasons and episodes in other languages ──
+    // Many of the extensions are for sites in other languages: "Temporada 3", "3. Sezon 4. Bölüm", "2 сезон 4 серия", "Odc. 12",
+    // "Capítulo 5", "Épisode 7", "الحلقة 4", "12화". Only looked at when the usual words are not there.
+    private const val SEASON_ELSEWHERE = "temporadas?|saison|stagione|sezon[aiu]?|сезон[аы]?|seizoen|sasong|saesong|saeson|sesong|kausi|evad|phan|الموسم|موسم|시즌|季"
+    private const val EPISODE_ELSEWHERE = "episode|ep|episodio|episodi|episodul|epizod[aey]?|epizode|odcinek|odcinki|odc|capitulos?|cap|bolum|boeluem|серия|серии|сері[яї]|сер|эпизод|епизод|епізод|tap|avsnitt|aflevering|jakso|resz|επεισοδιο|επ|الحلقة|حلقة|ตอนที่|ตอน|화|회|話|话|集|回"
+    private val ELSEWHERE = Regex("(?<!\\p{L})(?:($SEASON_ELSEWHERE)|($EPISODE_ELSEWHERE))(?!\\p{L})|(?<![\\p{L}0-9])([0-9]{1,4})(?![0-9])")
+    private val LETTER_NUMBER = Regex("(?<=\\p{L})(?=[0-9])|(?<=[0-9])(?=\\p{L})")
+    private val ORDINAL = Regex("[第제](?=\\s*[0-9])")
+    private val BETWEEN = Regex("[\\s.:#№-]*(?:ª|º|n°|й|я)?[\\s.:#№-]*")
+
+    /** (season, episode) as such a name gives them. The number stands before the word in some languages and after it in others. */
+    internal fun numbersElsewhere(name: String): Pair<Int?, Int?> {
+        if (name.length > 300 || name.none { it.isDigit() }) return null to null
+        val t = java.text.Normalizer.normalize(
+            java.text.Normalizer.normalize(name.lowercase(), java.text.Normalizer.Form.NFD).replace(COMBINING_MARKS, ""), java.text.Normalizer.Form.NFC,
+        ).let { LETTER_NUMBER.replace(ORDINAL.replace(it, " "), " ") }
+        val parts = ELSEWHERE.findAll(t).toList()
+        val words = parts.indices.filter { parts[it].groupValues[3].isEmpty() }
+        if (words.isEmpty()) return null to null
+        fun number(i: Int, beside: Int): Int? {
+            val m = parts.getOrNull(i)?.takeIf { it.groupValues[3].isNotEmpty() } ?: return null
+            val w = parts[beside]
+            val gap = if (i < beside) t.substring(m.range.last + 1, w.range.first) else t.substring(w.range.last + 1, m.range.first)
+            val n = m.groupValues[3].toInt()
+            return n.takeIf { BETWEEN.matches(gap) && (parts[beside].groupValues[1].isEmpty() || n <= 60) }
+        }
+        val sides = words.associateWith { number(it - 1, it) to number(it + 1, it) }
+        // "2 сезон 4 серия" / "Сезон 2 Серия 4": the word with a number on one side only shows which way round this one is
+        val before = sides.values.firstOrNull { (a, b) -> (a == null) != (b == null) }?.let { it.first != null } ?: true
+        fun of(group: Int) = words.firstOrNull { parts[it].groupValues[group].isNotEmpty() }?.let { w ->
+            val (a, b) = sides.getValue(w)
+            if (before) a ?: b else b ?: a
+        }
+        return of(1) to of(2)
+    }
+    private val SEASON_WORDS_ELSEWHERE = Regex(
+        "(?<![\\p{L}0-9])[0-9]{1,2}\\s*[.-]?\\s*(?:ª|º|й)?\\s*(?:$SEASON_ELSEWHERE)(?!\\p{L})(?!\\s*[0-9]{1,2}(?![0-9]))|(?<!\\p{L})(?:$SEASON_ELSEWHERE)\\s*[.:#№]?\\s*[0-9]{1,2}(?![0-9])",
+    )
+
     /**
      * Lower case with German umlauts spelled out (ä -> ae, ß -> ss) and other accents dropped, so TMDB's "Mädchen für
      * alles" is a site's "Maedchen fuer alles" and "Pokémon" is "Pokemon" (upstream).
@@ -76,6 +115,7 @@ object TitleMatch {
         if (dropYear) t = YEAR.replace(t, " ")
         for (rx in SEASON_RANGE_RX) t = rx.replace(t, " ") // "Season 1-3": taken out whole, or the 3 stays as a sequel's number
         t = SEASON_WORDS_RX.replace(t, " ")
+        t = SEASON_WORDS_ELSEWHERE.replace(t, " ")
         t = NON_ALNUM.replace(t, " ")
         t = TAG_WORDS.replace(" $t ", " ")
         return NON_ALNUM.replace(t, " ").trim()
@@ -104,6 +144,7 @@ object TitleMatch {
     private val EP_SEASON_WORDS_RX = Regex("\\bseason\\s*0*([0-9]{1,2})\\b[^0-9]{0,6}\\bep", RegexOption.IGNORE_CASE)
     fun seasonOfEpisodeName(name: String?): Int? = name?.let {
         EP_SEASON_WORDS_RX.find(it)?.groupValues?.get(1)?.toIntOrNull() ?: EP_SEASON_RX.find(it)?.groupValues?.get(1)?.toIntOrNull() ?: EP_SEASON_X_RX.find(it)?.groupValues?.get(1)?.toIntOrNull()
+            ?: numbersElsewhere(it).let { (s, e) -> s.takeIf { e != null } }
     }
 
     /**
@@ -121,6 +162,7 @@ object TitleMatch {
     fun seasonFromTitle(name: String?, allowPart: Boolean = false): Int? {
         val n = name ?: return null
         for (rx in SEASON_RX) rx.find(n)?.let { m -> m.groupValues[1].toIntOrNull()?.takeIf { it in 1..60 }?.let { return it } }
+        numbersElsewhere(n).first?.takeIf { it in 1..60 }?.let { return it }
         if (allowPart) PART_RX.find(n)?.let { m -> return m.groupValues[1].toIntOrNull() }
         return null
     }
@@ -129,7 +171,15 @@ object TitleMatch {
     fun episodeNumberFromName(name: String?): Int? {
         val n = name ?: return null
         return EPISODE_RX.find(n)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it in 0..5000 }
+            ?: numbersElsewhere(n).second
+            // a site that calls its episodes just "1", "2", "3" or "4. The name"
+            ?: BARE_NUMBER_RX.find(n)?.groupValues?.get(1)?.toIntOrNull()
     }
+    private val BARE_NUMBER_RX = Regex("^\\s*0*([0-9]{1,4})\\s*(?:$|[.:)]\\s*\\p{L}|\\s[-–]\\s*\\p{L})")
+
+    /** A download of many episodes at once, not an episode. */
+    private val PACK_RX = Regex("\\b(?:zip|pack|batch|complete|season|full|all|episodes)\\b", RegexOption.IGNORE_CASE)
+    fun isPack(name: String?): Boolean = name != null && PACK_RX.containsMatchIn(name)
 
     /** The search words without the characters that break URL-pasting sites. */
     fun cleanQuery(q: String): String {

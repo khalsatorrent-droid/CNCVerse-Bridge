@@ -250,7 +250,9 @@ actual class PluginLoader(private val context: Context) {
 
             val all = getApiHolderProviders(loader).toList()
             val newApis = all.filter { it.javaClass.classLoader === loader }
-                .ifEmpty { all.filterNot { apisBefore.contains(it) } }
+                // (several extensions load at once: what appeared meanwhile can be another one's - an extension without sources of its
+                // own, like a popup blocker, then listed those a second time under its name)
+                .ifEmpty { all.filter { !apisBefore.contains(it) && it.javaClass.classLoader === PluginLoader::class.java.classLoader } }
 
             if (newApis.isEmpty()) {
                 ServerState.warn("Plugin '${data.name}' loaded but registered no providers")
@@ -651,6 +653,12 @@ private fun Any.reflectToSearchResult(): SearchResult? {
     } catch (_: Exception) { null }
 }
 
+/** The extension calls this page a series (not a film it only wrapped in one). */
+private fun Any.isSeriesPage(): Boolean = runCatching {
+    val t = javaClass.getMethod("getType").invoke(this) ?: return@runCatching false
+    ((t as? Enum<*>)?.name ?: t.toString()) in setOf("TvSeries", "Cartoon", "Anime", "OVA", "AsianDrama", "Documentary")
+}.getOrDefault(false)
+
 private fun Any.reflectToMediaInfo(originalUrl: String): MediaInfo? {
     return try {
         val cls = this.javaClass
@@ -699,10 +707,14 @@ private fun Any.reflectToMediaInfo(originalUrl: String): MediaInfo? {
         val reflectedType = this.reflectStremioType()
 
         var finalMappedEpisodes = mappedEpisodes?.let { mergeDubVariants(it) }
+        var onlyEpisode: MediaInfoEpisode? = null
         val type = if (finalMappedEpisodes?.size == 1) {
             // Single-episode responses collapse to direct-play, even if the plugin
             // wrapped it in a TvSeriesLoadResponse.
             finalDataUrl = finalMappedEpisodes[0].dataUrl
+            // (remembered for a series: a new show or season with only its first episode out is a page like this, and that episode
+            // was "not found" on it)
+            if (isSeriesPage()) onlyEpisode = finalMappedEpisodes[0]
             finalMappedEpisodes = null
             "movie"
         } else {
@@ -725,7 +737,8 @@ private fun Any.reflectToMediaInfo(originalUrl: String): MediaInfo? {
             description = runCatching { cls.getMethod("getPlot").invoke(this) as? String }.getOrNull(),
             year = runCatching { cls.getMethod("getYear").invoke(this) as? Int }.getOrNull(),
             dataUrl = finalDataUrl,
-            episodes = finalMappedEpisodes
+            episodes = finalMappedEpisodes,
+            onlyEpisode = onlyEpisode,
         ).withExtras(this)
     } catch (e: Exception) {
         ServerState.warn("reflectToMediaInfo error: ${e.message}")

@@ -4639,16 +4639,22 @@ object StremioServer {
             return null
         }
 
+        // pages known to be the title (remembered, or its id is in the link): their name says nothing against them
+        val known = HashSet<String>()
         // titles an episode's own entry can carry (the site's language's title and TMDB's other titles join later)
         val entryTitles = mutableListOf(title)
         fun fitOf(name: String): TitleCompare.Fit {
             val b = TitleMatch.baseName(name)
             return entryTitles.map { TitleCompare.fit(it, b) }.minByOrNull { it.ordinal } ?: TitleCompare.Fit.OTHER
         }
+        // every result of every search (also for the CineStream fallback pass at the end)
+        val seenResults = LinkedHashMap<String, SearchResult>()
+        // The site has an entry of exactly this name, and [c] is a longer name without any year ("Panchayat Ki Kahani" next to
+        // "Panchayat"): another title. It was taken when the right page did not have the episode, or could not be opened.
+        fun isAnother(c: SearchResult, year: Int?): Boolean = year == null && c.url !in known && fitOf(c.name) == TitleCompare.Fit.LONGER &&
+            seenResults.values.any { it.url != c.url && fitOf(it.name) == TitleCompare.Fit.SAME }
         // results a search by the IMDb id gave: whatever their name, the page's year decides
         val byIdOnly = HashSet<String>()
-        // pages known to be the title (remembered, or its id is in the link): their name says nothing against them
-        val known = HashSet<String>()
         // how far a page's year may be off: one year for the same name (a festival or a home release), none for a name that says
         // more than a one-word title ("1917: The Real Story" of 2020 is not "1917")
         fun yearsOff(c: SearchResult): Int {
@@ -4676,6 +4682,10 @@ object StremioServer {
                         return null
                     }
                     if (my == null && c.url !in known && (c.url in byIdOnly || (fitOf(c.name) == TitleCompare.Fit.NUMBERED && (c.year ?: TitleMatch.yearOf(c.name, title)) != year))) return null
+                    if (isAnother(c, my ?: c.year ?: TitleMatch.yearOf(c.name, title))) {
+                        ServerState.debug("[${api.name}] '${c.name}' is another title (the site has '$title' itself)")
+                        return null
+                    }
                     val t = mi.type.lowercase()
                     if ((mi.episodes?.size ?: 0) > 1 && (t.contains("series") || t.contains("anime") || t.contains("drama") || t.contains("cartoon"))) {
                         ServerState.debug("[${api.name}] '${c.name}' is a series page")
@@ -4686,7 +4696,7 @@ object StremioServer {
             }
             // a site that lists every episode as its own entry: the entry is the episode
             if (isEpisodeEntry(c.name, entryTitles, season!!, episode!!)) {
-                val eps = mi.episodes.orEmpty()
+                val eps = mi.episodeList
                 val own = eps.find { (it.season ?: season) == season && TitleMatch.numberOf(it) == episode } ?: eps.singleOrNull()
                 ServerState.debug("[${api.name}] '${c.name}' is the episode itself")
                 return GenericMatch(c, mi, own?.dataUrl ?: mi.dataUrl, own?.let { episodeLabelOf(it) } ?: "S${season}E$episode")
@@ -4701,8 +4711,12 @@ object StremioServer {
                 ServerState.debug("[${api.name}] '${c.name}' is from $my, not $year")
                 return null
             }
+            if (verdict == null && entrySeason != season && isAnother(c, my)) {
+                ServerState.debug("[${api.name}] '${c.name}' is another title (the site has '$title' itself)")
+                return null
+            }
             if (verdict == null && c.url in byIdOnly && (my == null || year == null || kotlin.math.abs(my - year) > 1)) return null
-            val ep = TitleMatch.findSeriesEpisode(mi.episodes, season!!, episode!!, entrySeason, absoluteEpisodes[id])
+            val ep = TitleMatch.findSeriesEpisode(mi.episodeList, season!!, episode!!, entrySeason, absoluteEpisodes[id])
             if (ep == null) {
                 noEpisode = true
                 ServerState.debug("[${api.name}] '${c.name}' has no S${season}E$episode")
@@ -4755,8 +4769,6 @@ object StremioServer {
         val firstResults = firstSearch()
 
         // 2. the scored results of the first search, plus today's picks (exact "<title> season N" post, exact / partial title, fuzzy)
-        // every result of every search, for the CineStream fallback pass at the end
-        val seenResults = LinkedHashMap<String, SearchResult>()
         // "Up", "It", "Don": more words around such a name are another film ("Pitch Up")
         val tinyTitle = title.trim().length <= 3
         fun candidatesOf(results: List<SearchResult>): List<SearchResult> {
@@ -5812,7 +5824,12 @@ data class MediaInfo(
     /** IMDb ("tt…") / TMDB ids the extension reports for this page (addImdbId / addTMDbId): they confirm a match exactly. */
     val imdbId: String? = null,
     val tmdbId: String? = null,
-)
+    /** The one episode of a series page that has a single one ([episodes] is null then: it plays directly, like a film). */
+    val onlyEpisode: MediaInfoEpisode? = null,
+) {
+    /** The page's episodes, also when it is only one. */
+    val episodeList: List<MediaInfoEpisode> get() = episodes ?: listOfNotNull(onlyEpisode?.takeIf { TitleMatch.numberOf(it) != null || !TitleMatch.isPack(it.name) })
+}
 
 fun SearchResult.toStremiMeta(pluginInternalName: String, stremioType: String): StremioMeta {
     val encodedId = StremioIds.encode(pluginInternalName, url)
