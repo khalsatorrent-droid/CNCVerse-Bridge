@@ -1,5 +1,6 @@
 package com.cncverse.stremiobridge.server
 
+import com.cncverse.stremiobridge.network.answer
 import com.cncverse.stremiobridge.state.ServerState
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
@@ -142,8 +143,9 @@ object LocalMusicForward {
         if (sub == "/manifest.json") ServerState.info("[Request] local music manifest (127.0.0.1:$PORT)")
 
         val resp = try {
-            withContext(Dispatchers.IO) { client.newCall(reqB.build()).execute() }
+            client.newCall(reqB.build()).answer()
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             _available.value = false
             ServerState.warn("[LocalMusic] 127.0.0.1:$PORT$UPSTREAM_PREFIX$sub - ${e.javaClass.simpleName}: ${e.message}. Nothing answers on port $PORT")
             return call.respondText("The music add-on on port $PORT is not running", status = HttpStatusCode.BadGateway)

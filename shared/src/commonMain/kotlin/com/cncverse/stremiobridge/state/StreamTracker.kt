@@ -504,10 +504,7 @@ object StreamTracker {
         runCatching {
             val tmp = File(f.parentFile, f.name + ".tmp")
             tmp.writeText(json.encodeToString(records))
-            java.nio.file.Files.move(
-                tmp.toPath(), f.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-            )
+            f.replaceWith(tmp)
         }.onFailure {
             dirty = true // not written: the next round tries again (it used to be given up until something else changed)
             ServerState.warn("Could not save stream_health.json: ${it.message}")

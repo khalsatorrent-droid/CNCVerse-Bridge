@@ -52,16 +52,23 @@ object BridgeRuntime {
 
     private val REFRESH_INTERVAL_MS = 30L * 60L * 1000L // 30 minutes
 
+    /** The address the system itself uses to reach the internet (nothing is sent): the right one of several networks. */
+    private fun routedAddress(): String? = runCatching {
+        java.net.DatagramSocket().use { s -> s.connect(java.net.InetSocketAddress(java.net.InetAddress.getByAddress(byteArrayOf(1, 1, 1, 1)), 53)); s.localAddress?.hostAddress }
+    }.getOrNull()
+
+    private fun up(iface: NetworkInterface) = runCatching { iface.isUp }.getOrDefault(false)
+
     fun getLocalIpAddress(): String? = try {
-        val interfaces = NetworkInterface.getNetworkInterfaces().asSequence().toList()
+        val interfaces = NetworkInterface.getNetworkInterfaces()?.asSequence()?.toList().orEmpty()
         val preferred = interfaces.filter { iface ->
-            iface.isUp && !iface.isLoopback && !iface.isPointToPoint &&
+            up(iface) && !iface.isLoopback && !iface.isPointToPoint &&
                 (iface.name.contains("wlan", ignoreCase = true) ||
                  iface.name.contains("eth", ignoreCase = true) ||
                  iface.name.contains("en", ignoreCase = true))
         }
         val candidates = if (preferred.isNotEmpty()) preferred else interfaces.filter { iface ->
-            iface.isUp && !iface.isLoopback && !iface.isPointToPoint &&
+            up(iface) && !iface.isLoopback && !iface.isPointToPoint &&
             !iface.name.contains("p2p", ignoreCase = true) &&
             !iface.name.contains("dummy", ignoreCase = true) &&
             !iface.name.contains("tun", ignoreCase = true) &&
@@ -71,9 +78,10 @@ object BridgeRuntime {
             .flatMap { it.inetAddresses.asSequence() }
             .filterIsInstance<Inet4Address>()
             .filter { !it.isLoopbackAddress && it.isSiteLocalAddress }
-            .map { it.hostAddress }
+            .mapNotNull { it.hostAddress }
             .sorted()
-            .firstOrNull()
+            // a PC with virtual networks (WSL, Hyper-V, Docker, VirtualBox) has several: the first by name was often one no TV can reach
+            .let { l -> routedAddress()?.takeIf { it in l } ?: l.firstOrNull() }
     } catch (_: Exception) { null }
 
     /**
@@ -136,6 +144,10 @@ object BridgeRuntime {
         if (now != st.loadedPlugins || ip != st.ipAddress) ServerState.updateStatus(st.copy(loadedPlugins = now, ipAddress = ip))
     }
 
+    /** Counts starts and stops, so a start that was overtaken by a stop (or another start) knows it. */
+    @Volatile private var run = 0
+    private val runLock = Any()
+
     private var watchdogJob: Job? = null
     private var lastHeal = 0L
     private var deadChecks = 0
@@ -153,7 +165,7 @@ object BridgeRuntime {
                     if (ServerState.status.value !is ServerStatus.Running) return@runCatching
                     if (!StremioServer.isRunning) {
                         ServerState.warn("Watchdog: web server was down, starting it again")
-                        StremioServer.start(port, cacheDir)
+                        cameBack(StremioServer.start(port, cacheDir))
                         deadChecks = 0
                     } else if (MediaServer.isStreaming()) {
                         // a video is being served right now, so the web server works: a failed check here is only a busy
@@ -165,7 +177,7 @@ object BridgeRuntime {
                         if (deadChecks >= 2) {
                             ServerState.warn("Watchdog: web server stopped answering, starting it again")
                             runCatching { StremioServer.restartEngine() }.onFailure {
-                                StremioServer.stop(); StremioServer.start(port, cacheDir)
+                                StremioServer.stop(); cameBack(StremioServer.start(port, cacheDir))
                             }
                             deadChecks = 0
                         }
@@ -183,6 +195,14 @@ object BridgeRuntime {
                 }.onFailure { e -> ServerState.warn("Watchdog error: ${e.message}") }
             }
         }
+    }
+
+    /** The web server is up again; its old port can be taken by now, and the app and the tunnel have to know the new one. */
+    private fun cameBack(port: Int) {
+        val st = ServerState.status.value as? ServerStatus.Running ?: return
+        if (st.port == port) return
+        ServerState.warn("The bridge is now on port $port (port ${st.port} is in use) - add-on: http://${st.ipAddress}:$port/manifest.json")
+        ServerState.updateStatus(st.copy(port = port))
     }
 
     /** Starts the "installed since" clock used by auto-uninstall. */
@@ -344,6 +364,8 @@ object BridgeRuntime {
      *  4. Start the Ktor Stremio HTTP server
      */
     suspend fun startBridge(preferredPort: Int = 8080) {
+        val mine = synchronized(runLock) { ++run }
+        fun stopped() = run != mine
         ServerState.updateStatus(ServerStatus.Starting("Loading plugin registry…"))
         initState()
         RepoManager.loadSavedRepos()
@@ -366,6 +388,7 @@ object BridgeRuntime {
         RepoState.setInstalledPlugins(installed)
         installed.forEach { RepoState.setInstallState(it.internalName, PluginInstallState.Installed) }
         ServerState.info("Found ${installed.size} installed plugin(s)")
+        if (stopped()) return
         ServerState.updateStatus(ServerStatus.Starting("Refreshing repos…"))
 
         // Refresh repos in background (does NOT block server startup)
@@ -402,23 +425,33 @@ object BridgeRuntime {
         // follows the load (refreshRunningStatus).
         val ipAddress = getLocalIpAddress() ?: "127.0.0.1"
         CloudflaredManager.deviceIp = ipAddress
+        if (stopped()) return
         val boundPort = StremioServer.start(preferredPort, cacheDir)
 
-        ServerState.updateStatus(
-            ServerStatus.Running(
-                port          = boundPort,
-                loadedPlugins = ServerState.globalLoadedPlugins.value,
-                ipAddress     = ipAddress,
+        // Stop pressed while this start was under way: the server came up afterwards and ran on, with the app showing "Stopped"
+        val cameUp = synchronized(runLock) {
+            if (!stopped()) ServerState.updateStatus(
+                ServerStatus.Running(
+                    port          = boundPort,
+                    loadedPlugins = ServerState.globalLoadedPlugins.value,
+                    ipAddress     = ipAddress,
+                )
             )
-        )
+            !stopped()
+        }
+        if (!cameUp) {
+            if (ServerState.status.value !is ServerStatus.Starting) StremioServer.stop()
+            return
+        }
         ServerState.info("🎬 Bridge running at http://$ipAddress:$boundPort/manifest.json")
         // Settings › Keep running › "Start the Stremio link with the bridge": the tunnel (and the fixed link) come up by themselves
         // In the background: on Android this start-up runs on the main thread, and checking cloudflared (it runs
         // "cloudflared --version", up to 10 s) and starting it there froze the whole app at every start of the bridge.
         if (com.cncverse.stremiobridge.state.AutoStart.stremioLink && !ServerState.isStremioMode.value) {
             (appScope ?: CoroutineScope(Dispatchers.IO)).launch(Dispatchers.IO) {
-                if (ServerState.isStremioMode.value) return@launch
+                if (ServerState.isStremioMode.value || stopped()) return@launch
                 if (com.cncverse.stremiobridge.tunnel.CloudflaredManager.isInstalled()) {
+                    if (stopped()) return@launch
                     ServerState.isStremioMode.value = true
                     ServerState.info("Starting the Stremio link (set to start with the bridge)")
                     if (!com.cncverse.stremiobridge.tunnel.CloudflaredManager.startTunnel(boundPort)) ServerState.isStremioMode.value = false
@@ -426,7 +459,7 @@ object BridgeRuntime {
             }
         }
 
-        val afterStart: suspend () -> Unit = {
+        val afterStart: suspend () -> Unit = afterStart@{
             runCatching { ensurePluginsLoaded() }
                 .onFailure { e -> ServerState.warn("Plugin load failed: ${e.message}") }
             if (!GlobalPluginManager.isPluginsLoaded.value) {
@@ -437,6 +470,7 @@ object BridgeRuntime {
             // UI can reliably enable extensions (ghost entries from legacy saves are removed).
             StremioServer.cleanupDisabledPlugins()
             refreshRunningStatus()
+            if (stopped()) return@afterStart
             // Load every home page (genres + items) once the extensions are there; StremioServer
             // refreshes them every 30 minutes after that
             runCatching { StremioServer.preWarmHomepages() }
@@ -446,9 +480,12 @@ object BridgeRuntime {
         if (bgScope != null) bgScope.launch(Dispatchers.IO) { afterStart() } else afterStart()
 
         // Start 30-min extension update checker
-        startPeriodicUpdateCheck()
-        startWatchdog(boundPort)
-
+        synchronized(runLock) {
+            if (!stopped()) {
+                startPeriodicUpdateCheck()
+                startWatchdog(boundPort)
+            }
+        }
     }
 
     /** Launches a background loop that refreshes repos and auto-updates plugins every 30 minutes. */
@@ -488,12 +525,15 @@ object BridgeRuntime {
 
     /** Stop the addon server and tunnel (admin fallback engine is handled by the web admin). */
     fun stopBridge() {
-        periodicUpdateJob?.cancel()
-        periodicUpdateJob = null
-        watchdogJob?.cancel()
-        watchdogJob = null
+        synchronized(runLock) {
+            run++
+            periodicUpdateJob?.cancel()
+            periodicUpdateJob = null
+            watchdogJob?.cancel()
+            watchdogJob = null
+            ServerState.updateStatus(ServerStatus.Stopped)
+        }
         StremioServer.stop()
-        ServerState.updateStatus(ServerStatus.Stopped)
         ServerState.info("Server stopped by user")
     }
 }

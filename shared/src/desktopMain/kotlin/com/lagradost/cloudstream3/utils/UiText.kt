@@ -2,7 +2,7 @@ package com.lagradost.cloudstream3.utils
 
 import android.content.Context
 
-open class UiText {
+actual open class UiText actual constructor() {
     open fun asString(context: Context?): String = ""
 
     open class DynamicString(val value: String) : UiText() {

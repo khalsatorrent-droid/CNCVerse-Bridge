@@ -34,7 +34,10 @@ import java.util.zip.ZipOutputStream
 object PluginBytecodeTransformer {
 
     /** Cache/transformer version — bump when passthrough behavior changes. */
-    const val VERSION = 5
+    const val VERSION = 6
+
+    /** Entry of a converted jar: Android interfaces the extension implements that this app does not have (see the loader's stubs). */
+    const val INTERFACES_ENTRY = "META-INF/cnc-interfaces.txt"
 
     /** (owner, name, desc) → member exists on the host stubs? */
     private val methodCache = ConcurrentHashMap<String, Boolean>()
@@ -141,17 +144,127 @@ object PluginBytecodeTransformer {
         if (wantMethod) methodCache[key] = value else fieldCache[key] = value
     }
 
+    /** A class of the extension itself: what it extends and implements, and the methods and fields it declares. */
+    private class Own(val superName: String?, val interfaces: List<String>, val isInterface: Boolean, val members: Set<String>)
+
+    private fun readOwn(bytes: ByteArray): Pair<String, Own> {
+        val r = ClassReader(bytes)
+        val members = HashSet<String>()
+        r.accept(object : ClassVisitor(Opcodes.ASM9) {
+            override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): MethodVisitor? {
+                members += name + descriptor
+                return null
+            }
+            override fun visitField(access: Int, name: String, descriptor: String, signature: String?, value: Any?): org.objectweb.asm.FieldVisitor? {
+                members += name + descriptor
+                return null
+            }
+        }, ClassReader.SKIP_CODE or ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+        return r.className to Own(r.superName, r.interfaces.toList(), r.access and Opcodes.ACC_INTERFACE != 0, members)
+    }
+
+    private fun isAndroid(owner: String): Boolean =
+        owner.startsWith("android/") || owner.startsWith("androidx/") || owner.startsWith("com/google/android/material/")
+
+    /**
+     * A member asked of a class of the extension that it inherits from an Android class ("AnnouncerCard.setClipToOutline"): false
+     * when neither the extension's own classes nor the stand-in for the Android class have it.
+     */
+    private fun inheritedResolves(own: Map<String, Own>, owner: String, name: String, desc: String, wantMethod: Boolean): Boolean {
+        var c: String? = owner
+        var guard = 0
+        while (c != null && guard++ < 50) {
+            val o = own[c] ?: return !isAndroid(c) || memberResolves(c, name, desc, wantMethod)
+            if ((name + desc) in o.members) return true
+            if (o.interfaces.any { it in own || !isAndroid(it) }) return true // may come from there
+            c = o.superName
+        }
+        return true
+    }
+
+    private val MANGLED = Regex("^(.+)_(impl\\d*|[A-Za-z0-9]{7})$")
+
+    /**
+     * dex2jar writes "_" for the "-" in the names Kotlin gives functions with value classes (`delay-VtjQ1oo` for a Duration,
+     * `trySend-JP2dKIU`...). Called on a class of this app they have to be written as they are, or the call fails
+     * (every one of phisher98's extensions calls the first one).
+     */
+    private fun hostName(owner: String, name: String, desc: String): String {
+        val m = MANGLED.matchEntire(name) ?: return name
+        if (memberResolves(owner, name, desc, wantMethod = true)) return name
+        val real = m.groupValues[1] + "-" + m.groupValues[2]
+        return if (memberResolves(owner, real, desc, wantMethod = true)) real else name
+    }
+
+    /** Things only class files of Java 8 (52) and newer may contain. */
+    private fun needsJava8(bytes: ByteArray): Boolean {
+        var needs = false
+        val r = ClassReader(bytes)
+        val isInterface = r.access and Opcodes.ACC_INTERFACE != 0
+        r.accept(object : ClassVisitor(Opcodes.ASM9) {
+            override fun visitMethod(access: Int, name: String, descriptor: String, signature: String?, exceptions: Array<out String>?): MethodVisitor {
+                if (isInterface && access and Opcodes.ACC_ABSTRACT == 0 && name != "<clinit>") needs = true
+                return object : MethodVisitor(Opcodes.ASM9) {
+                    override fun visitInvokeDynamicInsn(name: String, descriptor: String, handle: org.objectweb.asm.Handle, vararg args: Any?) { needs = true }
+                    override fun visitMethodInsn(opcode: Int, owner: String, name: String, descriptor: String, itf: Boolean) {
+                        if (itf && opcode != Opcodes.INVOKEINTERFACE) needs = true
+                    }
+                }
+            }
+        }, ClassReader.SKIP_DEBUG or ClassReader.SKIP_FRAMES)
+        return needs
+    }
+
     fun transform(jarFile: File) {
         val tempFile = File(jarFile.absolutePath + ".tmp")
+        val entries = ArrayList<Pair<String, ByteArray>>()
         ZipInputStream(FileInputStream(jarFile)).use { zis ->
-            ZipOutputStream(FileOutputStream(tempFile)).use { zos ->
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    zos.putNextEntry(ZipEntry(entry.name))
-                    val bytes = zis.readBytes()
-                    if (entry.name.endsWith(".class")) {
-                        val writer = ClassWriter(0)
+            while (true) { val e = zis.nextEntry ?: break; if (!e.isDirectory) entries += e.name to zis.readBytes() }
+        }
+        val own = HashMap<String, Own>()
+        for ((n, b) in entries) if (n.endsWith(".class")) readOwn(b).let { own[it.first] = it.second }
+
+        fun supersOf(name: String): List<String> {
+            val out = ArrayList<String>()
+            var c: String? = name
+            while (c != null && out.size < 60) {
+                out += c
+                val o = own[c]
+                c = if (o != null) o.superName else {
+                    var k: Class<*>? = loadHostClass(c)?.superclass
+                    while (k != null) { out += k.name.replace('.', '/'); k = k.superclass }
+                    null
+                }
+            }
+            return out
+        }
+
+        ZipOutputStream(FileOutputStream(tempFile)).use { zos ->
+            val missing = own.values.flatMap { o -> o.interfaces }.toSet().filter { it !in own && isAndroid(it) && loadHostClass(it) == null }
+            if (missing.isNotEmpty()) {
+                zos.putNextEntry(ZipEntry(INTERFACES_ENTRY)); zos.write(missing.joinToString("\n") { it.replace('/', '.') }.toByteArray()); zos.closeEntry()
+            }
+                for ((entryName, bytes) in entries) {
+                    if (entryName == INTERFACES_ENTRY) continue
+                    zos.putNextEntry(ZipEntry(entryName))
+                    if (entryName.endsWith(".class")) {
+                        // An extension built for a newer Android (dex version 038) comes out as Java 8 classes without the frames
+                        // Java wants in those ("Expecting a stackmap frame"): not one of them loaded. As Java 5 classes they need
+                        // none; the few that use something newer get theirs computed.
+                        val newer = ClassReader(bytes).readUnsignedShort(6) > Opcodes.V1_6
+                        val frames = newer && needsJava8(bytes)
+                        // (the stack size it notes for them is too small as well, so that is counted again)
+                        val writer = if (!frames) ClassWriter(ClassWriter.COMPUTE_MAXS) else object : ClassWriter(COMPUTE_FRAMES) {
+                            override fun getCommonSuperClass(type1: String, type2: String): String {
+                                if (type1 == type2) return type1
+                                val a = supersOf(type1)
+                                return supersOf(type2).firstOrNull { it in a } ?: "java/lang/Object"
+                            }
+                        }
                         val visitor = object : ClassVisitor(Opcodes.ASM9, writer) {
+                            override fun visit(version: Int, access: Int, name: String, signature: String?, superName: String?, interfaces: Array<out String>?) =
+                                super.visit(if (newer && !frames) Opcodes.V1_5 else version, access, name, signature, superName, interfaces)
+
                             override fun visitMethod(
                                 access: Int,
                                 name: String,
@@ -206,7 +319,12 @@ object PluginBytecodeTransformer {
                                         // verification targets; neutering <init> breaks verification).
                                         // Everything else: pass through when the host stub implements
                                         // it — the recording runs; otherwise neuter safely.
-                                        if (methodName != "<init>" && isUIClass(owner) &&
+                                        // (also the ones of other Android classes the stand-ins do not have, and those a class of
+                                        // the extension inherits from one: a missing call is an error no extension expects)
+                                        if (methodName != "<init>" && opcode != Opcodes.INVOKESPECIAL && (
+                                                if (owner in own) !inheritedResolves(own, owner, methodName, descriptor, wantMethod = true)
+                                                else (isUIClass(owner) || isAndroid(owner)) && !memberResolves(owner, methodName, descriptor, wantMethod = true)) ||
+                                            methodName != "<init>" && opcode == Opcodes.INVOKESPECIAL && owner !in own && isAndroid(owner) &&
                                             !memberResolves(owner, methodName, descriptor, wantMethod = true)
                                         ) {
                                             val argTypes = Type.getArgumentTypes(descriptor)
@@ -235,11 +353,12 @@ object PluginBytecodeTransformer {
                                             newOwner = "com/cncverse/stremiobridge/plugin/PluginSandboxStubs"
                                         }
 
-                                        super.visitMethodInsn(newOpcode, newOwner, fixMethodName(methodName), newDesc, isInterface)
+                                        val realName = fixMethodName(methodName).let { if (newOwner in own || '_' !in it) it else hostName(newOwner, it, newDesc) }
+                                        super.visitMethodInsn(newOpcode, newOwner, realName, newDesc, isInterface)
                                     }
 
                                     override fun visitFieldInsn(opcode: Int, owner: String, name: String, descriptor: String) {
-                                        if (isUIClass(owner) &&
+                                        if (owner !in own && isAndroid(owner) &&
                                             !memberResolves(owner, name, descriptor, wantMethod = false)
                                         ) {
                                             val type = Type.getType(descriptor)
@@ -262,15 +381,13 @@ object PluginBytecodeTransformer {
                                 }
                             }
                         }
-                        ClassReader(bytes).accept(visitor, 0)
+                        ClassReader(bytes).accept(visitor, if (frames) ClassReader.SKIP_FRAMES else 0)
                         zos.write(writer.toByteArray())
                     } else {
                         zos.write(bytes)
                     }
                     zos.closeEntry()
-                    entry = zis.nextEntry
                 }
-            }
         }
         jarFile.delete()
         tempFile.renameTo(jarFile)

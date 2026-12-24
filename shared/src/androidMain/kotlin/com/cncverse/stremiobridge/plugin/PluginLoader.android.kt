@@ -25,6 +25,7 @@ import com.cncverse.stremiobridge.server.SearchResult
 import com.cncverse.stremiobridge.server.StremioServer
 import com.cncverse.stremiobridge.state.LoadedPluginInfo
 import com.cncverse.stremiobridge.state.ServerState
+import com.cncverse.stremiobridge.state.replaceWith
 import dalvik.system.PathClassLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -171,12 +172,8 @@ actual class PluginLoader(private val context: Context) {
                     // Written under another name and moved into place: closed by the system half-way, the app kept the half-written
                     // file (it is newer than the extension), and the extension failed to load at every start until its next update
                     val part = File(dexFile.parentFile, "${dexFile.name}.part")
-                    java.nio.file.Files.copy(
-                        zip.getInputStream(dexEntry),
-                        part.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING
-                    )
-                    java.nio.file.Files.move(part.toPath(), dexFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    zip.getInputStream(dexEntry).use { from -> part.outputStream().use { from.copyTo(it) } }
+                    dexFile.replaceWith(part)
                 }
             }
 
@@ -250,7 +247,9 @@ actual class PluginLoader(private val context: Context) {
 
             val all = getApiHolderProviders(loader).toList()
             val newApis = all.filter { it.javaClass.classLoader === loader }
-                .ifEmpty { all.filterNot { apisBefore.contains(it) } }
+                // (several extensions load at once: what appeared meanwhile can be another one's - an extension without sources of its
+                // own, like a popup blocker, then listed those a second time under its name)
+                .ifEmpty { all.filter { !apisBefore.contains(it) && it.javaClass.classLoader === PluginLoader::class.java.classLoader } }
 
             if (newApis.isEmpty()) {
                 ServerState.warn("Plugin '${data.name}' loaded but registered no providers")
@@ -354,8 +353,6 @@ actual class PluginLoader(private val context: Context) {
 
         val openSettings = getOpenSettings(pluginInstance)
         
-        ServerState.warn("Plugin methods for ${pluginInstance.javaClass.name}: ${pluginInstance.javaClass.methods.map { it.name }}")
-
         if (openSettings == null) {
             ServerState.warn("Settings unavailable for $internalName")
             return
@@ -363,6 +360,7 @@ actual class PluginLoader(private val context: Context) {
 
         val settingsContext = activityContext as? Context ?: PluginUIContext.currentActivity ?: context
         PopupGuard.userOpenedPluginUi()
+        com.lagradost.cloudstream3.plugins.PluginManager.settingsOpened()
         Handler(Looper.getMainLooper()).post {
             runCatching { openSettings(settingsContext) }
                 .onSuccess { ServerState.info("Opened settings for $internalName") }
@@ -652,6 +650,12 @@ private fun Any.reflectToSearchResult(): SearchResult? {
     } catch (_: Exception) { null }
 }
 
+/** The extension calls this page a series (not a film it only wrapped in one). */
+private fun Any.isSeriesPage(): Boolean = runCatching {
+    val t = javaClass.getMethod("getType").invoke(this) ?: return@runCatching false
+    ((t as? Enum<*>)?.name ?: t.toString()) in setOf("TvSeries", "Cartoon", "Anime", "OVA", "AsianDrama", "Documentary")
+}.getOrDefault(false)
+
 private fun Any.reflectToMediaInfo(originalUrl: String): MediaInfo? {
     return try {
         val cls = this.javaClass
@@ -700,10 +704,14 @@ private fun Any.reflectToMediaInfo(originalUrl: String): MediaInfo? {
         val reflectedType = this.reflectStremioType()
 
         var finalMappedEpisodes = mappedEpisodes?.let { mergeDubVariants(it) }
+        var onlyEpisode: MediaInfoEpisode? = null
         val type = if (finalMappedEpisodes?.size == 1) {
             // Single-episode responses collapse to direct-play, even if the plugin
             // wrapped it in a TvSeriesLoadResponse.
             finalDataUrl = finalMappedEpisodes[0].dataUrl
+            // (remembered for a series: a new show or season with only its first episode out is a page like this, and that episode
+            // was "not found" on it)
+            if (isSeriesPage()) onlyEpisode = finalMappedEpisodes[0]
             finalMappedEpisodes = null
             "movie"
         } else {
@@ -726,7 +734,8 @@ private fun Any.reflectToMediaInfo(originalUrl: String): MediaInfo? {
             description = runCatching { cls.getMethod("getPlot").invoke(this) as? String }.getOrNull(),
             year = runCatching { cls.getMethod("getYear").invoke(this) as? Int }.getOrNull(),
             dataUrl = finalDataUrl,
-            episodes = finalMappedEpisodes
+            episodes = finalMappedEpisodes,
+            onlyEpisode = onlyEpisode,
         ).withExtras(this)
     } catch (e: Exception) {
         ServerState.warn("reflectToMediaInfo error: ${e.message}")

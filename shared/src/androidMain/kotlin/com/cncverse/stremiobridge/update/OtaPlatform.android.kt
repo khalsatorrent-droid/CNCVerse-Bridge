@@ -9,7 +9,8 @@ actual val isDesktopPlatform: Boolean = false
 
 actual fun getOtaDownloadDir(): String {
     val context = AndroidContextHolder.appContext
-    val dir = File(context.externalCacheDir, "ota_updates")
+    // (some TV boxes have no external storage: the path was then relative to nothing and no update could be saved)
+    val dir = File(context.externalCacheDir ?: context.cacheDir, "ota_updates")
     if (!dir.exists()) dir.mkdirs()
     return dir.absolutePath
 }

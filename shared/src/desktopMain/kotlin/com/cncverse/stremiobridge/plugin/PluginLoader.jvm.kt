@@ -334,6 +334,9 @@ actual class PluginLoader {
             // The parent classloader carries the cloudstream-api, Ktor, OkHttp,
             // coroutines etc. shared with the plugin.
             val urls = arrayOf(jarFile.toURI().toURL())
+            val stubInterfaces = runCatching {
+                ZipFile(jarFile).use { z -> z.getEntry(PluginBytecodeTransformer.INTERFACES_ENTRY)?.let { e -> z.getInputStream(e).bufferedReader().readLines().toSet() } }
+            }.getOrNull().orEmpty()
             val classLoader = object : URLClassLoader(urls, PluginLoader::class.java.classLoader) {
                 override fun findClass(name: String): Class<*> {
                     return try {
@@ -351,6 +354,11 @@ actual class PluginLoader {
                 private fun generateStubClass(name: String): ByteArray {
                     val internalName = name.replace('.', '/')
                     val cw = org.objectweb.asm.ClassWriter(0)
+                    if (name in stubInterfaces) {
+                        cw.visit(org.objectweb.asm.Opcodes.V1_8, org.objectweb.asm.Opcodes.ACC_PUBLIC or org.objectweb.asm.Opcodes.ACC_INTERFACE or org.objectweb.asm.Opcodes.ACC_ABSTRACT, internalName, null, "java/lang/Object", null)
+                        cw.visitEnd()
+                        return cw.toByteArray()
+                    }
                     cw.visit(org.objectweb.asm.Opcodes.V1_8, org.objectweb.asm.Opcodes.ACC_PUBLIC or org.objectweb.asm.Opcodes.ACC_SUPER, internalName, null, "java/lang/Object", null)
 
                     // Default constructor ()V
@@ -391,7 +399,7 @@ actual class PluginLoader {
             // what this plugin registers (the old code diffed after load()).
             // getAllProviders is read reflectively: the jar's Kotlin metadata
             // does not expose it to direct Kotlin calls.
-            val apisBefore = getApiHolderProviders().toSet()
+            val apisBefore = java.util.Collections.newSetFromMap(java.util.IdentityHashMap<Any, Boolean>()).also { it.addAll(providersNow()) }
 
             // ── Step 4: Instantiate plugin class ─────────────────────────────
             val pluginClass = classLoader.loadClass(pluginClassName)
@@ -444,7 +452,12 @@ actual class PluginLoader {
             val hasSettings = declaresSettings ||
                 com.cncverse.stremiobridge.settings.PluginSettingsSchemaRegistry.hasSettings(data.internalName)
 
-            val newApis = getApiHolderProviders().filterNot { apisBefore.contains(it) }
+            // By who made them, not only by what is new: another extension that adds its sources a moment late had them listed a
+            // second time, under the name of the one being loaded
+            val now = providersNow()
+            val newApis = now.filter { it.javaClass.classLoader === classLoader }.ifEmpty {
+                now.filter { !apisBefore.contains(it) && it.javaClass.classLoader === PluginLoader::class.java.classLoader }
+            }
 
             if (newApis.isEmpty()) {
                 ServerState.warn("Plugin '${data.name}' loaded but registered no providers")
@@ -589,6 +602,13 @@ actual class PluginLoader {
         }
     }
 
+    /** A copy of it: an extension loaded before may be adding its sources right now (some do that later, on their own). */
+    private fun providersNow(): List<Any> {
+        val live = getApiHolderProviders()
+        repeat(20) { runCatching { return synchronized(live) { ArrayList(live) } }; Thread.sleep(5) }
+        return emptyList()
+    }
+
     private fun setFieldViaReflection(obj: Any, fieldName: String, value: Any) {
         var cls: Class<*>? = obj.javaClass
         while (cls != null) {
@@ -637,6 +657,7 @@ actual class PluginLoader {
             ServerState.info("'$internalName' declares no settings UI — schema fallback only")
             return
         }
+        com.lagradost.cloudstream3.plugins.PluginManager.settingsOpened()
         com.cncverse.stremiobridge.shadowui.ShadowUi.beginSession(internalName)
         val context = activityContext as? android.content.Context ?: android.content.DesktopContext
         try {
@@ -1116,6 +1137,12 @@ private fun Any.reflectToSearchResult(): SearchResult? {
     } catch (_: Exception) { null }
 }
 
+/** The extension calls this page a series (not a film it only wrapped in one). */
+private fun Any.isSeriesPage(): Boolean = runCatching {
+    val t = javaClass.getMethod("getType").invoke(this) ?: return@runCatching false
+    ((t as? Enum<*>)?.name ?: t.toString()) in setOf("TvSeries", "Cartoon", "Anime", "OVA", "AsianDrama", "Documentary")
+}.getOrDefault(false)
+
 private fun Any.reflectToMediaInfo(originalUrl: String): MediaInfo? {
     return try {
         val cls = this.javaClass
@@ -1165,10 +1192,14 @@ private fun Any.reflectToMediaInfo(originalUrl: String): MediaInfo? {
         val reflectedType = this.reflectStremioType()
 
         var finalMappedEpisodes = mappedEpisodes?.let { mergeDubVariants(it) }
+        var onlyEpisode: MediaInfoEpisode? = null
         val type = if (finalMappedEpisodes?.size == 1) {
             // Single-episode responses collapse to direct-play, even if the plugin
             // wrapped it in a TvSeriesLoadResponse.
             finalDataUrl = finalMappedEpisodes[0].dataUrl
+            // (remembered for a series: a new show or season with only its first episode out is a page like this, and that episode
+            // was "not found" on it)
+            if (isSeriesPage()) onlyEpisode = finalMappedEpisodes[0]
             finalMappedEpisodes = null
             "movie"
         } else {
@@ -1189,7 +1220,8 @@ private fun Any.reflectToMediaInfo(originalUrl: String): MediaInfo? {
             description = runCatching { cls.getMethod("getPlot").invoke(this) as? String }.getOrNull(),
             year = runCatching { cls.getMethod("getYear").invoke(this) as? Int }.getOrNull(),
             dataUrl = finalDataUrl,
-            episodes = finalMappedEpisodes
+            episodes = finalMappedEpisodes,
+            onlyEpisode = onlyEpisode,
         ).withExtras(this)
     } catch (e: Exception) {
         ServerState.warn("reflectToMediaInfo error: ${e.message}")

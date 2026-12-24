@@ -110,6 +110,7 @@ object SubtitleTools {
         override fun removeEldestEntry(e: MutableMap.MutableEntry<String, String>) = size > 150
     }
     private val warm by lazy { java.util.concurrent.Executors.newFixedThreadPool(3) { r -> Thread(r, "subtitle-warm").apply { isDaemon = true } } }
+    private val failed = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val warming = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /** Downloads and converts in the background so the player's request is answered from the cache. */
@@ -120,8 +121,17 @@ object SubtitleTools {
         // a list has hundreds of links with up to 10 English tracks each: only the first ones are fetched ahead, the rest are
         // converted when a player asks (thousands of downloads per search is a lot to ask of the subtitle sites)
         if (warming.size >= 60) return
+        // one that could not be read is not asked for again by every reload of the list (a player that asks for it still gets a new try)
+        val now = System.currentTimeMillis()
+        if (failed[key]?.let { now - it < 10 * 60_000L } == true) return
         if (synchronized(styledCache) { styledCache.containsKey(key) } || !warming.add(key)) return
-        runCatching { warm.execute { try { fetchStyled(url, ms) } finally { warming.remove(key) } } }.onFailure { warming.remove(key) }
+        runCatching {
+            warm.execute {
+                try {
+                    if (fetchStyled(url, ms) == null) { if (failed.size > 2_000) failed.clear(); failed[key] = System.currentTimeMillis() } else failed.remove(key)
+                } finally { warming.remove(key) }
+            }
+        }.onFailure { warming.remove(key) }
     }
 
     /** The file at [url] as an SSA (v4.00) file in the house look, every cue moved by [ms]; null when it cannot be read or has no cues. */

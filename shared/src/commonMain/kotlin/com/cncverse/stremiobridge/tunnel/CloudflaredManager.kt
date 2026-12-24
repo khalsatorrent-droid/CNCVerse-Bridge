@@ -47,7 +47,7 @@ object CloudflaredManager {
             setFileExecutable(path)
             val p = ProcessBuilder(path, "--version").redirectErrorStream(true).start()
             // wait first, with a limit: reading first waited for ever on a binary that hangs, and the limit below never ran
-            if (!p.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) p.destroyForcibly()
+            if (!p.endsWithin(10_000)) p.kill()
             val out = p.inputStream.bufferedReader().use { it.readText() }
             Regex("(20\\d{2})\\.(\\d{1,2})\\.(\\d+)").find(out)?.value
         }.getOrNull()
@@ -150,6 +150,8 @@ object CloudflaredManager {
     // waiting a little longer after each failed try (5 s, 15 s, 45 s ... at most 5 minutes) and only while the internet works.
     private var lastPort = 0
     private var guardJob: Job? = null
+    /** The guard has Stremio Mode switched off for a moment and will switch it on again. */
+    @Volatile private var switching = false
     private val guardScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val probeClient by lazy {
         okhttp3.OkHttpClient.Builder().dns(com.cncverse.stremiobridge.network.AppDns).connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS).readTimeout(8, java.util.concurrent.TimeUnit.SECONDS).callTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build()
@@ -190,7 +192,7 @@ object CloudflaredManager {
                 }
                 if (!ServerState.isStremioMode.value || lastPort <= 0) { bad = 0; sinceUrl = 0; continue }
                 val url = ServerState.activeTunnelUrl.value
-                val alive = tunnelProcess?.isAlive == true
+                val alive = tunnelProcess?.running() == true
                 var why: String? = null
                 if (!alive) why = "cloudflared is not running"
                 else if (url == null) {
@@ -227,20 +229,24 @@ object CloudflaredManager {
                 if (!internetUp()) { ServerState.warn("Tunnel check: $why, but there is no internet right now - waiting"); continue }
                 val wait = minOf(300L, 5L * Math.pow(3.0, failedRestarts.toDouble()).toLong())
                 ServerState.warn("Tunnel check: $why - switching Stremio Mode off and on again (try ${failedRestarts + 1}, waiting ${wait}s)")
+                switching = true
                 ServerState.isStremioMode.value = false
                 stopInternal()
                 delay(wait * 1000)
                 if (!isActive) break
-                if (ServerState.status.value !is com.cncverse.stremiobridge.state.ServerStatus.Running) { bad = 0; continue }
+                switching = false
+                // (back on in any case: a bridge that is not running just now starts its tunnel itself when it does)
                 ServerState.isStremioMode.value = true
+                if (ServerState.status.value !is com.cncverse.stremiobridge.state.ServerStatus.Running) { bad = 0; continue }
                 if (!startTunnelInner(lastPort)) { ServerState.isStremioMode.value = false; failedRestarts++ } else failedRestarts++
                 bad = 0; sinceUrl = 0
             }
         }
     }
 
+    @Synchronized
     private fun startTunnelInner(port: Int): Boolean {
-        if (tunnelProcess != null && tunnelProcess?.isAlive == true) {
+        if (tunnelProcess != null && tunnelProcess?.running() == true) {
             ServerState.info("Cloudflare Tunnel is already running")
             return true
         }
@@ -316,8 +322,10 @@ object CloudflaredManager {
                     pb.redirectErrorStream(true)
                     applyTunnelEnvironment(pb, workDir)
                     val process = pb.start()
-                    if (!isActive || tunnelScope !== scope) { runCatching { process.destroyForcibly() }; break }
-                    tunnelProcess = process
+                    val current = synchronized(this@CloudflaredManager) {
+                        (isActive && tunnelScope === scope).also { if (it) tunnelProcess = process }
+                    }
+                    if (!current) { runCatching { process.kill() }; break }
                     val registered = java.util.concurrent.atomic.AtomicBoolean(false)
                     val last = idx == attempts.lastIndex
                     ServerState.info("Cloudflare tunnel attempt: ${at.label}")
@@ -358,9 +366,9 @@ object CloudflaredManager {
                                     // every 15 minutes until it has taken the link, then every 5 minutes (a safety round in
                                     // case the entry was lost or overwritten)
                                     var ok = fixed != null
-                                    while (isActive && process.isAlive && currentQuickUrl == url) {
+                                    while (isActive && process.running() && currentQuickUrl == url) {
                                         delay(if (ok) StableLink.relay.refreshEveryMs else 15 * 60_000L)
-                                        if (!isActive || !process.isAlive || currentQuickUrl != url) break
+                                        if (!isActive || !process.running() || currentQuickUrl != url) break
                                         val again = StableLink.refresh(url)
                                         ok = again != null
                                         val shown = ServerState.activeTunnelUrl.value
@@ -381,12 +389,12 @@ object CloudflaredManager {
                         delay(if (at.label.contains("saved")) 25_000 else 40_000)
                         if (!registered.get() && !last) {
                             ServerState.warn("Cloudflare tunnel (${at.label}) did not connect in time - trying another way")
-                            runCatching { process.destroyForcibly() }
+                            runCatching { process.kill() }
                         }
                     }
                     // pencarimovie-server reads the link from cloudflared's metrics endpoint instead of scraping the log
                     val poller = if (at.metricsPort > 0 && at.url == null) launch {
-                        while (isActive && process.isAlive) {
+                        while (isActive && process.running()) {
                             delay(500)
                             readQuickTunnelUrl(at.metricsPort)?.let { announce(it); return@launch }
                         }
@@ -394,7 +402,7 @@ object CloudflaredManager {
 
                     val reader = BufferedReader(InputStreamReader(process.inputStream))
                     var line: String?
-                    while (isActive && process.isAlive) {
+                    while (isActive && process.running()) {
                         line = reader.readLine() ?: break
                         if (line.isBlank()) continue
                         // The token is never echoed by cloudflared, but keep it out of the log regardless
@@ -423,7 +431,11 @@ object CloudflaredManager {
             } catch (e: Exception) {
                 ServerState.error("Cloudflared tunnel error: ${e.message}")
             } finally {
-                ServerState.activeTunnelUrl.value = null; ServerState.directTunnelUrl = null
+                // Only its own link: a tunnel that was stopped while it was still being set up (that takes up to half a minute) ended
+                // after the next one had started, and took the link of that one away
+                synchronized(this@CloudflaredManager) {
+                    if (tunnelScope === scope || tunnelScope == null) { ServerState.activeTunnelUrl.value = null; ServerState.directTunnelUrl = null }
+                }
             }
         }
         return true
@@ -515,23 +527,31 @@ object CloudflaredManager {
         null
     }
 
-    /** Stopped on purpose (a switch, a new token): the guard stops too. */
-    fun stopTunnel() {
+    /**
+     * Stopped on purpose (a switch, a new token): the guard stops too. [withBridge]: only because the bridge stops - Stremio Mode
+     * stays as the user set it, also when the guard had it switched off for a moment just now (it was off after the next start then).
+     */
+    fun stopTunnel(withBridge: Boolean = false) {
         guardJob?.cancel()
         guardJob = null
+        val wasSwitching = switching
+        switching = false
         stopInternal()
+        if (withBridge && wasSwitching) ServerState.isStremioMode.value = true
     }
 
+    @Synchronized
     private fun stopInternal() {
+        val ran = tunnelScope != null || tunnelProcess != null
         tunnelScope?.cancel()
         tunnelScope = null
 
         try {
             tunnelProcess?.let { process ->
-                if (process.isAlive) {
+                if (process.running()) {
                     process.destroy()
-                    if (process.isAlive) {
-                        process.destroyForcibly()
+                    if (process.running()) {
+                        process.kill()
                     }
                 }
             }
@@ -540,7 +560,18 @@ object CloudflaredManager {
         } finally {
             tunnelProcess = null
             ServerState.activeTunnelUrl.value = null; ServerState.directTunnelUrl = null
-            ServerState.info("Cloudflare Tunnel stopped")
+            if (ran) ServerState.info("Cloudflare Tunnel stopped")
         }
     }
+}
+
+// Process.isAlive, waitFor(time) and destroyForcibly came with Android 8: on 6 and 7 the tunnel stopped at the first of them.
+private fun Process.running(): Boolean = try { exitValue(); false } catch (_: IllegalThreadStateException) { true }
+
+private fun Process.kill() { try { destroyForcibly() } catch (_: LinkageError) { destroy() } }
+
+private fun Process.endsWithin(ms: Long): Boolean {
+    val until = System.nanoTime() + ms * 1_000_000
+    while (running()) { if (System.nanoTime() > until) return false; Thread.sleep(40) }
+    return true
 }

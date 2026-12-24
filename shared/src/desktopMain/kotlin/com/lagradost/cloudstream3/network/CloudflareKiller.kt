@@ -135,6 +135,18 @@ class CloudflareKiller : Interceptor {
         }
     }
 
+    /** The same cookies as extensions read them (from the interceptor itself, not its companion). */
+    val savedCookies: MutableMap<String, Map<String, String>> get() = Companion.savedCookies
+
+    /** The headers for a request to [url]: the cookies of its site and the browser name they belong to. */
+    fun getCookieHeaders(url: String): okhttp3.Headers {
+        val host = runCatching { URI(url).host }.getOrNull().orEmpty()
+        val b = okhttp3.Headers.Builder()
+        getSavedUserAgent(host)?.let { runCatching { b.add("user-agent", it) } }
+        getSavedCookies(host).takeIf { it.isNotEmpty() }?.let { c -> runCatching { b.add("Cookie", c.entries.joinToString("; ") { "${it.key}=${it.value}" }) } }
+        return b.build()
+    }
+
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val host    = request.url.host

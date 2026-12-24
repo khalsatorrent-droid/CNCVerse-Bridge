@@ -1,5 +1,6 @@
 package com.cncverse.stremiobridge.cache
 
+import com.cncverse.stremiobridge.state.replaceWith
 import com.cncverse.stremiobridge.state.writeTextAtomic
 import com.cncverse.stremiobridge.model.StremioStream
 import com.cncverse.stremiobridge.model.StreamInfo
@@ -104,7 +105,7 @@ object StreamLinkClassifier {
     // Only parameters whose semantic meaning is strictly EXPIRATION TIME
     private val EXPLICIT_EXPIRY_PARAM_NAMES = setOf(
         "expires", "expire", "exp", "expiry", "validuntil", "valid_until",
-        "deadline", "endtime"
+        "deadline", "endtime", "e", "expiration", "expires_at", "expiresat", "expiretime", "expire_time", "x-expires"
     )
 
     // Security / session tokens that do NOT declare an expiration timestamp directly
@@ -130,6 +131,16 @@ object StreamLinkClassifier {
         // (java.net.URI refuses a link with a space in its file name: such a local link was then taken for one of a website)
         val host = com.cncverse.stremiobridge.server.LinkUrl.host(url) ?: return false
         return host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
+    }
+
+    /**
+     * This bridge's own DASH converter ("http://192.168.1.5:8080/proxy/mpd/manifest.m3u8?d=<the site's link>"): what lives or dies is
+     * the site's link inside. Seen from outside it was a link to a home address (kept for 3 minutes, never saved) or "HLS" (5 minutes).
+     */
+    fun sourceOf(url: String?): String? {
+        if (url == null || "/proxy/mpd/manifest.m3u8?" !in url) return url
+        val d = url.substringAfter('?').split('&').firstOrNull { it.startsWith("d=") }?.substring(2) ?: return url
+        return runCatching { java.net.URLDecoder.decode(d, "UTF-8") }.getOrNull()?.takeIf { it.startsWith("http", true) } ?: url
     }
 
     private val UNIX_SECONDS_RX = Regex("""^1[6-9]\d{8}$|^2\d{9}$""")
@@ -165,7 +176,7 @@ object StreamLinkClassifier {
             )
         }
 
-        val trimmed = url.trim()
+        val trimmed = sourceOf(url.trim())!!
 
         if (trimmed.startsWith("magnet:", ignoreCase = true) || trimmed.startsWith("acestream:", ignoreCase = true)) {
             return LinkClassificationResult(
@@ -224,6 +235,16 @@ object StreamLinkClassifier {
                             expiredParam = "X-Amz-Date=$amzDate, X-Amz-Expires=$amzExpires"
                         }
                     } catch (_: Throwable) {}
+                }
+            }
+
+            // (the file hosts FileMoon, StreamWish, VidHide, Voe: "s" = when it was made, "e" = for how many seconds it works)
+            if (detectedExpiryMs == null) {
+                val from = queryMap["s"]?.takeIf { it.matches(UNIX_SECONDS_RX) }?.toLongOrNull()
+                val lasts = queryMap["e"]?.takeIf { it.length in 3..7 }?.toLongOrNull()
+                if (from != null && lasts != null) {
+                    val ms = (from + lasts) * 1000L
+                    if (ms > now) { detectedExpiryMs = ms; matchedParam = "s=$from, e=$lasts" } else expiredParam = "s=$from, e=$lasts"
                 }
             }
 
@@ -332,6 +353,19 @@ object StreamLinkClassifier {
             )
         }
 
+        // A playlist address that says "live" changes by the minute
+        if (trimmed.contains("/live/", ignoreCase = true)) {
+            return LinkClassificationResult(
+                url = trimmed,
+                host = host,
+                category = "LIVE_STREAM",
+                isSigned = false,
+                computedTtlMs = 5 * 60_000L,
+                isCacheable = true,
+                reason = "Live stream. Short 5m TTL."
+            )
+        }
+
         if (TOKENIZED_HOST_KEYWORDS.any { host.contains(it) } || hasAuthToken) {
             val tokenTtlMinutes = customProviderTtlMinutes ?: 45L
             return LinkClassificationResult(
@@ -345,16 +379,18 @@ object StreamLinkClassifier {
             )
         }
 
-        if (trimmed.contains(".m3u8", ignoreCase = true) || trimmed.contains("/live/", ignoreCase = true) || trimmed.contains("/hls/", ignoreCase = true)) {
-            val liveTtlMs = 5 * 60_000L
+        // The playlist of a movie or an episode. It used to count as a live stream and was kept for 5 minutes only: opened again a
+        // little later, the saved list came without any of its HLS links (channels are never saved, see StremioServer)
+        if (trimmed.contains(".m3u8", ignoreCase = true) || trimmed.contains("/hls/", ignoreCase = true)) {
+            val minutes = customProviderTtlMinutes ?: minOf(45L, defaultTtlMinutes)
             return LinkClassificationResult(
                 url = trimmed,
                 host = host,
-                category = "LIVE_STREAM",
+                category = "HLS_PLAYLIST",
                 isSigned = false,
-                computedTtlMs = liveTtlMs,
+                computedTtlMs = minutes * 60_000L,
                 isCacheable = true,
-                reason = "HLS live stream or dynamic playlist. Short 5m TTL."
+                reason = "HLS playlist without a detectable end time. TTL: ${minutes}m."
             )
         }
 
@@ -558,8 +594,9 @@ object StreamCacheManager {
 
     /** [e] without its links into an extension's local server (those streams, their infos and expiry times are removed together). */
     private fun withoutLoopback(e: CachedStreamEntry): CachedStreamEntry {
-        if (e.streams.none { StreamLinkClassifier.isLoopbackUrl(it.url) }) return e
-        val keep = e.streams.indices.filter { !StreamLinkClassifier.isLoopbackUrl(e.streams[it].url) }
+        fun local(s: StremioStream) = StreamLinkClassifier.isLoopbackUrl(StreamLinkClassifier.sourceOf(s.url))
+        if (e.streams.none(::local)) return e
+        val keep = e.streams.indices.filter { !local(e.streams[it]) }
         return e.copy(
             streams = keep.map { e.streams[it] },
             infos = if (e.infos.size == e.streams.size) keep.map { e.infos[it] } else e.infos,
@@ -583,11 +620,7 @@ object StreamCacheManager {
                 .map { e -> withoutLoopback(e) }.filter { it.streams.isNotEmpty() }
             val tmp = File(file.parentFile, "${file.name}.tmp")
             tmp.outputStream().buffered().use { cacheJson.encodeToStream(active, it) }
-            java.nio.file.Files.move(
-                tmp.toPath(), file.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-            )
+            file.replaceWith(tmp)
         } catch (e: Throwable) {
             ServerState.warn("Failed to save stream_cache.json: ${e.message}")
         }
@@ -770,7 +803,7 @@ object StreamCacheManager {
             // memory for a while (the rest of the list is cached as usual, so a reload does not search again), is never saved
             // to disk, and is dropped when it no longer answers (see LocalRelay.isDeadLink)
             // (3 minutes at most: ReAnime / GoTaku keep only their last 10-20 streams; a list served from the cache gets fresh ones)
-            if (StreamLinkClassifier.isLoopbackUrl(url)) {
+            if (StreamLinkClassifier.isLoopbackUrl(StreamLinkClassifier.sourceOf(url))) {
                 // a link the media server already saved plays from that copy: it stays as long as the extension's token (10 minutes)
                 val saved = runCatching { com.cncverse.stremiobridge.server.MediaServer.hasLocalCopy(url.orEmpty(), stream.behaviorHints?.proxyHeaders?.request.orEmpty()) }.getOrDefault(false)
                 kept += stream; expiry += now + minOf(listTtlMs, if (saved) 10 * 60_000L else 3 * 60_000L); continue

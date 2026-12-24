@@ -88,6 +88,26 @@ class CloudStreamApp {
             scheduleSave()
         }
 
+        // The rest of what CloudStream offers extensions for their saved values. removeKey(path) alone is called by about a
+        // hundred extensions (their Febbox login); it was missing, so signing out ended in an error.
+        fun <T> setKey(folder: String, path: String, value: T) = setKey("$folder/$path", value as Any?)
+
+        fun removeKey(path: String) = setKey(path, null)
+
+        fun removeKey(folder: String, path: String) = removeKey("$folder/$path")
+
+        fun getKeys(folder: String): List<String>? {
+            val prefix = folder.trimEnd('/') + "/"
+            return getSettings().keys.filter { it.startsWith(prefix) }
+        }
+
+        fun removeKeys(folder: String): Int? = getKeys(folder)?.onEach { removeKey(it) }?.size
+
+        fun <T : Any> setKeyClass(path: String, value: T) = setKey(path, value as Any?)
+
+        fun <T : Any> getKeyClass(path: String, valueType: Class<T>): T? =
+            with(com.lagradost.cloudstream3.utils.DataStore) { getContext()?.getKey(path, valueType) }
+
         private val saveExecutor = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "ext-settings-writer").apply { isDaemon = true }
         }

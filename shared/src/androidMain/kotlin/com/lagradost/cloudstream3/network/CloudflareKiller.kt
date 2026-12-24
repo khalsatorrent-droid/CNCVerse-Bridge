@@ -17,6 +17,34 @@ import java.util.concurrent.TimeUnit
 class CloudflareKiller : Interceptor {
     private val sites = com.cncverse.stremiobridge.network.CfSites
 
+    /**
+     * The cookies of solved sites, by host. Extensions read them for requests and pictures they fetch themselves (MoviesMod,
+     * ZeeFliz, CineStream, JustPlay...); it did not exist here, and the part of the extension that asked for it failed. What the
+     * bridge has saved is looked up; what an extension puts in is kept for it.
+     */
+    val savedCookies: MutableMap<String, Map<String, String>> = object : java.util.concurrent.ConcurrentHashMap<String, Map<String, String>>() {
+        override fun get(key: String): Map<String, String>? = super.get(key) ?: clearanceOf(key)?.let { parseCookies(it.cookie) }?.takeIf { it.isNotEmpty() }
+    }
+
+    /** The headers for a request to [url]: the cookies of its site and the browser name they belong to. */
+    fun getCookieHeaders(url: String): okhttp3.Headers {
+        val host = runCatching { java.net.URI(url).host }.getOrNull() ?: com.cncverse.stremiobridge.server.LinkUrl.host(url).orEmpty()
+        val b = okhttp3.Headers.Builder()
+        clearanceOf(host)?.userAgent?.takeIf { it.isNotBlank() }?.let { runCatching { b.add("user-agent", it) } }
+        savedCookies[host]?.takeIf { it.isNotEmpty() }?.let { c -> runCatching { b.add("Cookie", c.entries.joinToString("; ") { "${it.key}=${it.value}" }) } }
+        return b.build()
+    }
+
+    private fun clearanceOf(host: String) = runCatching {
+        appContext()?.let { com.cncverse.stremiobridge.network.CfCookieStore.initIfNeeded(it.cacheDir.path) }
+        com.cncverse.stremiobridge.network.CfCookieStore.get(host)
+    }.getOrNull()
+
+    private fun parseCookies(text: String): Map<String, String> = text.split(';').mapNotNull { p ->
+        val k = p.substringBefore('=', "").trim(); val v = p.substringAfter('=', "").trim()
+        if (k.isEmpty() || v.isEmpty()) null else k to v
+    }.toMap()
+
     override fun intercept(chain: Interceptor.Chain): Response {
         var request = chain.request()
         val host = request.url.host

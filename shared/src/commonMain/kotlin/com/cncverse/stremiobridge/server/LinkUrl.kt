@@ -11,9 +11,15 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 object LinkUrl {
     private val EXPLICIT_PORT = Regex("^[A-Za-z][A-Za-z0-9+.-]*://[^/?#]*:([0-9]{1,5})(?:[/?#]|$)")
 
+    // Every link of a list is asked for its host, path and port a dozen times before the list goes out
+    private val hosts = Remembered<String>(3_000)
+    private val paths = Remembered<String>(3_000)
+
     /** Lower-case host without brackets ("::1" for the IPv6 loopback), or null when the link has none. */
-    fun host(url: String?): String? {
-        val u = url?.trim() ?: return null
+    fun host(url: String?): String? = url?.let { u -> hosts.of(u) { hostNow(it).orEmpty() }.ifEmpty { null } }
+
+    private fun hostNow(url: String): String? {
+        val u = url.trim()
         u.toHttpUrlOrNull()?.host?.let { return it.lowercase() }
         return runCatching { java.net.URI(u).host?.removeSurrounding("[", "]")?.lowercase() }.getOrNull()
     }
@@ -65,8 +71,10 @@ object LinkUrl {
     private const val UNSAFE = " \"<>\\^`{}|"
 
     /** The decoded path of the link ("" when it has none). */
-    fun path(url: String?): String {
-        val u = url?.trim() ?: return ""
+    fun path(url: String?): String = url?.let { u -> paths.of(u) { pathNow(it) } }.orEmpty()
+
+    private fun pathNow(url: String): String {
+        val u = url.trim()
         u.toHttpUrlOrNull()?.pathSegments?.let { return "/" + it.joinToString("/") }
         return runCatching { java.net.URI(u).path.orEmpty() }.getOrDefault("")
     }

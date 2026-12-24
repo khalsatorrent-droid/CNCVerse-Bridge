@@ -51,6 +51,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import java.net.BindException
 import java.net.InetSocketAddress
@@ -118,7 +119,7 @@ class LoadedApiList : java.util.concurrent.CopyOnWriteArrayList<MainApiWrapper>(
  */
 object StremioServer {
 
-    private var engine: EmbeddedServer<*, *>? = null
+    @Volatile private var engine: EmbeddedServer<*, *>? = null
     private var activePort: Int = 8080
     val isRunning: Boolean get() = engine != null
 
@@ -301,7 +302,25 @@ object StremioServer {
             .getOrDefault(StreamPrefs())
     }
 
+    private val allFieldsJson = kotlinx.serialization.json.Json { encodeDefaults = true; ignoreUnknownKeys = true }
+
+    /**
+     * [edited] as a settings screen wants it saved, on top of what is saved now: only what was changed on that screen since it was
+     * opened ([opened]) counts. The app's screen used to write everything it had loaded, and undid what the configure page had
+     * changed in the meantime.
+     */
+    internal fun mergePrefs(opened: StreamPrefs, edited: StreamPrefs): StreamPrefs {
+        fun fields(p: StreamPrefs) = allFieldsJson.encodeToJsonElement(StreamPrefs.serializer(), p) as kotlinx.serialization.json.JsonObject
+        val was = fields(opened); val mine = fields(edited)
+        return allFieldsJson.decodeFromJsonElement(StreamPrefs.serializer(), kotlinx.serialization.json.JsonObject(fields(streamPrefs).mapValues { (k, now) -> mine[k]?.takeIf { it != was[k] } ?: now }))
+    }
+
+    /** One change at a time: two saves at the same moment each started from the old settings, and the second undid the first. */
+    @Synchronized
+    fun changeStreamPrefs(change: (StreamPrefs) -> StreamPrefs) = updateStreamPrefs(change(streamPrefs))
+
     /** Validates, applies and saves [p]. */
+    @Synchronized
     fun updateStreamPrefs(p: StreamPrefs) {
         val max = p.maxSizeGb.coerceIn(0.0, 1000.0)
         val min = p.minSizeGb.coerceIn(0.0, 1000.0).let { if (max > 0 && it > max) max else it }
@@ -469,8 +488,21 @@ object StremioServer {
         encodedCatalogs.clear()
     }
 
-    suspend fun start(port: Int = 8080, cacheDir: String? = null): Int {
+    /** Stops under way: a start waits for them, or it finds the port still taken and moves to another one. */
+    private val closing = java.util.concurrent.atomic.AtomicInteger()
+
+    private val startLock = kotlinx.coroutines.sync.Mutex()
+    /** How often the server was stopped: a restart that was overtaken by a stop knows it. */
+    private val stops = java.util.concurrent.atomic.AtomicInteger()
+
+    // (one at a time: two starts at once - the app and the watchdog - both found no server and brought up two)
+    suspend fun start(port: Int = 8080, cacheDir: String? = null): Int = startLock.withLock { startNow(port, cacheDir) }
+
+    private suspend fun startNow(port: Int, cacheDir: String?): Int {
+        var waited = 0
+        while (closing.get() > 0 && waited < 10_000) { delay(100); waited += 100 }
         if (engine != null) return activePort
+        MediaServer.resume()
         if (cacheDir != null) {
             loadConfig(cacheDir)
             // loadConfig does nothing the second time: what stop() ended has to be started again here
@@ -507,16 +539,19 @@ object StremioServer {
 
     /** Starts the web server again on the same port without touching the rest (extensions, tunnel, caches). */
     fun restartEngine() {
+        val before = stops.get()
         runCatching { engine?.stop(0, 500) }
         engine = null
         // the port is not always free the instant the old server has stopped: a few tries instead of giving up at the first
         var last: Throwable? = null
         for (attempt in 1..5) {
+            if (stops.get() != before) return
             try {
                 engine = embeddedServer(CIO, port = activePort, host = "0.0.0.0") {
                     setupPlugins()
                     setupRoutes()
                 }.start(wait = false)
+                if (stops.get() != before) { runCatching { engine?.stop(0, 500) }; engine = null; return } // Stop was pressed meanwhile
                 ServerState.info("Web server started again on port $activePort")
                 return
             } catch (t: Throwable) {
@@ -529,12 +564,19 @@ object StremioServer {
     }
 
     fun stop() {
+        closing.incrementAndGet()
+        stops.incrementAndGet()
+        try { stopNow() } finally { closing.decrementAndGet() }
+    }
+
+    private fun stopNow() {
         stopPeriodicRefreshJob()
-        com.cncverse.stremiobridge.tunnel.CloudflaredManager.stopTunnel()
+        com.cncverse.stremiobridge.tunnel.CloudflaredManager.stopTunnel(withBridge = true)
         com.cncverse.stremiobridge.cache.StreamCacheManager.shutdown()
         MediaServer.shutdown()
-        engine?.stop(0, 500)
+        val e = engine
         engine = null
+        e?.stop(0, 500)
         ServerState.info("Stremio server stopped")
     }
 
@@ -1432,7 +1474,7 @@ object StremioServer {
                 .map { st ->
                     try {
                         // Media server: links that need a Referer / Cookie are fetched by this bridge and cached here
-                        LocalRelay.rewriteStream(MediaServer.rewrite(withStreamBase(st), base, forWeb, runtimeGuess), base)
+                        LocalRelay.rewriteStream(MediaServer.rewrite(withStreamBase(st, base), base, forWeb, runtimeGuess), base)
                     } catch (e: Throwable) {
                         ServerState.warn("[Request] could not prepare a link (${st.info?.addonName}): ${e.javaClass.simpleName}: ${e.message}")
                         st
@@ -1923,20 +1965,40 @@ object StremioServer {
     /** Paths of the bridge's own relay endpoints (links that point back at this server). */
     private val RELAY_PATH = Regex("^https?://([^/:]+)(?::[0-9]+)?(/(proxy/|decrypt|init_decrypt).*)$")
 
+    /** The two links the extension loaders make: "…/proxy/subtitle?url=…" and "…/proxy/mpd/manifest.m3u8?d=…". */
+    private val LOADER_PATH = Regex("^/proxy/(?:subtitle\\?url=|mpd/manifest\\.m3u8\\?d=)")
+
+    /** True for a relay link of this bridge, also one made under an address it no longer has (an ended tunnel, last week's home address). */
+    private fun isOwnRelayLink(u: String, host: String, path: String): Boolean =
+        ServerState.isOwnUrl(u) || LOADER_PATH.containsMatchIn(path) &&
+            (host.endsWith(".trycloudflare.com", true) || LinkUrl.port(u) == ServerState.serverPort && (MediaServer.isPrivateHostOf(u) || MediaServer.isLoopbackUrl(u)))
+
+    /** Where a client that reached this bridge at [base] gets its relay links: a fixed address, the tunnel's direct one, or [base] itself. */
+    fun relayBase(base: String): String {
+        ServerState.streamBaseUrl?.let { return it }
+        val direct = ServerState.directTunnelUrl
+        if (direct != null && LinkUrl.host(base) == LinkUrl.host(ServerState.activeTunnelUrl.value)) return direct.trimEnd('/')
+        return base.trimEnd('/')
+    }
+    fun relayBase(call: ApplicationCall): String = relayBase(call.mediaBaseForRequest())
+
     /**
-     * Points the bridge's own relay links at [ServerState.streamBaseUrl] (the server IP) - also
-     * links cached earlier under the domain. Extension links to other sites are untouched.
+     * Points the bridge's own relay links (an extension's subtitles, DASH channels and films with a key) at the address the client
+     * asking now uses. They carry the address of the moment the extension answered: in a saved list that could be a tunnel that has
+     * ended since, or the home address for a player outside - its subtitles and DASH links then did not open. Links to other sites
+     * are untouched.
      */
-    private fun withStreamBase(s: StremioStream): StremioStream {
-        val base = ServerState.streamBaseUrl ?: return s
+    internal fun withStreamBase(s: StremioStream, clientBase: String): StremioStream {
+        if (clientBase.isBlank() && ServerState.streamBaseUrl == null) return s
+        val base = relayBase(clientBase)
         fun fix(u: String?): String? {
             val m = u?.let { RELAY_PATH.matchEntire(it) } ?: return u
             // Only links back to this bridge; another site's own /proxy/ path is left alone
-            if (u == null || !ServerState.isOwnUrl(u)) return u
-            return base + m.groupValues[2]
+            return if (isOwnRelayLink(u, m.groupValues[1], m.groupValues[2])) base + m.groupValues[2] else u
         }
-        val subs = s.subtitles?.map { it.copy(url = fix(it.url) ?: it.url) }
-        return s.copy(url = fix(s.url), subtitles = subs)
+        val subs = s.subtitles?.map { t -> val f = fix(t.url); if (f == null || f == t.url) t else t.copy(url = f) }
+        val url = if (s.info?.linkType == "UPSTREAM" && ServerState.streamBaseUrl == null) s.url else fix(s.url)
+        return if (url == s.url && subs == s.subtitles) s else s.copy(url = url, subtitles = subs)
     }
 
     private suspend fun ApplicationCall.respondSubtitles() {
@@ -1947,7 +2009,7 @@ object StremioServer {
             respond(StremioSubtitleResponse(emptyList()))
             return
         }
-        val streams = withContext(pluginDispatcher) { buildStreams(type, id) }
+        val streams = mediaBaseForRequest().let { b -> withContext(pluginDispatcher) { buildStreams(type, id) }.map { withStreamBase(it, b) } }
         val subtitles = SubtitleTools.process(streams.flatMap { it.subtitles ?: emptyList() }.distinctBy { it.id }, streamPrefs, mediaBaseForRequest(), isAnime(type, id))
 
         respond(StremioSubtitleResponse(subtitles.map { it.copy(id = cleanText(it.id) ?: "", lang = cleanText(it.lang) ?: "", url = cleanText(it.url) ?: "") }))
@@ -2569,7 +2631,7 @@ object StremioServer {
             // in an extension's local server (127.0.0.1) has to be prepared, since the player cannot reach it.
             // (or a host that refuses the link without the extension's headers: the bridge fetches it with them)
             val needsHelp = needsHeaders || com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(st.url)
-            if (!needsHelp) st else LocalRelay.rewriteStream(MediaServer.rewrite(withStreamBase(st), base, false, 4), base)
+            if (!needsHelp) st else LocalRelay.rewriteStream(MediaServer.rewrite(withStreamBase(st, base), base, false, 4), base)
         }
         catch (e: Throwable) { ServerState.warn("[Music] could not prepare a link: ${e.javaClass.simpleName}: ${e.message}"); st }
 
@@ -3437,7 +3499,7 @@ object StremioServer {
             "4320p", "2160p" -> "2160p"
             "1440p", "1080p" -> "1080p"
             "720p" -> "720p"
-            "576p", "480p" -> "480p"
+            "576p", "540p", "480p" -> "480p"
             "360p", "240p", "144p", "180p" -> "360p"
             else -> "other"
         }
@@ -3445,11 +3507,13 @@ object StremioServer {
     /** Returns true if the stream name/title indicates a CAM / TeleSync / Screener recording. */
     fun isCamStream(stream: StremioStream): Boolean {
         val text = "${stream.name.orEmpty()} ${stream.title.orEmpty()}".uppercase()
+        // (the film "Cam" is not a cinema recording: its own title does not count)
+        val own = stream.info?.metadataTitle?.trim()?.uppercase()?.takeIf { CAM_RX.containsMatchIn(it) }
         // No bare "TS"/"SCR": they match MPEG-TS / HLS ".ts" segments and language tags.
-        return CAM_RX.containsMatchIn(text)
+        return CAM_RX.containsMatchIn(if (own != null) text.replace(Regex("\\b" + Regex.escape(own) + "\\b"), " ") else text)
     }
 
-    private val CAM_RX = Regex("\\b(CAM|CAMRIP|CAM-RIP|HDCAM|HD-CAM|TELESYNC|HDTS|HD-TS|SCREENER|DVDSCR|DVDSCREENER)\\b")
+    private val CAM_RX = Regex("\\b(CAM|CAMRIP|CAM-RIP|HDCAM|HD-CAM|HQCAM|HQ-CAM|TELESYNC|HDTS|HD-TS|HQTS|HQ-TS|HDTC|HD-TC|TELECINE|PREDVD|PRE-DVD|PREDVDRIP|PRE-DVDRIP|SCREENER|DVDSCR|DVD-SCR|DVDSCREENER)\\b")
 
     /** Resolution tiers the configure page lets users pick; anything else is never filtered out. */
     private val SELECTABLE_RESOLUTIONS = setOf("2160p", "1080p", "720p", "480p", "360p")
@@ -4615,16 +4679,22 @@ object StremioServer {
             return null
         }
 
+        // pages known to be the title (remembered, or its id is in the link): their name says nothing against them
+        val known = HashSet<String>()
         // titles an episode's own entry can carry (the site's language's title and TMDB's other titles join later)
         val entryTitles = mutableListOf(title)
         fun fitOf(name: String): TitleCompare.Fit {
             val b = TitleMatch.baseName(name)
             return entryTitles.map { TitleCompare.fit(it, b) }.minByOrNull { it.ordinal } ?: TitleCompare.Fit.OTHER
         }
+        // every result of every search (also for the CineStream fallback pass at the end)
+        val seenResults = LinkedHashMap<String, SearchResult>()
+        // The site has an entry of exactly this name, and [c] is a longer name without any year ("Panchayat Ki Kahani" next to
+        // "Panchayat"): another title. It was taken when the right page did not have the episode, or could not be opened.
+        fun isAnother(c: SearchResult, year: Int?): Boolean = year == null && c.url !in known && fitOf(c.name) == TitleCompare.Fit.LONGER &&
+            seenResults.values.any { it.url != c.url && fitOf(it.name) == TitleCompare.Fit.SAME }
         // results a search by the IMDb id gave: whatever their name, the page's year decides
         val byIdOnly = HashSet<String>()
-        // pages known to be the title (remembered, or its id is in the link): their name says nothing against them
-        val known = HashSet<String>()
         // how far a page's year may be off: one year for the same name (a festival or a home release), none for a name that says
         // more than a one-word title ("1917: The Real Story" of 2020 is not "1917")
         fun yearsOff(c: SearchResult): Int {
@@ -4637,6 +4707,9 @@ object StremioServer {
                 TitleCompare.Fit.NUMBERED, TitleCompare.Fit.OTHER -> 0
             }
         }
+
+        // TMDB's season sizes, asked for only when a page has the same episode numbers several times (see TitleMatch.repeats)
+        var seasonSizes: Map<Int, Int>? = null
 
         fun accept(c: SearchResult, mi: MediaInfo): GenericMatch? {
             val verdict = idVerdict(mi)
@@ -4652,6 +4725,10 @@ object StremioServer {
                         return null
                     }
                     if (my == null && c.url !in known && (c.url in byIdOnly || (fitOf(c.name) == TitleCompare.Fit.NUMBERED && (c.year ?: TitleMatch.yearOf(c.name, title)) != year))) return null
+                    if (isAnother(c, my ?: c.year ?: TitleMatch.yearOf(c.name, title))) {
+                        ServerState.debug("[${api.name}] '${c.name}' is another title (the site has '$title' itself)")
+                        return null
+                    }
                     val t = mi.type.lowercase()
                     if ((mi.episodes?.size ?: 0) > 1 && (t.contains("series") || t.contains("anime") || t.contains("drama") || t.contains("cartoon"))) {
                         ServerState.debug("[${api.name}] '${c.name}' is a series page")
@@ -4662,7 +4739,7 @@ object StremioServer {
             }
             // a site that lists every episode as its own entry: the entry is the episode
             if (isEpisodeEntry(c.name, entryTitles, season!!, episode!!)) {
-                val eps = mi.episodes.orEmpty()
+                val eps = mi.episodeList
                 val own = eps.find { (it.season ?: season) == season && TitleMatch.numberOf(it) == episode } ?: eps.singleOrNull()
                 ServerState.debug("[${api.name}] '${c.name}' is the episode itself")
                 return GenericMatch(c, mi, own?.dataUrl ?: mi.dataUrl, own?.let { episodeLabelOf(it) } ?: "S${season}E$episode")
@@ -4677,8 +4754,12 @@ object StremioServer {
                 ServerState.debug("[${api.name}] '${c.name}' is from $my, not $year")
                 return null
             }
+            if (verdict == null && entrySeason != season && isAnother(c, my)) {
+                ServerState.debug("[${api.name}] '${c.name}' is another title (the site has '$title' itself)")
+                return null
+            }
             if (verdict == null && c.url in byIdOnly && (my == null || year == null || kotlin.math.abs(my - year) > 1)) return null
-            val ep = TitleMatch.findSeriesEpisode(mi.episodes, season!!, episode!!, entrySeason, absoluteEpisodes[id])
+            val ep = TitleMatch.findSeriesEpisode(mi.episodeList, season!!, episode!!, entrySeason, absoluteEpisodes[id], seasonSizes)
             if (ep == null) {
                 noEpisode = true
                 ServerState.debug("[${api.name}] '${c.name}' has no S${season}E$episode")
@@ -4692,6 +4773,7 @@ object StremioServer {
             tried.addAll(todo.map { it.url })
             for (pair in todo.chunked(2)) {
                 val infos = coroutineScope { pair.map { c -> async { c to loadInfo(c.url) } }.awaitAll() }
+                if (isEpisode && seasonSizes == null && parsed != null && infos.any { (_, mi) -> mi != null && TitleMatch.repeats(mi.episodeList) }) seasonSizes = tmdbAllSeasonCounts(parsed)
                 val accepted = infos.mapNotNull { (c, mi) -> mi?.let { accept(c, it)?.let { m -> m to idVerdict(it) } } }
                 val pick = accepted.firstOrNull { it.second == true } ?: accepted.firstOrNull()
                 if (pick != null) {
@@ -4722,6 +4804,7 @@ object StremioServer {
                 tried += u
                 val mi = loadInfo(u) ?: continue
                 if (idVerdict(mi) != true) { ServerState.debug("[${api.name}] id link $u did not confirm the id"); continue }
+                if (isEpisode && seasonSizes == null && parsed != null && TitleMatch.repeats(mi.episodeList)) seasonSizes = tmdbAllSeasonCounts(parsed)
                 val m = accept(SearchResult(mi.name.ifBlank { title }, u, null, type, mi.year), mi) ?: continue
                 ServerState.debug("[${api.name}] Match: '${m.match.name}' (by id, no search)")
                 MatchMemory.put(memKey, m.match.url, m.match.name)
@@ -4731,8 +4814,6 @@ object StremioServer {
         val firstResults = firstSearch()
 
         // 2. the scored results of the first search, plus today's picks (exact "<title> season N" post, exact / partial title, fuzzy)
-        // every result of every search, for the CineStream fallback pass at the end
-        val seenResults = LinkedHashMap<String, SearchResult>()
         // "Up", "It", "Don": more words around such a name are another film ("Pitch Up")
         val tinyTitle = title.trim().length <= 3
         fun candidatesOf(results: List<SearchResult>): List<SearchResult> {
@@ -5788,7 +5869,12 @@ data class MediaInfo(
     /** IMDb ("tt…") / TMDB ids the extension reports for this page (addImdbId / addTMDbId): they confirm a match exactly. */
     val imdbId: String? = null,
     val tmdbId: String? = null,
-)
+    /** The one episode of a series page that has a single one ([episodes] is null then: it plays directly, like a film). */
+    val onlyEpisode: MediaInfoEpisode? = null,
+) {
+    /** The page's episodes, also when it is only one. */
+    val episodeList: List<MediaInfoEpisode> get() = episodes ?: listOfNotNull(onlyEpisode?.takeIf { TitleMatch.numberOf(it) != null || !TitleMatch.isPack(it.name) })
+}
 
 fun SearchResult.toStremiMeta(pluginInternalName: String, stremioType: String): StremioMeta {
     val encodedId = StremioIds.encode(pluginInternalName, url)

@@ -14,9 +14,15 @@ object CommonActivity {
 
     val displayMetrics: DisplayMetrics = Resources.getSystem().displayMetrics
 
-    fun showToast(message: String, duration: Int? = null) {
-        activity?.runOnUiThread {
-            android.widget.Toast.makeText(activity, message, duration ?: android.widget.Toast.LENGTH_SHORT).show()
+    /** The older form some extensions call. */
+    fun showToast(act: Activity?, message: String?, duration: Int? = null) = showToast(message, duration)
+
+    fun showToast(message: String?, duration: Int? = null) {
+        // the screen of this moment: it can be gone when the message is shown, and an app without one crashed here
+        val act = activity ?: return
+        if (message.isNullOrBlank()) return
+        act.runOnUiThread {
+            runCatching { android.widget.Toast.makeText(act, message, duration ?: android.widget.Toast.LENGTH_SHORT).show() }
         }
     }
 }

@@ -28,6 +28,9 @@ object CatalogTypeName {
     val name: String
         get() = cached ?: (clean(getExtensionSetting(KEY)) ?: DEFAULT).also { cached = it }
 
+    /** Read again from the settings (after a backup import). */
+    fun reload() { cached = null }
+
     /** Saves a new name (blank = back to "other"); false if it cannot be used. */
     fun set(raw: String): Boolean {
         if (raw.isBlank()) { setExtensionSetting(KEY, ""); cached = DEFAULT; return true }

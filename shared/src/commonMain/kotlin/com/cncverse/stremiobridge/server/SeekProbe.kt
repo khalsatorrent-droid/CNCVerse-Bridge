@@ -94,7 +94,8 @@ object SeekProbe {
      * often refuse a second request, so a network check cannot be trusted - it used to leave them in the list).
      */
     fun isDownloadOnlyUrl(url: String?): Boolean {
-        val uri = runCatching { java.net.URI(url ?: return false) }.getOrNull() ?: return false
+        if (url == null || !url.contains("google", ignoreCase = true)) return false
+        val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return false
         val host = uri.host?.lowercase() ?: return false
         val path = uri.path.orEmpty().lowercase()
         val query = uri.query.orEmpty().lowercase()

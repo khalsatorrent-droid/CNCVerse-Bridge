@@ -18,6 +18,7 @@ import com.cncverse.stremiobridge.server.BridgeRuntime
 import com.cncverse.stremiobridge.server.StremioServer
 import com.cncverse.stremiobridge.state.*
 import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -129,10 +130,10 @@ class StremioForegroundService : Service() {
             Log.i(TAG, "Server is already running, skipping restart.")
             val ipAddress = getLocalIpAddress() ?: "localhost"
             val loadedCount = ServerState.globalLoadedPlugins.value.count { it.apiRegistered }
-            startForeground(NOTIF_ID, buildNotification("Running on $ipAddress:${ServerState.serverPort} · $loadedCount plugins active"))
+            goForeground("Running on $ipAddress:${ServerState.serverPort} · $loadedCount plugins active")
             return START_STICKY
         }
-        startForeground(NOTIF_ID, buildNotification("Starting CNCVerse Bridge…"))
+        if (!goForeground("Starting CNCVerse Bridge…")) return START_NOT_STICKY
         // Asked to start again while the first start is still under way (the app swiped away during start-up, a second tap):
         // a second start used to run next to the first - two loads of the extensions and two servers fighting for the port.
         if (startJob?.isActive == true) return START_STICKY
@@ -144,6 +145,7 @@ class StremioForegroundService : Service() {
             stopping?.join()
             runCatching { startBridge() }
                 .onFailure { e ->
+                    if (e is CancellationException) throw e // the service was closed: no error
                     Log.e(TAG, "Bridge failed", e)
                     ServerState.error("Fatal error: ${e.message}")
                     ServerState.updateStatus(ServerStatus.Error(e.message ?: "Unknown error"))
@@ -152,6 +154,20 @@ class StremioForegroundService : Service() {
         }
 
         return START_STICKY
+    }
+
+    /**
+     * Android 12+ can refuse this when it restarts the service by itself in the background (no battery exemption). The refusal is
+     * an exception: it closed the app, Android started the service again, and so on. Now the service ends and the next check
+     * (KeepAlive) or opening the app starts it.
+     */
+    private fun goForeground(text: String): Boolean = try {
+        startForeground(NOTIF_ID, buildNotification(text)); true
+    } catch (e: Exception) {
+        Log.w(TAG, "Not allowed to run in the background now: ${e.message}")
+        ServerState.warn("[Keep running] Android did not allow the bridge to start in the background - open the app, or allow it to run without battery limits (Settings)")
+        if (ServerState.status.value !is ServerStatus.Running) { releaseLocks(); alive = false; stopSelf() }
+        false
     }
 
     private suspend fun startBridge() {
@@ -177,8 +193,15 @@ class StremioForegroundService : Service() {
     fun stopServer() {
         // The web server, the tunnel, the cache and the media server are stopped in the background: stopping them took seconds on
         // the main thread. A start that follows waits for this to end.
-        val job = CoroutineScope(Dispatchers.IO).launch { runCatching { BridgeRuntime.stopBridge() } }
+        // (a start still under way is told to stop by stopBridge; it is waited for, and forgotten here: pressing Start right after
+        // Stop found "a start under way" and did nothing)
+        val under = startJob
+        startJob = null
+        val job = CoroutineScope(Dispatchers.IO).launch { runCatching { BridgeRuntime.stopBridge() }; runCatching { under?.join() } }
         stopping = job
+        // The service itself stays until the app's screen is closed: the phone was kept awake all that time after Stop
+        releaseLocks()
+        liveJob?.cancel()
         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -208,6 +231,8 @@ class StremioForegroundService : Service() {
     }
 
     private fun updateNotification(text: String) {
+        // not after Stop: a late update put the notification back
+        if (ServerState.status.value is ServerStatus.Stopped) return
         val notif = buildNotification(text)
         getSystemService(NotificationManager::class.java)
             .notify(NOTIF_ID, notif)

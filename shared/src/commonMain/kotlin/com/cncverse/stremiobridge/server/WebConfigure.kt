@@ -103,13 +103,12 @@ object WebConfigure {
         get("/configure/api/state") { call.json(stateJson(locked = !call.isOwner())) }
         post("/configure/api/settings") {
             call.configureApi {
-                val f = call.receiveParameters()
-                val p = StremioServer.streamPrefs
+                val f = call.form()
                 fun text(key: String, old: String) = f[key]?.trim()?.take(500) ?: old
                 fun bool(key: String, old: Boolean) = f[key]?.let { it == "1" || it == "true" } ?: old
                 fun one(key: String, old: String, allowed: Set<String>) =
                     f[key]?.takeIf { it in allowed } ?: old
-                val np = p.copy(
+                StremioServer.changeStreamPrefs { p -> p.copy(
                     minResolution = text("minResolution", p.minResolution),
                     maxResolution = text("maxResolution", p.maxResolution),
                     hideHlsLinks = bool("hideHlsLinks", p.hideHlsLinks),
@@ -123,14 +122,13 @@ object WebConfigure {
                     sortBy = one("sortBy", p.sortBy, setOf("default", "size")),
                     combineTv = bool("combineTv", p.combineTv),
                     combineShortDrama = bool("combineShortDrama", p.combineShortDrama),
-                )
-                StremioServer.updateStreamPrefs(np)
+                ) }
                 call.json("""{"ok":true}""")
             }
         }
         post("/configure/api/plugin") {
             call.configureApi {
-                val f = call.receiveParameters()
+                val f = call.form()
                 val action = f["action"].orEmpty()
                 val name = f["internalName"].orEmpty()
                 if (name.isBlank()) return@configureApi call.json("""{"ok":false,"error":"No extension name"}""")
@@ -159,7 +157,7 @@ object WebConfigure {
         }
         post("/configure/api/repo") {
             call.configureApi {
-                val f = call.receiveParameters()
+                val f = call.form()
                 val action = f["action"].orEmpty()
                 val url = f["url"].orEmpty().trim().take(500)
                 val error: String? = try {
@@ -219,6 +217,9 @@ object WebConfigure {
         response.header(HttpHeaders.CacheControl, "no-store")
         respondText(HTML, ContentType.Text.Html)
     }
+
+    /** The posted form; empty when it cannot be read (it was answered with "500", and the page said nothing). */
+    internal suspend fun ApplicationCall.form(): Parameters = try { receiveParameters() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (_: Exception) { Parameters.Empty }
 
     private suspend fun ApplicationCall.configureApi(block: suspend () -> Unit) {
         saveRefusal()?.let { why ->
@@ -414,7 +415,9 @@ function drawSettings(){var box=document.getElementById('fields');box.textConten
   if(kind==='select'){var sel=document.createElement('select');sel.dataset.k=k;f[3].forEach(function(o){var op=document.createElement('option');op.value=o[0];op.textContent=o[1];if(String(v)===o[0])op.selected=true;sel.appendChild(op)});l2.appendChild(sel)}
   else{var inp=document.createElement('input');inp.type='text';inp.value=v||'';inp.dataset.k=k;l2.appendChild(inp)}
   box.appendChild(l2)});
- var wait=document.getElementById('save');wait.onclick=function(){var p={};FIELDS.forEach(function(f){var el=document.querySelector('[data-k="'+f[0]+'"]');if(!el)return;p[f[0]]=f[2]==='bool'?(el.checked?'1':'0'):el.value});action('configure/api/settings',p,'Settings saved')}}
+ function form(){var p={};FIELDS.forEach(function(f){var el=document.querySelector('[data-k="'+f[0]+'"]');if(!el)return;p[f[0]]=f[2]==='bool'?(el.checked?'1':'0'):el.value});return p}
+ // only what was changed on this page is sent: what the app changed since the page was opened stays
+ var was=form();document.getElementById('save').onclick=function(){var p=form();Object.keys(p).forEach(function(k){if(p[k]===was[k])delete p[k]});action('configure/api/settings',p,'Settings saved')}}
 load().catch(function(){document.getElementById('msg').textContent='Could not read the settings. Reload the page.';document.getElementById('msg').style.display='block'});
 </script>
 </body></html>"""

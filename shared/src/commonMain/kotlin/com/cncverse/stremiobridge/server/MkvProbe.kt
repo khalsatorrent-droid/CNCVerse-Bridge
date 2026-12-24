@@ -59,7 +59,7 @@ object MkvProbe {
     /** A direct MKV file (by its link or name) whose audio languages are not known yet: only those are read (256 KB each). */
     private fun candidate(s: StremioStream) =
         s.info?.audioLanguages == null && SeekProbe.isDirectFile(s) && !SeekProbe.isDownloadOnlyUrl(s.url) &&
-            listOfNotNull(s.url?.substringBefore('?'), s.info?.linkName, s.behaviorHints?.filename, s.title).any { MKV_HINT.containsMatchIn(it) }
+            listOfNotNull(s.url?.substringBefore('?'), s.info?.linkName, s.behaviorHints?.filename, s.title).any { it.contains("mkv", ignoreCase = true) && MKV_HINT.containsMatchIn(it) }
 
     /** The running time read from this file's start earlier (seconds), if it was read. */
     internal fun knownDuration(url: String): Double? = cached(url)?.first?.durationSec
