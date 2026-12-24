@@ -380,6 +380,18 @@ class FreeProxiesTest {
     }
 
     @Test
+    fun `running out of proxies does not start threads without end`() = withCertificate { tls ->
+        val host = FileHost(tls, 400_000, 200_000_000, perConnection = true)
+        // (one proxy in the list, and it takes no connection: whoever looks after it finds nothing and ends at once)
+        playing(host, emptyList(), connections = 8) { player, _ ->
+            val before = Thread(null, {}, "count").id
+            player.watch(5_000) { false }
+            val started = Thread(null, {}, "count").id - before
+            assertTrue(started < 2_000, "$started threads started in 5 s")
+        }
+    }
+
+    @Test
     fun `the refresh button is not one of the title's links`() {
         val video = com.cncverse.stremiobridge.model.StremioStream(url = "https://files.example.com/a.mkv")
         val button = com.cncverse.stremiobridge.model.StremioStream(url = "http://192.168.1.2:8080/refresh/series/tt12004706%3A5%3A7")
@@ -414,7 +426,8 @@ class FreeProxiesTest {
             // switched off, every proxied connection ends by itself (and gives its proxy back, which must not land in the next test)
             val t = System.currentTimeMillis()
             while (Thread.getAllStackTraces().keys.any { it.name.startsWith("media-px") } && System.currentTimeMillis() - t < 20_000) Thread.sleep(100)
-            assertTrue(System.currentTimeMillis() - t < 20_000, "proxied connections still running after the option was switched off")
+            assertTrue(System.currentTimeMillis() - t < 20_000, "proxied connections still running after the option was switched off: " +
+                Thread.getAllStackTraces().filterKeys { it.name.startsWith("media-px") }.entries.joinToString("; ") { (th, st) -> th.name + " in " + st.take(14).joinToString(" < ") { it.className.substringAfterLast('.') + "." + it.methodName + ":" + it.lineNumber } })
         }
     }
 

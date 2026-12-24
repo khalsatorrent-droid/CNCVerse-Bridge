@@ -14,7 +14,14 @@ import java.util.concurrent.ConcurrentHashMap
  */
 internal object TitleLinks {
     /** Where a link came from: the request's type and id, the extension that found it, and the profile it was asked under. */
-    class Ref(val type: String, val id: String, val provider: String?, val ctx: kotlin.coroutines.CoroutineContext)
+    class Ref(val type: String, val id: String, val provider: String?, val ctx: kotlin.coroutines.CoroutineContext, val label: String? = null)
+
+    /** A link an extension gave when it was asked again. [label]: see [labelOf]. */
+    class Fresh(val src: MediaSource, val label: String?)
+
+    /** What tells an extension's links of one title apart ("Pahenime 1080p · Hardsub|1080"): the same link asked for again has the same label. */
+    fun labelOf(s: com.cncverse.stremiobridge.model.StremioStream): String? =
+        s.info?.let { i -> (i.linkName?.trim().orEmpty() + "|" + (i.quality ?: "")).takeIf { it.length > 1 } }
 
     /** One link of a title: its media-server id when it goes through the media server, and the address the file is fetched from. */
     class Link(val mediaId: String?, val src: MediaSource, val provider: String?)
@@ -24,9 +31,11 @@ internal object TitleLinks {
     private val groupOrder = java.util.concurrent.ConcurrentLinkedDeque<String>()
 
     private val MEDIA_ID = Regex("/media/([0-9a-f]{20})/file/")
+    /** Every link served from here: files and streams in pieces (HLS), through the media server or the relay. */
+    private val SERVED_ID = Regex("/(?:media|relay)/([0-9a-f]{20})/(?:file|f|pl|s|seg)/")
 
     /** Set by the server: the extension [provider] searched again for [type]/[id], bypassing every saved result. */
-    @Volatile var freshLinks: (suspend (Ref) -> List<MediaSource>)? = null
+    @Volatile var freshLinks: (suspend (Ref) -> List<Fresh>)? = null
 
     /** Set by the server: the episode after [type]/[id] is searched and its best link opened ahead of time. */
     @Volatile var prepareNext: ((Ref) -> Unit)? = null
@@ -42,6 +51,10 @@ internal object TitleLinks {
             val u = s.url ?: continue
             if (u.endsWith(button)) continue
             val provider = s.info?.providerName ?: s.info?.addonName
+            SERVED_ID.find(u)?.groupValues?.get(1)?.let { sid ->
+                if (refs.size > 20_000) refs.clear()
+                refs[sid] = Ref(type, id, provider, ctx, labelOf(s))
+            }
             val mid = MEDIA_ID.find(u)?.groupValues?.get(1)
             val src = when {
                 mid != null -> MediaServer.sourceFor(mid)
@@ -51,10 +64,6 @@ internal object TitleLinks {
                 else -> null
             } ?: continue
             links += Link(mid, src, provider)
-            if (mid != null) {
-                if (refs.size > 20_000) refs.clear()
-                refs[mid] = Ref(type, id, provider, ctx)
-            }
         }
         if (links.isEmpty()) return
         groups[key] = links
