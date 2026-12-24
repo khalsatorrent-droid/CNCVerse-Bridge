@@ -4,14 +4,6 @@ import com.cncverse.stremiobridge.Constants
 import com.cncverse.stremiobridge.repo.getExtensionSetting
 import com.cncverse.stremiobridge.repo.setExtensionSetting
 import com.cncverse.stremiobridge.state.ServerState
-import io.ktor.client.*
-import io.ktor.client.call.*
-import io.ktor.client.engine.cio.*
-import io.ktor.client.plugins.contentnegotiation.*
-import io.ktor.client.request.*
-import io.ktor.serialization.kotlinx.json.*
-import io.ktor.client.plugins.onDownload
-import io.ktor.client.statement.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
@@ -98,12 +90,8 @@ object OtaUpdater {
     /** Setting that remembers the version the user chose to skip. */
     private const val KEY_SKIPPED_VERSION = "KEY_UPDATE_SKIPPED_VERSION"
 
-    private val httpClient = HttpClient(CIO) {
-        install(ContentNegotiation) {
-            // coerceInputValues: GitHub sends "body": null for a release without notes
-            json(Json { ignoreUnknownKeys = true; coerceInputValues = true })
-        }
-    }
+    // coerceInputValues: GitHub sends "body": null for a release without notes
+    private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true }
 
     /** The version of this running app. */
     val currentVersion: String
@@ -132,17 +120,16 @@ object OtaUpdater {
      * The newer release of this fork to offer, or null (up to date, skipped, no file for this platform,
      * or the check failed). [ignoreSkipped] is for a manual "check for updates".
      */
-    suspend fun checkForUpdate(ignoreSkipped: Boolean = false): GithubRelease? = withContext(Dispatchers.Default) {
+    suspend fun checkForUpdate(ignoreSkipped: Boolean = false): GithubRelease? = withContext(Dispatchers.IO) {
         try {
-            val response = httpClient.get(RELEASES_URL) {
-                header("Accept", "application/vnd.github+json")
-                header("User-Agent", "CNCVerse-Bridge/${Constants.APP_VERSION}")
-            }
-            if (response.status.value !in 200..299) {
-                ServerState.warn("Update check: GitHub answered ${response.status.value}")
+            // (with the app's own DNS, like the download: where the network's DNS is filtered the check never got through)
+            val (code, text) = com.cncverse.stremiobridge.network.DohHttp.request("GET", RELEASES_URL, headers = mapOf(
+                "Accept" to "application/vnd.github+json", "User-Agent" to "CNCVerse-Bridge/${Constants.APP_VERSION}"))
+            if (code !in 200..299) {
+                ServerState.warn("Update check: GitHub answered $code")
                 return@withContext null
             }
-            val releases: List<GithubRelease> = response.body()
+            val releases = json.decodeFromString<List<GithubRelease>>(text)
             UpdateVersions.pickUpdate(
                 releases = releases,
                 current = currentVersion,

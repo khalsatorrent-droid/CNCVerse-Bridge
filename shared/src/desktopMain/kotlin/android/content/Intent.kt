@@ -56,6 +56,7 @@ class ClipData(val label: CharSequence?) {
     fun getItemAt(index: Int): Item = items[index]
 
     companion object {
+        @JvmStatic
         fun newPlainText(label: CharSequence?, text: CharSequence?): ClipData =
             ClipData(label).apply { addItem(Item(text)) }
     }

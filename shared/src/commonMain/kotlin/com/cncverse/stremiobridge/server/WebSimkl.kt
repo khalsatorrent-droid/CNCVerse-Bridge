@@ -55,7 +55,8 @@ object WebSimkl {
 
     private fun save(s: Saved) {
         // another account / app: what was watched belongs to the old one
-        if (s.token != saved.token || s.clientId != saved.clientId) { seen = Seen(); runCatching { seenFile?.delete() } }
+        // (and it is asked for at once: the 5 minutes between two questions went on counting over a change of the account)
+        if (s.token != saved.token || s.clientId != saved.clientId) { seen = Seen(); seenCheckedAt = 0L; runCatching { seenFile?.delete() } }
         saved = s
         libCache.clear()
         runCatching { file?.writeTextAtomic(json.encodeToString(s)) }.onFailure { ServerState.warn("Failed to save simkl.json: ${it.message}") }
@@ -210,6 +211,7 @@ object WebSimkl {
         val now = System.currentTimeMillis()
         if (now - seenCheckedAt < SEEN_EVERY_MS) return@withLock
         seenCheckedAt = now
+        val account = saved.token
         val (ac, at) = runCatching { sk("GET", "/sync/activities") }.getOrNull() ?: return@withLock
         if (ac == 401) { save(saved.copy(token = "")); return@withLock }
         val all = parse(at)?.str("all") ?: return@withLock
@@ -229,6 +231,7 @@ object WebSimkl {
             if (o.obj("show")?.str("anime_type") == "movie" || o.obj("movie") != null) watchedOf(o, if (o.obj("movie") != null) "movie" else "show", "movie", items)
             else watchedOf(o, "show", "tv", items)
         } }
+        if (saved.token != account) return@withLock // unlinked, or another account, while it was read
         seen = Seen(all, startedAt, items)
         runCatching { seenFile?.writeTextAtomic(json.encodeToString(seen)) }
         ServerState.info("[Simkl] watched history ${if (since == null) "read" else "updated"}: ${items.count { it.key.startsWith("movie:") }} movie(s), " +

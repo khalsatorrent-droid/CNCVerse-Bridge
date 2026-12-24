@@ -133,6 +133,9 @@ class Message {
     var arg2: Int = 0
     var obj: Any? = null
 
+    /** Nobody is waiting for it here (there are no real windows to open). */
+    fun sendToTarget() {}
+
     companion object {
         @JvmStatic
         fun obtain(): Message = Message()

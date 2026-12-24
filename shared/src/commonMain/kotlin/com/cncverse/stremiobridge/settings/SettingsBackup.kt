@@ -99,7 +99,8 @@ object SettingsBackup {
     )
 
     /** Files that hold logins: left out of a backup made without logins. */
-    private val SECRET_FILES = setOf("web_prefs.json", "simkl.json", "configure_prefs.json")
+    // (upstream_addons.json: the address of a merged add-on often is its login - a debrid key or a personal config in the link)
+    private val SECRET_FILES = setOf("web_prefs.json", "simkl.json", "configure_prefs.json", "upstream_addons.json")
 
     /** Files an import resets to their defaults when the backup has none (the first set; the later ones are never deleted). */
     private val RESET_FILES = CONFIG_FILES.take(7)
@@ -110,7 +111,16 @@ object SettingsBackup {
     private const val CATALOGS_MARKER = "catalogs_disabled_globally"
 
     /** Setting names that hold logins, tokens or cookies. */
-    private val SECRET_KEY = Regex("token|password|passwd|secret|cookie|licen[sc]e|auth|session|bearer", RegexOption.IGNORE_CASE)
+    private val SECRET_KEY = Regex("token|passw|pwd|secret|cookie|licen[sc]e|auth|session|bearer|api_?key|login|credential|debrid|user_?name|e_?mail|(^|_)pin(_|$)", RegexOption.IGNORE_CASE)
+
+    /**
+     * This device's own address: two bridges with one fixed-link id take the link away from each other, and the tunnel's host name
+     * belongs to the token that is left out.
+     */
+    private val DEVICE_KEYS = setOf("KEY_STABLE_LINK_ID", "KEY_CF_TUNNEL_HOSTNAME")
+
+    internal fun isSecret(key: String, value: String): Boolean =
+        key in DEVICE_KEYS || SECRET_KEY.containsMatchIn(key) || value.trim().trim('"').startsWith("eyJ") // a signed token, whatever it is called
 
     private fun dir(): File? = BridgeRuntime.cacheDir.takeIf { it.isNotBlank() }?.let { File(it) }
 
@@ -131,7 +141,7 @@ object SettingsBackup {
             }
         }
         val settings = runCatching { loadExtensionSettings() }.getOrDefault(emptyMap())
-            .filter { (k, _) -> k !in CACHE_KEYS && (includeSecrets || !SECRET_KEY.containsMatchIn(k)) }
+            .filter { (k, v) -> k !in CACHE_KEYS && (includeSecrets || !isSecret(k, v)) }
         val backup = BackupFile(
             createdAt = System.currentTimeMillis(),
             appVersion = appVersion,
@@ -170,7 +180,8 @@ object SettingsBackup {
             runCatching { File(d, name).writeTextAtomic(content); applied++ }
         }
         // Files the backup does not have go back to their defaults
-        for (name in RESET_FILES) if (name !in backup.files) runCatching { File(d, name).delete() }
+        // (not the ones that were left out on purpose: they stay as they are here)
+        for (name in RESET_FILES) if (name !in backup.files && (backup.includesSecrets || name !in SECRET_FILES)) runCatching { File(d, name).delete() }
         backup.startOnBoot?.let { runCatching { com.cncverse.stremiobridge.state.KeepAlivePlatform.setStartOnBoot(it) } }
 
         val marker = File(d, CATALOGS_MARKER)
@@ -184,6 +195,7 @@ object SettingsBackup {
         }
 
         // The running server re-reads everything it keeps in memory
+        com.cncverse.stremiobridge.server.CatalogTypeName.reload()
         runCatching { StremioServer.reloadConfig(d.absolutePath) }
             .onFailure { ServerState.warn("Backup import: reloading settings failed: ${it.message}") }
         // The website login (with Simkl) and the profiles keep their own copy in memory

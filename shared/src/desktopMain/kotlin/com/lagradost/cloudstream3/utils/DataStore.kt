@@ -32,7 +32,26 @@ object DataStore {
         return getKey(getFolderName(folder, path), null)
     }
     
+    /** Read as JSON, like the real one (it always answered "nothing saved" here). A plain text counts as text. */
     fun <T : Any> Context.getKey(path: String, valueType: Class<T>): T? {
-        return null
+        val saved = CloudStreamApp.getSettings()[path] ?: return null
+        val mapper = com.lagradost.cloudstream3.mapper
+        return runCatching { mapper.readValue(saved, valueType) }.getOrNull()
+            ?: runCatching { mapper.readValue(mapper.writeValueAsString(saved), valueType) }.getOrNull()
     }
+
+    fun Context.getKeys(folder: String): List<String> = CloudStreamApp.getKeys(folder).orEmpty()
+
+    fun Context.removeKeys(folder: String): Int = CloudStreamApp.removeKeys(folder) ?: 0
+
+    fun Context.removeKey(path: String) = CloudStreamApp.removeKey(path)
+
+    fun Context.removeKey(folder: String, path: String) = CloudStreamApp.removeKey(folder, path)
+
+    fun Context.containsKey(path: String): Boolean = CloudStreamApp.getSettings().containsKey(path)
+
+    fun Context.containsKey(folder: String, path: String): Boolean = containsKey(getFolderName(folder, path))
+
+    fun Context.getDefaultSharedPrefs(): android.content.SharedPreferences =
+        getSharedPreferences(getPackageName() + "_preferences", Context.MODE_PRIVATE)
 }

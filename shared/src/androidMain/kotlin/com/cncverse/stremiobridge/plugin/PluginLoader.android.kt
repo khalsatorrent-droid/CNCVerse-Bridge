@@ -354,8 +354,6 @@ actual class PluginLoader(private val context: Context) {
 
         val openSettings = getOpenSettings(pluginInstance)
         
-        ServerState.warn("Plugin methods for ${pluginInstance.javaClass.name}: ${pluginInstance.javaClass.methods.map { it.name }}")
-
         if (openSettings == null) {
             ServerState.warn("Settings unavailable for $internalName")
             return
@@ -363,6 +361,7 @@ actual class PluginLoader(private val context: Context) {
 
         val settingsContext = activityContext as? Context ?: PluginUIContext.currentActivity ?: context
         PopupGuard.userOpenedPluginUi()
+        com.lagradost.cloudstream3.plugins.PluginManager.settingsOpened()
         Handler(Looper.getMainLooper()).post {
             runCatching { openSettings(settingsContext) }
                 .onSuccess { ServerState.info("Opened settings for $internalName") }

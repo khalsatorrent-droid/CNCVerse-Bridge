@@ -637,6 +637,7 @@ actual class PluginLoader {
             ServerState.info("'$internalName' declares no settings UI — schema fallback only")
             return
         }
+        com.lagradost.cloudstream3.plugins.PluginManager.settingsOpened()
         com.cncverse.stremiobridge.shadowui.ShadowUi.beginSession(internalName)
         val context = activityContext as? android.content.Context ?: android.content.DesktopContext
         try {

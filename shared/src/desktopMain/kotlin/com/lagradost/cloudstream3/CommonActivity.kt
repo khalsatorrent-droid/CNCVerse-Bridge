@@ -19,6 +19,8 @@ object CommonActivity {
 
     val displayMetrics: DisplayMetrics = DisplayMetrics()
 
+    fun showToast(act: Activity?, message: String?, duration: Int? = null) = showToast(message, duration)
+
     fun showToast(message: String?, duration: Int? = null) {
         com.cncverse.stremiobridge.state.ServerState.info("[Toast] $message")
     }

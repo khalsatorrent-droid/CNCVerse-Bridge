@@ -9,6 +9,13 @@ class Bundle {
 
     fun putString(key: String, value: String?) { map[key] = value }
     fun getString(key: String): String? = map[key] as? String
+    fun getString(key: String, defaultValue: String?): String? = map[key] as? String ?: defaultValue
+    fun putDouble(key: String, value: Double) { map[key] = value }
+    fun getDouble(key: String): Double = map[key] as? Double ?: 0.0
+    fun getDouble(key: String, defaultValue: Double): Double = map[key] as? Double ?: defaultValue
+    fun putFloat(key: String, value: Float) { map[key] = value }
+    fun getFloat(key: String): Float = map[key] as? Float ?: 0f
+    fun getFloat(key: String, defaultValue: Float): Float = map[key] as? Float ?: defaultValue
     fun putInt(key: String, value: Int) { map[key] = value }
     fun getInt(key: String): Int = map[key] as? Int ?: 0
     fun getInt(key: String, defValue: Int): Int = map[key] as? Int ?: defValue
