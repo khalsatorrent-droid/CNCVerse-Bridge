@@ -25,6 +25,21 @@ internal object FileFacts {
         }
     }.getOrNull()?.takeIf { it.seconds == null || it.seconds.isFinite() && it.seconds > 0 }
 
+    /** Where the index of a film is that players look at before they begin (MKV: the Cues, MP4: a header behind the video), or null. */
+    fun indexAt(b: ByteArray, total: Long): Long? = runCatching {
+        if (u32(b, 0) == 0x1A45DFA3L) MkvProbe.cuesAt(b)
+        else if (ascii(b, 4, "ftyp")) {
+            var at = 0L
+            while (at + 16 <= b.size) {
+                val short = u32(b, at.toInt())
+                val size = if (short == 1L) u64(b, at.toInt() + 8) else short
+                if (size < 8 || ascii(b, at.toInt() + 4, "moov")) return@runCatching null
+                at += size
+            }
+            at
+        } else null
+    }.getOrNull()?.takeIf { it in 1 until total }
+
     private const val TS: Byte = 0x47
 
     private fun u8(b: ByteArray, i: Int) = b[i].toInt() and 0xFF

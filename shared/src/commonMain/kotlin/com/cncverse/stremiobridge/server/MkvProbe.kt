@@ -244,6 +244,22 @@ object MkvProbe {
         return tracksOffset?.let { Parsed.SeekTo(it, duration) }
     }
 
+    private const val CUES = 0x1C53BB6BL
+
+    /** Where an MKV / WebM says its index (the Cues) is, from its first bytes; null when they do not tell. */
+    internal fun cuesAt(b: ByteArray): Long? {
+        val header = element(b, 0)?.takeIf { it.id == EBML } ?: return null
+        val segment = element(b, header.end.toInt())?.takeIf { it.id == SEGMENT } ?: return null
+        for (e in children(b, segment.data, if (segment.unknownSize) Long.MAX_VALUE else segment.end)) {
+            if (e.id == CLUSTER) break
+            if (e.id == SEEK_HEAD) for (seek in children(b, e.data, e.end).filter { it.id == SEEK }) {
+                val parts = children(b, seek.data, seek.end).toList()
+                if (parts.firstOrNull { it.id == SEEK_ID }?.let { uint(b, it) } == CUES) return parts.firstOrNull { it.id == SEEK_POSITION }?.let { segment.data + uint(b, it) }
+            }
+        }
+        return null
+    }
+
     /** An MKV's / WebM's running time in seconds, from its first bytes [b] (or from where they say it is, through [more]). */
     internal fun secondsOf(b: ByteArray, more: (Long, Int) -> ByteArray?): Double? {
         val header = element(b, 0)?.takeIf { it.id == EBML } ?: return null
