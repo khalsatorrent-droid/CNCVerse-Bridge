@@ -2320,6 +2320,9 @@ object StremioServer {
     /**
      * Pre-warms every plugin's home page by refreshing manifests and home pages in the background.
      */
+    /** Whether a catalog was opened in the last day (many use the bridge for links only and never open one). */
+    fun catalogsUsed(): Boolean = System.currentTimeMillis() - lastCatalogUse <= HOME_REFRESH_INTERVAL_MS
+
     suspend fun preWarmHomepages() {
         refreshManifestAndHomepages()
     }

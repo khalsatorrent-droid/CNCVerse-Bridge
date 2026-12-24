@@ -211,7 +211,8 @@ object RepoManager {
     }
 
     private suspend fun fetchPluginsForRepo(repoEntry: RepoEntry, meta: com.cncverse.stremiobridge.model.CncRepository) {
-        val lists = meta.pluginLists.map { listUrl -> PluginRepository.fetchPluginsFromUrl(listUrl) }
+        // side by side: a repository made of many lists did not get through them in the time it has
+        val lists = coroutineScope { meta.pluginLists.map { listUrl -> async(Dispatchers.IO) { PluginRepository.fetchPluginsFromUrl(listUrl) } }.awaitAll() }
         // removed while its lists were being read: its extensions came back to the list without their repository
         if (RepoState.repos.value.none { it.url == repoEntry.url }) return
         val fresh = lists.filterNotNull().flatten().map { AvailablePlugin(plugin = it, repoEntry = repoEntry) }
