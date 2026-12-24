@@ -346,4 +346,10 @@ private fun MusicTrustSettings() {
     }
     secondChips("Search for songs (default 6 s)", searchS) { searchS = it; MusicPrefs.searchSeconds = it }
     secondChips("Finding the best link to play (default 8 s)", linkS) { linkS = it; MusicPrefs.linkSeconds = it }
+    var ready by remember { mutableStateOf(MusicPrefs.readyAhead) }
+    SwitchRow(
+        "Get songs ready before you tap them",
+        "Looks up the link of the song you searched for, and of the next song while an album plays. A Telegram bot is only asked for the next song of an album, 25 seconds into the current one",
+        ready,
+    ) { ready = it; MusicPrefs.readyAhead = it }
 }

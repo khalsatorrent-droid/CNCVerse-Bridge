@@ -16,11 +16,15 @@ import java.util.WeakHashMap
 /**
  * Closes the popups extensions open on their own (donation / Telegram / "premium plugins" ads shown when they load).
  * Every few hundred ms the app's windows are checked: a dialog that is not this app's own (Compose dialogs, the
- * Cloudflare check) and was not opened from an extension's settings button is dismissed. Setting: Settings > Streams >
- * "Block extension popups" (on by default).
+ * Cloudflare check) and was not opened from an extension's settings button is dismissed. A page an extension needs to get past
+ * its site's own check stays (see [PopupKind]). Setting: Settings > Streams > "Block extension popups" (on by default).
  */
 object PopupGuard {
     private const val SCAN_MS = 400L
+    /** While extensions are being loaded, and a while after: that is when the adverts come, and they should hardly be seen. */
+    private const val QUICK_SCAN_MS = 80L
+    private const val QUICK_FOR_MS = 20_000L
+    @Volatile private var quickUntil = 0L
     private val allowed: MutableSet<Dialog> = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
     @Volatile private var userUiAt = 0L
     private var activity: WeakReference<Activity>? = null
@@ -37,6 +41,7 @@ object PopupGuard {
         activity = WeakReference(act)
         if (running) return
         running = true
+        quickUntil = System.currentTimeMillis() + QUICK_FOR_MS
         handler.post(tick)
     }
 
@@ -74,7 +79,9 @@ object PopupGuard {
         override fun run() {
             if (!running) return
             runCatching { scan() }
-            handler.postDelayed(this, SCAN_MS)
+            val now = System.currentTimeMillis()
+            if (!GlobalPluginManager.isPluginsLoaded.value) quickUntil = now + QUICK_FOR_MS
+            handler.postDelayed(this, if (now < quickUntil) QUICK_SCAN_MS else SCAN_MS)
         }
     }
 
@@ -94,10 +101,34 @@ object PopupGuard {
             dialogs.forEach { allowed.add(it) }; return
         }
         for (d in dialogs) {
+            // its views may still be on their way when the window opens: a second look before it is closed
+            if (isNeeded(d)) { allowed.add(d); continue }
+            if (seenOnce.add(d)) { quickUntil = maxOf(quickUntil, now + 1_000L); continue }
             runCatching { d.dismiss() }
                 .onSuccess { ServerState.info("Closed a popup an extension opened (${d.javaClass.name})") }
         }
     }
+
+    private val seenOnce: MutableSet<Dialog> = Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+
+    private fun isNeeded(d: Dialog): Boolean = runCatching {
+        val views = ArrayList<String>()
+        fun walk(v: View?, depth: Int) {
+            if (v == null || depth > 30 || views.size > 400) return
+            // a class and the ones it is made from: an extension's own WebView has a name of its own
+            var c: Class<*>? = v.javaClass
+            while (c != null && c != View::class.java) { views.add(c.name); c = c.superclass }
+            if (v is android.view.ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+        }
+        walk(d.window?.decorView, 0)
+        val names = ArrayList<String>()
+        names.add(d.javaClass.name)
+        // a dialog shown by a fragment is a plain Dialog: the fragment's name tells what it is
+        (activity?.get() as? androidx.fragment.app.FragmentActivity)?.supportFragmentManager?.fragments?.forEach { f ->
+            if (f is androidx.fragment.app.DialogFragment && f.dialog === d) names.add(f.javaClass.name)
+        }
+        PopupKind.isNeeded(names, views)
+    }.getOrDefault(false)
 
     private fun foreignDialogs(act: Activity): List<Dialog> {
         val own = act.window?.decorView

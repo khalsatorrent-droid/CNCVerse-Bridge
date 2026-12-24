@@ -24,14 +24,19 @@ import java.util.concurrent.TimeUnit
  */
 object QualityProbe {
     /** [videoOnly]: its CODECS name no sound codec (the sound comes from somewhere else in the master). */
-    class Variant(val url: String, val height: Int, val bandwidth: Long, val videoOnly: Boolean = false)
+    class Variant(val url: String, val height: Int, val bandwidth: Long, val videoOnly: Boolean = false, val ease: Int = 2)
 
-    /** What a master playlist lists; [externalAudio] = the sound lives in separate playlists (the master must stay). */
-    class Probe(val variants: List<Variant>, val externalAudio: Boolean, val languages: List<String> = emptyList())
+    /**
+     * What a master playlist lists; [externalAudio] = the sound lives in separate playlists (the master must stay), [subtitles] = it
+     * brings its own subtitle playlists, [guessed] = it names no resolutions: the heights are worked out from the bitrate.
+     */
+    class Probe(val variants: List<Variant>, val externalAudio: Boolean, val languages: List<String> = emptyList(), val subtitles: Boolean = false, val guessed: Boolean = false)
 
     private class Cached(val at: Long, val probe: Probe, val ttl: Long = TTL_MS)
 
     private const val TTL_MS = 30 * 60_000L
+    private val NAMED_RES = Regex("(?<![A-Za-z0-9])(?:\\d{3,4}p|4k|uhd|fhd)(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
+    private const val KNOWN_BUDGET_MS = 1_000L
     private val cache = ConcurrentHashMap<String, Cached>()
     // Playlist reads are tiny: with 8 at a time 40+ HLS links needed several waves and the request waited for the last one
     private val limit = Semaphore(16)
@@ -56,15 +61,34 @@ object QualityProbe {
      * The common height tier of a picture of [width] x [height]. Wide films are letterboxed
      * (1920x800 is "1080p"), so the width counts as much as the height.
      */
-    fun tierOf(width: Int, height: Int): Int = when {
-        width >= 3000 || height >= 1800 -> 2160
-        width >= 2300 || height >= 1300 -> 1440
-        width >= 1700 || height >= 960 -> 1080
-        width >= 1100 || height >= 640 -> 720
-        width >= 900 || height >= 520 -> 576
-        width >= 700 || height >= 400 -> 480
-        width >= 500 || height >= 300 -> 360
-        else -> 240
+    fun tierOf(width: Int, height: Int): Int {
+        // a film held upright (short dramas: 1080x1920) is as sharp as the same one lying down, not "4K"
+        val w = maxOf(width, height)
+        val h = if (width > 0) minOf(width, height) else height
+        return when {
+            w >= 3000 || h >= 1800 -> 2160
+            w >= 2300 || h >= 1300 -> 1440
+            w >= 1700 || h >= 960 -> 1080
+            w >= 1100 || h >= 640 -> 720
+            w >= 900 || h >= 520 -> 576
+            w >= 700 || h >= 400 -> 480
+            w >= 500 || h >= 300 -> 360
+            else -> 240
+        }
+    }
+
+    /**
+     * How sure it is that a device can show this picture format: of two renditions of the same size the surer one is played.
+     * Dolby Vision alone comes out green and purple where it is not supported, AV1 and VP9 need a newer chip.
+     */
+    internal fun easeOf(codecs: String?): Int {
+        val c = codecs?.lowercase() ?: return 2
+        return when {
+            listOf("avc", "hvc1", "hev1").any { it in c } -> 2
+            listOf("dvh", "dva", "dav1").any { it in c } -> 0
+            listOf("av01", "vp09", "vp9").any { it in c } -> 1
+            else -> 2
+        }
     }
 
     /** Rough tier from the bitrate, for playlists that give no RESOLUTION at all. */
@@ -86,6 +110,7 @@ object QualityProbe {
         if (!MediaServer.isM3u(text)) return emptyList()
         val lines = text.lines().map { it.trim() }
         val raw = ArrayList<Triple<String, Int, Long>>() // url, height tier (0 = unknown), bandwidth
+        val ease = HashMap<String, Int>()
         val videoOnly = HashSet<String>()
         var i = 0
         while (i < lines.size) {
@@ -103,6 +128,7 @@ object QualityProbe {
                     val abs = MediaServer.resolve(baseUrl, lines[j])
                     raw += Triple(abs, tier, bw)
                     val codecs = attrs["CODECS"]?.lowercase()
+                    ease[abs] = easeOf(codecs)
                     if (codecs != null && AUDIO_CODECS.none { it in codecs }) videoOnly += abs
                 }
                 i = j
@@ -112,7 +138,7 @@ object QualityProbe {
         if (raw.isEmpty()) return emptyList()
         val noRes = raw.all { it.second == 0 }
         // a rendition whose address could not be made absolute is useless (and must never become a link's address)
-        return raw.filter { it.first.startsWith("http", true) }.map { (u, t, bw) -> Variant(u, if (noRes) tierFromBandwidth(bw) else t, bw, u in videoOnly) }
+        return raw.filter { it.first.startsWith("http", true) }.map { (u, t, bw) -> Variant(u, if (noRes) tierFromBandwidth(bw) else t, bw, u in videoOnly, ease[u] ?: 2) }
     }
 
     private fun isHlsCandidate(s: StremioStream): Boolean {
@@ -156,9 +182,15 @@ object QualityProbe {
     }
     private val TYPE_AUDIO = Regex("(?<![A-Z-])TYPE=\"?AUDIO\"?(,|$)", RegexOption.IGNORE_CASE)
 
-    /** The highest rendition: tallest picture, then highest bitrate. */
+    /** The master brings its own subtitles (#EXT-X-MEDIA TYPE=SUBTITLES with a URI): a bare rendition would lose them. */
+    internal fun hasSubtitleGroup(text: String): Boolean = text.lineSequence().map { it.trim() }.any { l ->
+        l.startsWith("#EXT-X-MEDIA:", true) && TYPE_SUBS.containsMatchIn(l) && l.contains("URI=", true)
+    }
+    private val TYPE_SUBS = Regex("(?<![A-Z-])TYPE=\"?SUBTITLES\"?(,|$)", RegexOption.IGNORE_CASE)
+
+    /** The highest rendition: tallest picture, then the one more devices can show, then highest bitrate. */
     fun topVariant(variants: List<Variant>): Variant? =
-        variants.filter { it.url.isNotBlank() }.maxWithOrNull(compareBy<Variant>({ it.height }, { it.bandwidth }))
+        variants.filter { it.url.isNotBlank() }.maxWithOrNull(compareBy<Variant>({ it.height }, { it.ease }, { it.bandwidth }))
 
     private fun fetchVariants(s: StremioStream): Probe {
         val url = s.url ?: return Probe(emptyList(), false)
@@ -178,7 +210,7 @@ object QualityProbe {
                     val text = readLimited(r.body?.byteStream(), 512 * 1024)
                     // kept for the player's first request of this playlist (see MediaServer.rememberPlaylist)
                     if (MediaServer.isM3u(text)) MediaServer.rememberPlaylist(url, r.request.url.toString(), text)
-                    Probe(parseMaster(text, r.request.url.toString()), hasAudioGroup(text), audioLanguagesOf(text))
+                    Probe(parseMaster(text, r.request.url.toString()), hasAudioGroup(text), audioLanguagesOf(text), hasSubtitleGroup(text), guessed = !text.contains("RESOLUTION=", true))
                 }
             }
         } catch (e: Exception) {
@@ -190,22 +222,32 @@ object QualityProbe {
         return probe
     }
 
+    private fun readNow(s: StremioStream): kotlinx.coroutines.Deferred<Unit> = inFlight.computeIfAbsent(s.url!!) { u ->
+        scope.async { try { limit.withPermit { fetchVariants(s) }; Unit } finally { inFlight.remove(u) } }
+    }
+
+    private fun known(url: String): Probe? = cache[url]?.takeIf { System.currentTimeMillis() - it.at < it.ttl }?.probe
+
+    /** Starts reading the playlists of links that have just been found, so they are read by the time the list goes out. */
+    fun early(streams: List<StremioStream>) {
+        for (s in streams) if (isHlsCandidate(s) && known(s.url!!) == null) readNow(s)
+    }
+
     /**
-     * Fills in the resolution of HLS streams that have none. Anything not answered within [budgetMs]
-     * stays as it was (and the playlist read is kept for the next request).
+     * Fills in the resolution of HLS streams that have none, and puts the ones right whose name promises another one than their
+     * playlist holds. Anything not answered within [budgetMs] stays as it was (and the playlist read is kept for the next request).
      */
     suspend fun enrich(streams: List<StremioStream>, split: Boolean, budgetMs: Long = 3_500L, bestOnly: Boolean = true): List<StremioStream> {
-        val todo = streams.filter { isHlsCandidate(it) && StreamVariables.resolutionOf(it) == null }
+        val todo = streams.filter { isHlsCandidate(it) }
         if (todo.isEmpty()) return streams
         val found = ConcurrentHashMap<StremioStream, Probe>()
-        val jobs = todo.map { s ->
-            inFlight.computeIfAbsent(s.url!!) { u ->
-                scope.async { try { limit.withPermit { fetchVariants(s) }; Unit } finally { inFlight.remove(u) } }
-            }
+        val jobs = todo.filter { known(it.url!!) == null }.map { readNow(it) to (StreamVariables.resolutionOf(it) == null) }
+        withTimeoutOrNull(budgetMs) {
+            jobs.filter { it.second }.map { it.first }.awaitAll()
+            // the ones that do say a resolution are not worth waiting as long for
+            withTimeoutOrNull(KNOWN_BUDGET_MS) { jobs.map { it.first }.awaitAll() }
         }
-        withTimeoutOrNull(budgetMs) { jobs.awaitAll() }
-        val now = System.currentTimeMillis()
-        for (s in todo) cache[s.url!!]?.takeIf { now - it.at < it.ttl }?.let { found[s] = it.probe }
+        for (s in todo) known(s.url!!)?.let { found[s] = it }
         // Playlists that were still loading when the budget ran out are used from the cache next time
         if (found.isEmpty()) return streams
         val out = ArrayList<StremioStream>(streams.size + 4)
@@ -214,20 +256,29 @@ object QualityProbe {
             val probe = found[s]?.takeIf { it.variants.isNotEmpty() }
             if (probe == null) { out += s; continue }
             val variants = probe.variants
+            // no resolutions in the playlist: what the link says about itself is worth more than a guess from the bitrate
+            val said = if (probe.guessed) StreamVariables.resolutionOf(s)?.removeSuffix("p")?.toIntOrNull() else null
             val best = variants.maxOf { it.height }
             if (best <= 0) { out += s; continue }
             val info = (s.info ?: com.cncverse.stremiobridge.model.StreamInfo())
                 .let { i -> if (probe.languages.isNotEmpty() && i.audioLanguages == null) i.copy(audioLanguages = probe.languages) else i }
-            if (!split || variants.size < 2) {
-                // Play the highest rendition every time (when the sound is inside it), and label it with that resolution
-                val top = if (bestOnly && !probe.externalAudio) topVariant(variants)?.takeIf { !it.videoOnly } else null
-                out += if (top != null && top.url != s.url) {
-                    s.copy(url = top.url, info = info.copy(quality = best, linkType = s.info?.linkType ?: "M3U8", bandwidth = top.bandwidth.takeIf { it > 0 }))
-                } else s.copy(info = info.copy(quality = best))
+            val heights = variants.map { it.height }.distinct()
+            if (!split || heights.size < 2) {
+                // Play the highest rendition every time, and label it with that resolution. When the sound or the subtitles are
+                // playlists of their own the master has to stay: it is handed out with that one resolution only
+                val top = if (bestOnly) topVariant(variants) else null
+                val quality = said ?: best
+                out += when {
+                    top == null || top.url == s.url -> s.copy(info = info.copy(quality = quality))
+                    probe.externalAudio || probe.subtitles || top.videoOnly ->
+                        if (heights.size < 2) s.copy(info = info.copy(quality = quality))
+                        else s.copy(url = MediaServer.withPin(s.url!!, best), info = info.copy(quality = quality, linkType = "M3U8", bandwidth = top.bandwidth.takeIf { it > 0 }))
+                    else -> s.copy(url = top.url, info = info.copy(quality = quality, linkType = s.info?.linkType ?: "M3U8", bandwidth = top.bandwidth.takeIf { it > 0 }))
+                }
                 continue
             }
             // One entry per rendition (best bandwidth for each height), best first, and the adaptive original last
-            val perHeight = variants.filter { it.height > 0 }.groupBy { it.height }.map { (_, v) -> v.maxByOrNull { it.bandwidth }!! }
+            val perHeight = variants.filter { it.height > 0 }.groupBy { it.height }.map { (_, v) -> topVariant(v)!! }
                 .sortedByDescending { it.height }
             for (v in perHeight) {
                 if (!seen.add(v.url)) continue
@@ -243,7 +294,8 @@ object QualityProbe {
             }
             out += s.copy(
                 title = "(adaptive) " + s.title.orEmpty(),
-                info = info.copy(quality = null, linkName = ((info.linkName ?: s.title.orEmpty()) + " Auto").trim()),
+                // (a resolution in its name would be taken for the one it plays)
+                info = info.copy(quality = null, linkName = ((info.linkName ?: s.title.orEmpty()).replace(NAMED_RES, " ").replace(Regex("\\s+"), " ").trim() + " Auto").trim()),
             )
         }
         return out

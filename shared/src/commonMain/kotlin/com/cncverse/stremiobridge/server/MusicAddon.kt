@@ -11,6 +11,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -38,7 +39,11 @@ object MusicAddon {
     private const val ADDON_ID = "com.cncverse.stremiobridge.music"
     private const val SEARCH_LIMIT_MS = 8_000L
     private const val LOAD_LIMIT_MS = 15_000L
-    private const val LINKS_LIMIT_MS = 20_000L
+    /**
+     * How long an extension may look for a song's links. It goes on after the answer too: a Telegram bot takes ten seconds or more
+     * to send a new song, and stopping it at 20 s meant the song never played, however often it was tapped.
+     */
+    private const val LINKS_LIMIT_MS = 100_000L
     /** Looking in the other music extensions for a better link of the same track: all at once, this long at most. */
     private val BEST_LINK_LIMIT_MS: Long get() = MusicPrefs.linkSeconds * 1_000L
     /** Separates the parts of a "t:" id ([trackData]). */
@@ -53,7 +58,7 @@ object MusicAddon {
      * threads the main add-on, the manifest and the tunnel check need (the shared plugin pool has 32).
      */
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val musicDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO.limitedParallelism(6)
+    private val musicDispatcher: kotlinx.coroutines.CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO.limitedParallelism(16)
 
     private val musicScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + musicDispatcher)
 
@@ -61,8 +66,8 @@ object MusicAddon {
      * [block] on the music threads, not as a child of the asking request: a network read cannot be interrupted, and a time limit
      * waits for its own children all the same. A song whose link was found at once still waited for the slowest of the others.
      */
-    private suspend fun <T> detached(block: suspend () -> T): T {
-        val d = musicScope.async { block() }
+    private suspend fun <T> detached(context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext, block: suspend () -> T): T {
+        val d = musicScope.async(context) { block() }
         try { return d.await() } finally { if (!d.isCompleted) d.cancel() }
     }
 
@@ -369,6 +374,7 @@ object MusicAddon {
         // and plays nothing when none of them is the song (no "music stream" line follows then)
         ServerState.info("[Music] \"$q\": ${trackList.size} tracks (" + found.joinToString(", ") { (a, r) -> "${a.name} ${r.count { kindOf(it) == Kind.TRACK }}" } +
             "), ${tracks.size} after merging, ${System.currentTimeMillis() - searchStart} ms; first: " + kept.take(5).joinToString(" | ") { "${it.title} - ${it.artist} [${it.api.name}]" }.ifEmpty { "none" })
+        kept.firstOrNull()?.takeIf { it.score >= 1.5 }?.let { readyAfterSearch(q, it.api, it.r.url) } ?: lastSearch.set(q)
         call.reply(buildJsonObject {
             put("tracks", JsonArray(tracks)); put("albums", JsonArray(albums)); put("artists", JsonArray(artists))
         })
@@ -407,13 +413,21 @@ object MusicAddon {
         }
         val start = System.currentTimeMillis()
         var exactAt = 0L
+        val bell = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        jobs.forEach { it.second.invokeOnCompletion { bell.trySend(Unit) } }
         while (true) {
             val now = System.currentTimeMillis()
-            if (jobs.all { it.second.isCompleted }) break
+            val open = jobs.filter { !it.second.isCompleted }
+            if (open.isEmpty()) break
             if (now - start >= ANSWER_LIMIT_MS) break
             if (exactAt == 0L && jobs.any { (_, d) -> d.isCompleted && runCatching { exact(d.getCompleted()) }.getOrDefault(false) }) exactAt = now
-            if (exactAt != 0L && now - exactAt >= AFTER_EXACT_MS) break
-            kotlinx.coroutines.delay(100)
+            var until = start + ANSWER_LIMIT_MS
+            if (exactAt != 0L) {
+                // the song is here: the others get a moment longer, unless they are known to take longer than that anyway
+                until = minOf(until, exactAt + AFTER_EXACT_MS)
+                if (now >= until || open.all { (a, _) -> (usualSearchMs[a.internalName] ?: 0L) > until - start + 500 }) break
+            }
+            withTimeoutOrNull(until - now) { bell.receive() }
         }
         val late = jobs.filter { !it.second.isCompleted }.map { it.first.name }
         if (late.isNotEmpty()) ServerState.info("[Music] \"$q\": answered without ${late.joinToString()} (still searching, kept for playing)")
@@ -422,6 +436,9 @@ object MusicAddon {
             api to rs
         }
     }
+
+    /** How long each extension's searches take, on average (the newest counts most). */
+    private val usualSearchMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     /** One extension's results for a query: kept for a minute and a half, and a second ask for the same query waits for the first. */
     @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
@@ -433,7 +450,10 @@ object MusicAddon {
         val job = inFlight.computeIfAbsent(key) {
             kotlinx.coroutines.GlobalScope.async(musicDispatcher) {
                 try {
+                    val t0 = System.currentTimeMillis()
                     val res = withTimeoutOrNull(SEARCH_LIMIT_MS) { attempt { api.search(q) } }.orEmpty()
+                    val took = System.currentTimeMillis() - t0
+                    usualSearchMs[api.internalName] = usualSearchMs[api.internalName]?.let { (it * 2 + took) / 3 } ?: took
                     if (res.isNotEmpty()) searchCache[key] = Cached(System.currentTimeMillis(), res)
                     res
                 } finally { inFlight.remove(key) }
@@ -444,8 +464,19 @@ object MusicAddon {
 
     // ── Album / artist ──────────────────────────────────────────────────────
 
-    private suspend fun loadInfo(api: MainApiWrapper, url: String): MediaInfo? =
-        withTimeoutOrNull(LOAD_LIMIT_MS) { detached { attempt { api.load(url) } } }
+    private class Page(val at: Long, val info: MediaInfo)
+    private val pages = java.util.concurrent.ConcurrentHashMap<String, Page>()
+    private const val PAGE_MS = 10 * 60_000L
+
+    private suspend fun loadInfo(api: MainApiWrapper, url: String): MediaInfo? {
+        val key = api.internalName + "|" + url
+        val now = System.currentTimeMillis()
+        pages[key]?.let { if (now - it.at < PAGE_MS) return it.info }
+        val info = withTimeoutOrNull(LOAD_LIMIT_MS) { detached { attempt { api.load(url) } } } ?: return null
+        if (pages.size >= 60) pages.entries.sortedBy { it.value.at }.take(20).forEach { pages.remove(it.key) }
+        pages[key] = Page(now, info)
+        return info
+    }
 
     private fun trackObjects(api: MainApiWrapper, info: MediaInfo, artist: String): List<JsonObject> {
         val eps = info.episodes.orEmpty()
@@ -455,6 +486,7 @@ object MusicAddon {
                 info.posterUrl?.takeIf { it.isNotBlank() }?.let { put("artworkURL", it) }
             })
         }
+        eps.zipWithNext { a, b -> if (a.dataUrl != b.dataUrl) follows(api, a.dataUrl, b.dataUrl) }
         return eps.mapIndexed { i, e ->
             buildJsonObject {
                 put("id", id(api, 'd', e.dataUrl))
@@ -541,15 +573,92 @@ object MusicAddon {
         }
     }
 
-    /** Every link an extension gives for one track (its page is loaded first for a "t:" id). */
-    private suspend fun linksOf(api: MainApiWrapper, kind: Char, url: String): List<StremioStream> {
-        val data = if (kind == 't') {
-            val info = loadInfo(api, url)
-            info?.episodes?.firstOrNull()?.dataUrl ?: info?.dataUrl?.takeIf { it.isNotBlank() } ?: url
-        } else url
-        return withTimeoutOrNull(LINKS_LIMIT_MS) {
-            detached { attempt { api.loadLinks(data) } ?: emptyList() }
-        }.orEmpty()
+    /** One extension's links for one track: being collected, or ready. Several requests for the same track share it. */
+    private class LinkJob {
+        val at = System.currentTimeMillis()
+        val links = java.util.concurrent.CopyOnWriteArrayList<StremioStream>()
+        @Volatile var doneAt = 0L
+        /** Stopped before the extension was through: not what it has for this track. */
+        @Volatile var cut = false
+        @Volatile var job: kotlinx.coroutines.Job? = null
+        /** Requests waiting for it; the ones that only get a song ready do not count. */
+        val waiting = java.util.concurrent.atomic.AtomicInteger()
+        val bells = java.util.concurrent.CopyOnWriteArraySet<kotlinx.coroutines.channels.Channel<Unit>>()
+        fun ring() = bells.forEach { it.trySend(Unit) }
+    }
+    private val linkJobs = java.util.concurrent.ConcurrentHashMap<String, LinkJob>()
+    /** Links are given out again for this long (a song played twice, the next song got ready early); they are asked before that. */
+    private const val LINKS_KEPT_MS = 12 * 60_000L
+
+    /**
+     * Every link an extension gives for one track (its page is loaded first for a "t:" id), collected on the music threads and not
+     * for one request: when the app gives up on a slow song, the search goes on, and the next tap finds the link ready.
+     */
+    private fun linksOf(api: MainApiWrapper, kind: Char, url: String): LinkJob {
+        val key = api.internalName + "|" + kind + "|" + url
+        synchronized(linkJobs) {
+            val now = System.currentTimeMillis()
+            linkJobs[key]?.let { j -> if (j.doneAt == 0L || now - j.doneAt < (if (j.links.isEmpty() || j.cut) 2_000L else LINKS_KEPT_MS)) return j }
+            if (linkJobs.size > 100) linkJobs.entries.removeIf { it.value.doneAt != 0L && now - it.value.doneAt > 60_000L }
+            val made = LinkJob()
+            linkJobs[key] = made
+            made.job = musicScope.launch {
+                try {
+                    withTimeoutOrNull(LINKS_LIMIT_MS) {
+                        val data = if (kind == 't') {
+                            val info = loadInfo(api, url)
+                            info?.episodes?.firstOrNull()?.dataUrl ?: info?.dataUrl?.takeIf { it.isNotBlank() } ?: url
+                        } else url
+                        // each link counts from the moment the extension hands it over, not only when it is through with all of them
+                        val sink = LinkSink { l -> if (made.links.none { it.url == l.url }) { made.links.add(l); if (playable(l)) checkLater(l); made.ring() } }
+                        detached(sink) { attempt { api.loadLinks(data) } }.orEmpty()
+                            .forEach { l -> if (made.links.none { it.url == l.url }) { made.links.add(l); if (playable(l)) checkLater(l) } }
+                    }
+                } finally {
+                    made.doneAt = System.currentTimeMillis()
+                    made.ring()
+                }
+            }
+            return made
+        }
+    }
+
+    /** Music extensions whose songs come from a bot with a daily limit: never asked for a song nobody has tapped yet. */
+    private fun limited(api: MainApiWrapper): Boolean = api.internalName.contains("tgmusic", true) || api.name.contains("telegram", true)
+
+    // ── Getting songs ready ─────────────────────────────────────────────────
+
+    private val lastSearch = java.util.concurrent.atomic.AtomicReference("")
+    private val lastPlayed = java.util.concurrent.atomic.AtomicReference("")
+    /** Album and artist lists: which track comes after which. */
+    private val nextOf = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, String>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?) = size > 2_000
+    })
+    private fun follows(api: MainApiWrapper, url: String, next: String) { nextOf[api.internalName + "|" + url] = next }
+
+    /** The song that was searched for by name is nearly always the one that is played: its link is looked up while the list is read. */
+    private fun readyAfterSearch(q: String, api: MainApiWrapper, url: String) {
+        lastSearch.set(q)
+        if (!MusicPrefs.readyAhead || limited(api)) return
+        musicScope.launch {
+            kotlinx.coroutines.delay(300) // still typing: the next search is on its way
+            if (lastSearch.get() == q) linksOf(api, 't', url)
+        }
+    }
+
+    /**
+     * An album is playing: the next track's link is looked up before this one is over. A bot that has to send the file first gets
+     * its message only once this track has really been listened to for a while.
+     */
+    private fun readyNext(api: MainApiWrapper, url: String) {
+        val key = api.internalName + "|" + url
+        lastPlayed.set(key)
+        if (!MusicPrefs.readyAhead) return
+        val next = nextOf[key] ?: return
+        musicScope.launch {
+            kotlinx.coroutines.delay(if (limited(api)) 25_000L else 3_000L)
+            if (lastPlayed.get() == key) linksOf(api, 'd', next)
+        }
     }
 
     /** The same track in another music extension: its results for the original search (usually still cached), else for "title artist". */
@@ -586,33 +695,50 @@ object MusicAddon {
     private suspend fun collectLinks(
         api: MainApiWrapper, kind: Char, url: String, others: List<MainApiWrapper>, title: String, artist: String, query: String,
     ): List<Pair<MainApiWrapper, List<StremioStream>>> = coroutineScope {
-        val jobs = listOf(api to async { linksOf(api, kind, url) }) + others.map { o ->
-            o to async {
-                withTimeoutOrNull(BEST_LINK_LIMIT_MS) { findIn(o, title, artist, query)?.let { r -> linksOf(o, 't', r.url) } }.orEmpty()
-            }
+        val bell = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        val found = java.util.concurrent.ConcurrentHashMap<MainApiWrapper, LinkJob>()
+        fun follow(a: MainApiWrapper, j: LinkJob) { j.waiting.incrementAndGet(); j.bells.add(bell); found[a] = j; bell.trySend(Unit) }
+        follow(api, linksOf(api, kind, url))
+        // the others first have to find the track; the ones that do not have it are out of the race
+        val looking = others.map { o ->
+            o to launch {
+                withTimeoutOrNull(BEST_LINK_LIMIT_MS) { findIn(o, title, artist, query) }?.let { r -> follow(o, linksOf(o, 't', r.url)) }
+            }.also { l -> l.invokeOnCompletion { bell.trySend(Unit) } }
         }
-        fun done() = jobs.filter { it.second.isCompleted }.map { (a, d) -> a to runCatching { d.getCompleted() }.getOrDefault(emptyList()) }
+        fun open(a: MainApiWrapper) = found[a]?.let { it.doneAt == 0L } ?: (looking.firstOrNull { it.first == a }?.second?.isActive == true)
+        fun links() = found.flatMap { (a, j) -> j.links.map { a to it } }
+        val everyone = listOf(api) + others
         val start = System.currentTimeMillis()
         var trustedAt = 0L
-        while (true) {
-            if (jobs.all { it.second.isCompleted }) break
-            val now = System.currentTimeMillis()
-            val links = done().flatMap { (a, ls) -> ls.filter(::playable).map { a to it } }
-            val trusted = links.filter { (a, s) -> trust(a.name, s) == 2 && fit(qualityRank(s)) == 2 }
-            // nothing can rank above this link: no extension that comes before it in [priority] is still looking
-            val top = trusted.maxOfOrNull { priority(it.first.name) }
-            if (!MusicPrefs.equalTrust && top != null && jobs.none { !it.second.isCompleted && priority(it.first.name) > top }) break
-            // all equal: only the best sound beats waiting, and nothing is better than the wanted maximum
-            val best = MusicPrefs.maxRank.takeIf { it > 0 } ?: 3000
-            if (MusicPrefs.equalTrust && trusted.any { qualityRank(it.second) >= best }) break
-            if (trusted.isNotEmpty() && trustedAt == 0L) trustedAt = now
-            if (trustedAt != 0L && now - trustedAt >= AFTER_TRUSTED_MS) break
-            if (links.isNotEmpty() && now - start >= BEST_LINK_LIMIT_MS) break
-            kotlinx.coroutines.delay(100)
+        try {
+            while (true) {
+                val open = everyone.filter { open(it) }
+                val now = System.currentTimeMillis()
+                val links = links().filter { playable(it.second) }
+                if (open.isEmpty()) break
+                val trusted = links.filter { (a, s) -> trust(a.name, s) == 2 && fit(qualityRank(s)) == 2 }
+                // nothing can rank above this link: no extension that comes before it in [priority] is still looking. One that is
+                // still handing over its own links may have a better one in a moment
+                val top = trusted.maxOfOrNull { priority(it.first.name) }
+                val settled = trusted.any { (a, s) -> found[a]?.doneAt != 0L || qualityRank(s) >= 2000 }
+                if (settled && !MusicPrefs.equalTrust && top != null && open.none { priority(it.name) > top }) break
+                // all equal: only the best sound beats waiting, and nothing is better than the wanted maximum
+                val best = MusicPrefs.maxRank.takeIf { it > 0 } ?: 3000
+                if (MusicPrefs.equalTrust && trusted.any { qualityRank(it.second) >= best }) break
+                if (trusted.isNotEmpty() && trustedAt == 0L) trustedAt = now
+                if (trustedAt != 0L && now - trustedAt >= AFTER_TRUSTED_MS) break
+                if (links.isNotEmpty() && now - start >= BEST_LINK_LIMIT_MS) break
+                val until = minOf(if (trustedAt != 0L) trustedAt + AFTER_TRUSTED_MS else Long.MAX_VALUE,
+                    if (now - start < BEST_LINK_LIMIT_MS) start + BEST_LINK_LIMIT_MS else Long.MAX_VALUE)
+                withTimeoutOrNull(minOf(until - now, 60_000L)) { bell.receive() }
+            }
+            // answered: whoever is still looking for this request alone can stop (a bot is not asked for a song that already plays)
+            if (links().any { playable(it.second) }) found.forEach { (_, j) -> if (j.doneAt == 0L && j.waiting.get() == 1) { j.cut = true; j.job?.cancel() } }
+            found.map { (a, j) -> a to j.links.toList() }
+        } finally {
+            looking.forEach { it.second.cancel() }
+            found.values.forEach { it.bells.remove(bell); it.waiting.decrementAndGet() }
         }
-        val result = done()
-        jobs.forEach { if (!it.second.isCompleted) it.second.cancel() }
-        result
     }
 
     private val probeClient by lazy {
@@ -638,25 +764,43 @@ object MusicAddon {
         return if (none in 400..499 || none >= 500) -1 else 0
     }
 
+    private class Checked(val at: Long, val answer: kotlinx.coroutines.Deferred<Int>)
+    private val checks = java.util.concurrent.ConcurrentHashMap<String, Checked>()
+    private const val CHECK_KEPT_MS = 60_000L
+
+    /** Asks the link now, so the answer is there when the link is chosen; asked once a minute at most. */
+    private fun checkLater(st: StremioStream): kotlinx.coroutines.Deferred<Int> {
+        val key = st.url.orEmpty()
+        val now = System.currentTimeMillis()
+        checks[key]?.let { if (now - it.at < CHECK_KEPT_MS) return it.answer }
+        if (checks.size > 300) checks.entries.removeIf { now - it.value.at > CHECK_KEPT_MS }
+        val made = Checked(now, musicScope.async { probe(st) })
+        checks[key] = made
+        return made.answer
+    }
+
     /**
      * The first of [ranked] (best first) that really answers; the best one when none does (nothing to lose) or the check is
-     * too slow. Second: true when that link needs the bridge to fetch it with the extension's headers.
+     * too slow. Second: true when that link needs the bridge to fetch it with the extension's headers. Null when all are refused.
      */
-    private suspend fun firstWorking(ranked: List<Pair<MainApiWrapper, StremioStream>>): Pair<Pair<MainApiWrapper, StremioStream>, Boolean> {
+    private suspend fun firstWorking(ranked: List<Pair<MainApiWrapper, StremioStream>>): Pair<Pair<MainApiWrapper, StremioStream>, Boolean>? {
         val cands = ranked.distinctBy { it.second.url }.take(4)
-        val result = coroutineScope {
-            val ds = cands.map { c -> async { withTimeoutOrNull(PROBE_LIMIT_MS) { detached { probe(c.second) } } ?: 0 } }
+        val result = run {
+            val ds = cands.map { c -> checkLater(c.second) }
             var found: Pair<Pair<MainApiWrapper, StremioStream>, Boolean>? = null
             for ((i, d) in ds.withIndex()) {
-                val r = d.await()
+                val r = withTimeoutOrNull(PROBE_LIMIT_MS) { d.await() } ?: 0
                 if (r >= 0) { found = cands[i] to (r == 1); break }
                 ServerState.info("[Music] ${cands[i].first.name} link refused (${cands[i].second.url.orEmpty().substringBefore('?').takeLast(60)}) - trying the next one")
             }
-            ds.forEach { it.cancel() }
             found
         }
-        return result ?: (ranked.first() to false)
+        return result
     }
+
+    /** Drops the collections made before [since] that hold one of [links]; false when there are none. */
+    private fun forgetOld(since: Long, links: Set<String?>): Boolean =
+        synchronized(linkJobs) { linkJobs.entries.removeIf { (_, j) -> j.at < since && j.links.any { it.url in links } } }
 
     suspend fun stream(call: ApplicationCall) {
         val rawId = call.parameters["id"].orEmpty()
@@ -666,19 +810,27 @@ object MusicAddon {
         val others = if (kind == 't' && title.isNotBlank()) apis().filter { it.internalName != api.internalName } else emptyList()
         ServerState.info("[Request] music stream ${api.name}" + if (others.isEmpty()) "" else " (+ ${others.size} more extension(s) for the best link)")
         val started = System.currentTimeMillis()
-        val all = collectLinks(api, kind, url, others, title, artist, query)
-        val ranked = all.flatMap { (a, links) -> links.filter(::playable).map { a to it } }
+        fun ranked(all: List<Pair<MainApiWrapper, List<StremioStream>>>) = all.flatMap { (a, links) -> links.filter(::playable).map { a to it } }
             // the right recording first, the best quality among those
             .sortedWith { x, y ->
                 val kx = rankKey(x.first.name, x.second); val ky = rankKey(y.first.name, y.second)
                 kx.indices.firstNotNullOfOrNull { i -> (ky[i] - kx[i]).takeIf { it != 0 } } ?: 0
             }
-        if (ranked.isEmpty()) return call.reply(error("No playable link for this track"), HttpStatusCode.NotFound)
+        var all = collectLinks(api, kind, url, others, title, artist, query)
+        var ranked = ranked(all)
         // the best link is asked for its first bytes before it is handed out: a dead or refused one (expired, a host that wants the
         // extension's headers) made the song not play at all although the next link was fine
-        val checked = firstWorking(ranked)
-        val (bestApi, best) = checked.first
-        val needsHelp = checked.second
+        var checked = if (ranked.isEmpty()) null else firstWorking(ranked)
+        if (checked == null && ranked.isNotEmpty() && forgetOld(started, ranked.map { it.second.url }.toSet())) {
+            // links kept from before that have run out: looked up again
+            all = collectLinks(api, kind, url, others, title, artist, query)
+            ranked = ranked(all)
+            checked = if (ranked.isEmpty()) null else firstWorking(ranked)
+        }
+        if (ranked.isEmpty()) return call.reply(error("No playable link for this track"), HttpStatusCode.NotFound)
+        val (bestApi, best) = checked?.first ?: ranked.first() // all refused: nothing to lose
+        val needsHelp = checked?.second == true
+        readyNext(api, url)
         ServerState.info("[Music] links: " + ranked.take(8).joinToString(", ") { (a, s) ->
             "${a.name} [trust ${trust(a.name, s)}, ${qualityRank(s)}" + (s.info?.quality?.let { ", q$it" } ?: "") + "] " + s.title.orEmpty().take(40)
         })

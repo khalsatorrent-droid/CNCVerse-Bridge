@@ -71,19 +71,24 @@ object MkvProbe {
         return e
     }
 
+    private fun readNow(s: StremioStream): kotlinx.coroutines.Deferred<Unit> = inFlight.computeIfAbsent(s.url!!) { url ->
+        scope.async {
+            try { results[url] = read(s) to System.currentTimeMillis() } finally { inFlight.remove(url) }
+        }
+    }
+
+    /** Starts reading the files of links that have just been found, so they are read by the time the list goes out. */
+    fun early(streams: List<StremioStream>) {
+        for (s in streams) if (candidate(s) && cached(s.url!!) == null) readNow(s)
+    }
+
     /** [streams] with audio languages, real size and running time filled in where the file's start was read. */
     suspend fun enrich(streams: List<StremioStream>): List<StremioStream> {
         if (results.size > 5_000) { val now = System.currentTimeMillis(); results.entries.removeIf { now - it.value.second > TTL_MS } }
         if (results.size > 8_000) results.clear()
         val todo = streams.filter { candidate(it) && cached(it.url!!) == null }.distinctBy { it.url }
         if (todo.isNotEmpty()) {
-            val jobs = todo.map { s ->
-                inFlight.computeIfAbsent(s.url!!) { url ->
-                    scope.async {
-                        try { results[url] = read(s) to System.currentTimeMillis() } finally { inFlight.remove(url) }
-                    }
-                }
-            }
+            val jobs = todo.map { readNow(it) }
             withTimeoutOrNull(BUDGET_MS) { jobs.awaitAll() }
         }
         return streams.map { s ->

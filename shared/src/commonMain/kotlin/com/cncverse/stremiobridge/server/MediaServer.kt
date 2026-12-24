@@ -2940,7 +2940,7 @@ object MediaServer {
     internal fun keepBestVariant(text: String, pinHeight: Int? = null): String {
         if (!text.contains("#EXT-X-STREAM-INF")) return text
         val lines = text.lines()
-        class V(val infoIdx: Int, val urlIdx: Int, val w: Int, val height: Int, val bw: Long, val audio: String?) { var tier = 0 }
+        class V(val infoIdx: Int, val urlIdx: Int, val w: Int, val height: Int, val bw: Long, val audio: String?, val ease: Int) { var tier = 0 }
         val vs = ArrayList<V>()
         var i = 0
         while (i < lines.size) {
@@ -2953,7 +2953,7 @@ object MediaServer {
                 val bw = a["AVERAGE-BANDWIDTH"]?.toLongOrNull() ?: a["BANDWIDTH"]?.toLongOrNull() ?: 0L
                 var j = i + 1
                 while (j < lines.size && (lines[j].isBlank() || lines[j].startsWith("#"))) j++
-                if (j < lines.size) vs += V(i, j, w, h, bw, a["AUDIO"])
+                if (j < lines.size) vs += V(i, j, w, h, bw, a["AUDIO"], QualityProbe.easeOf(a["CODECS"]))
                 i = j
             }
             i++
@@ -2963,13 +2963,13 @@ object MediaServer {
         val noRes = vs.all { it.height == 0 }
         vs.forEach { it.tier = if (noRes) QualityProbe.tierFromBandwidth(it.bw) else if (it.height > 0) QualityProbe.tierOf(it.w, it.height) else 0 }
         val pool = pinHeight?.let { p -> vs.filter { it.tier == p }.ifEmpty { null } } ?: vs
-        val top = pool.maxWithOrNull(compareBy<V>({ it.height }, { it.bw })) ?: return text
+        val top = pool.maxWithOrNull(compareBy<V>({ it.height }, { it.ease }, { it.bw })) ?: return text
         val drop = HashSet<Int>()
         val keep = ArrayList<V>()
         keep += top
         // the same picture with another sound track (another AUDIO group) stays, so every language can still be picked
         if (top.height > 0 || pinHeight != null) pool.filter { it.tier == top.tier && it.height == top.height && it.audio != top.audio }
-            .groupBy { it.audio }.values.forEach { g -> g.maxByOrNull { it.bw }?.let { keep += it } }
+            .groupBy { it.audio }.values.forEach { g -> g.maxWithOrNull(compareBy<V>({ it.ease }, { it.bw }))?.let { keep += it } }
         for (v in vs) if (keep.none { it === v }) { drop += v.infoIdx; for (k in v.infoIdx..v.urlIdx) drop += k }
         // (the #EXT-X-MEDIA audio / subtitle groups are never dropped: a rendition without its group plays without sound)
         return lines.filterIndexed { idx, _ -> idx !in drop }.joinToString("\n")
