@@ -334,6 +334,9 @@ actual class PluginLoader {
             // The parent classloader carries the cloudstream-api, Ktor, OkHttp,
             // coroutines etc. shared with the plugin.
             val urls = arrayOf(jarFile.toURI().toURL())
+            val stubInterfaces = runCatching {
+                ZipFile(jarFile).use { z -> z.getEntry(PluginBytecodeTransformer.INTERFACES_ENTRY)?.let { e -> z.getInputStream(e).bufferedReader().readLines().toSet() } }
+            }.getOrNull().orEmpty()
             val classLoader = object : URLClassLoader(urls, PluginLoader::class.java.classLoader) {
                 override fun findClass(name: String): Class<*> {
                     return try {
@@ -351,6 +354,11 @@ actual class PluginLoader {
                 private fun generateStubClass(name: String): ByteArray {
                     val internalName = name.replace('.', '/')
                     val cw = org.objectweb.asm.ClassWriter(0)
+                    if (name in stubInterfaces) {
+                        cw.visit(org.objectweb.asm.Opcodes.V1_8, org.objectweb.asm.Opcodes.ACC_PUBLIC or org.objectweb.asm.Opcodes.ACC_INTERFACE or org.objectweb.asm.Opcodes.ACC_ABSTRACT, internalName, null, "java/lang/Object", null)
+                        cw.visitEnd()
+                        return cw.toByteArray()
+                    }
                     cw.visit(org.objectweb.asm.Opcodes.V1_8, org.objectweb.asm.Opcodes.ACC_PUBLIC or org.objectweb.asm.Opcodes.ACC_SUPER, internalName, null, "java/lang/Object", null)
 
                     // Default constructor ()V
