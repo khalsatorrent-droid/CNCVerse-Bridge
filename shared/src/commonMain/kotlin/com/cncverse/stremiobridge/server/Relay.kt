@@ -17,6 +17,8 @@ import io.ktor.server.response.respondBytesWriter
 import io.ktor.utils.io.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -208,13 +210,23 @@ object Relay {
 
     private val refusedLogged = ConcurrentHashMap.newKeySet<String>()
 
+    /** Files whose host answers "bytes=N-" with the whole file but honours a range with an end: link -> its size. */
+    private val closedSize = ConcurrentHashMap<String, Long>()
+    private val OPEN_RANGE = Regex("bytes=(\\d+)-")
+    /** Waits before a request that failed (no connection, a server error) is made again; nothing has gone out to the player yet. */
+    private val FIRST_TRIES_MS = longArrayOf(300, 900)
+
     suspend fun serveStream(call: ApplicationCall, id: String, tok: String, fileName: String? = null) {
         val src = MediaServer.sourceFor(id) ?: return call.respondText("Not found", status = HttpStatusCode.NotFound)
         val url = MediaServer.urlOfToken(id, tok) ?: return call.respondText("Forbidden", status = HttpStatusCode.Forbidden)
         requests.incrementAndGet()
         val head = call.request.httpMethod == HttpMethod.Head
         val t0 = System.currentTimeMillis()
-        val okCall = relayClient(id, src).newCall(MediaServer.requestFor(src, url, call.request.header("Range")))
+        val asked = call.request.header("Range")
+        val openFrom = asked?.let { OPEN_RANGE.matchEntire(it.trim())?.groupValues?.get(1)?.toLongOrNull() }
+        fun closed(total: Long) = "bytes=$openFrom-${total - 1}"
+        val firstRange = closedSize["$id|$url"]?.takeIf { openFrom != null && openFrom in 0 until it }?.let { closed(it) } ?: asked
+        var okCall = relayClient(id, src).newCall(MediaServer.requestFor(src, url, firstRange))
         // smart switch: the 4 s limit covers the whole decision, the host's first answer included
         val mayDecide = fileName != null && !head && decisions[id] == null && mediaCan(false) && knownSpeed(LinkUrl.host(url)) == null
         val measuring = java.util.concurrent.atomic.AtomicBoolean(mayDecide)
@@ -224,8 +236,38 @@ object Relay {
             if (measuring.get()) { stalled.set(true); okCall.cancel() }
         } else null
         val resp = try {
-            withContext(Dispatchers.IO) { okCall.execute() }
+            var tries = 0
+            var first: okhttp3.Response? = null
+            while (first == null) {
+                val r = try { withContext(Dispatchers.IO) { okCall.execute() } } catch (t: java.io.IOException) {
+                    if (stalled.get() || tries >= FIRST_TRIES_MS.size) throw t
+                    null
+                }
+                // (a web page instead of the video - "please wait" - is no answer either)
+                val page = r != null && fileName != null && !head && MediaServer.isWebPage(r)
+                if (r != null && ((r.code !in 500..504 && !page) || stalled.get() || tries >= FIRST_TRIES_MS.size)) { first = r; break }
+                // a moment of trouble at the host: asked again instead of handing the player an error it may stop at
+                r?.close()
+                kotlinx.coroutines.delay(FIRST_TRIES_MS[tries++])
+                okCall = relayClient(id, src).newCall(MediaServer.requestFor(src, url, firstRange))
+            }
+            var got: okhttp3.Response = first ?: throw java.io.IOException("no answer")
+            // The whole file instead of the part asked for: jumping in the video would start it over (or make the player read and
+            // throw away everything before). Many of these hosts do honour a range that names its end.
+            val size = got.body?.contentLength() ?: -1L
+            if (got.code == 200 && !head && fileName != null && openFrom != null && openFrom > 0 && size > openFrom && firstRange == asked) {
+                val second = relayClient(id, src).newCall(MediaServer.requestFor(src, url, closed(size)))
+                val r2 = runCatching { withContext(Dispatchers.IO) { second.execute() } }.getOrNull()
+                if (r2 != null && r2.code == 206 && r2.header("Content-Range")?.let { CR_START.find(it)?.groupValues?.get(1)?.toLongOrNull() } == openFrom) {
+                    okCall.cancel(); got.close()
+                    okCall = second; got = r2
+                    if (closedSize.size > 2_000) closedSize.clear()
+                    closedSize["$id|$url"] = size
+                } else r2?.close()
+            }
+            got
         } catch (t: Exception) {
+            if (t is kotlinx.coroutines.CancellationException) throw t
             watchdog?.cancel()
             if (stalled.get() && fileName != null) {
                 // no answer within 4 s: the host is too slow for the relay
@@ -351,8 +393,10 @@ object Relay {
                     // sending while the player is busy; a dropped or stalled connection is picked up again from the
                     // byte reached (a new request with Range), so the player never sees the answer cut short.
                     val pipe = kotlinx.coroutines.channels.Channel<ByteArray>(PIPE_CHUNKS)
-                    // the connection being read right now: closing it is what frees a read that is waiting on the host
-                    val live = java.util.concurrent.atomic.AtomicReference<okhttp3.Response?>(null)
+                    // The request being read right now. When the player leaves it is cancelled, which ends a read that waits for the host;
+                    // the reader closes its answer itself. Closing it from here, in the middle of the other's read, failed halfway
+                    // and left the connection behind: one per jump or stop, for as long as the app ran.
+                    val live = java.util.concurrent.atomic.AtomicReference<okhttp3.Call>(okCall)
                     val reader = scope.launch(Dispatchers.IO) {
                         var cur = stream
                         var curResp: okhttp3.Response? = null
@@ -396,17 +440,19 @@ object Relay {
                                 // the host dropped the connection (or ended early, or it was let go during a pause): ask again from
                                 // where it stopped
                                 if (!resumable || retries >= MAX_RESUMES) {
-                                    ServerState.warn("[Relay] $name: the host stopped sending at ${pos / 1_048_576} MB and could not be resumed")
+                                    // (not when it is the player that left)
+                                    if (kotlinx.coroutines.currentCoroutineContext().isActive) ServerState.warn("[Relay] $name: the host stopped sending at ${pos / 1_048_576} MB and could not be resumed")
                                     break
                                 }
                                 if (released) released = false else retries++
                                 runCatching { curResp?.close() }
                                 if (retries > 0) kotlinx.coroutines.delay(300L * retries)
-                                val again = runCatching {
-                                    relayClient(id, src).newCall(
-                                        MediaServer.requestFor(src, url, "bytes=$pos-" + (rangeEnd?.toString() ?: ""))
-                                    ).execute()
-                                }.getOrNull()
+                                val nextCall = relayClient(id, src).newCall(
+                                    MediaServer.requestFor(src, url, "bytes=$pos-" + ((rangeEnd ?: closedSize["$id|$url"]?.minus(1))?.toString() ?: ""))
+                                )
+                                live.set(nextCall)
+                                kotlinx.coroutines.currentCoroutineContext().ensureActive() // (the player left just now)
+                                val again = runCatching { nextCall.execute() }.getOrNull()
                                 val from = again?.header("Content-Range")?.let { CR_START.find(it)?.groupValues?.get(1)?.toLongOrNull() }
                                 if (again == null || again.code != 206 || from != pos || again.body == null) {
                                     runCatching { again?.close() }
@@ -415,11 +461,11 @@ object Relay {
                                 ServerState.info("[Relay] $name: " + (if (retries == 0) "carried on after a pause" else "the host dropped the connection") +
                                     " at ${pos / 1_048_576} MB, picked up again" + (if (retries > 0) " (try $retries)" else ""))
                                 curResp = again
-                                live.set(again)
                                 cur = again.body!!.byteStream()
                             }
                         } finally {
                             runCatching { curResp?.close() }
+                            runCatching { resp.close() }
                             pipe.close()
                         }
                     }
@@ -430,10 +476,11 @@ object Relay {
                         // the player closed the connection (seek / stop): the host is let go too
                         if (t is kotlinx.coroutines.CancellationException) { reader.cancel(); throw t }
                     } finally {
+                        val left = !reader.isCompleted
                         reader.cancel()
                         pipe.cancel()
-                        runCatching { live.get()?.close() }
-                        runCatching { resp.close() }
+                        if (left) runCatching { live.get().cancel() }
+                        withContext(kotlinx.coroutines.NonCancellable) { kotlinx.coroutines.withTimeoutOrNull(3_000) { reader.join() } }
                     }
                 }
             } finally {

@@ -73,6 +73,8 @@ private fun bridgeApp() = application {
         serverJob = appScope.launch {
             runCatching { BridgeRuntime.startBridge(DEFAULT_PORT) }
                 .onFailure { e ->
+                    // Stop pressed while it was starting: not an error
+                    if (e is kotlinx.coroutines.CancellationException) throw e
                     ServerState.error("Fatal: ${e.message}")
                     ServerState.updateStatus(ServerStatus.Error(e.message ?: "Unknown"))
                 }

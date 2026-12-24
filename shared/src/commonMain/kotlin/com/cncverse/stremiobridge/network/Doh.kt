@@ -146,6 +146,16 @@ object DohResolver {
         if (host.all { it.isDigit() || it == '.' } || host.contains(':')) return InetAddress.getAllByName(host).toList()
         val key = host.lowercase()
         cache[key]?.takeIf { it.until > System.currentTimeMillis() }?.let { return it.addrs }
+        // One question per name at a time (eight new connections to a video's host used to ask sixteen questions at once)
+        return synchronized(locks.getOrPut(key) { Any() }) {
+            cache[key]?.takeIf { it.until > System.currentTimeMillis() }?.addrs ?: ask(host, key)
+        }.also { if (locks.size > 2_000) locks.clear() }
+    }
+
+    private val locks = ConcurrentHashMap<String, Any>()
+
+    private fun ask(host: String, key: String): List<InetAddress> {
+        val before = cache[key]
         val s = DohConfig.settings
         val p = s.provider()
         val canFallBack = s.fallbackToSystem || p == null
@@ -155,6 +165,12 @@ object DohResolver {
             if (found.isNotEmpty()) {
                 if (logged.add(key) && logged.size < 2_000) com.cncverse.stremiobridge.state.ServerState.info("DoH (${p.name}) resolved $host -> ${found.first().hostAddress}")
                 return found
+            }
+            // The resolver does not answer this moment, but the name was known until just now: the address it had goes on being
+            // used for a minute, so a playing video does not stop for it
+            if (unreachable.get() == true && before != null) {
+                remember(key, Entry(before.addrs, System.currentTimeMillis() + 60_000L))
+                return before.addrs
             }
             if (unreachable.get() == true && canFallBack) {
                 downUntil = System.currentTimeMillis() + 30_000L
@@ -189,7 +205,12 @@ object DohResolver {
                     val ans = DohWire.parseAnswers(bytes)
                     ans.forEach { out.add(it.first); ttl = minOf(ttl, it.second.coerceAtLeast(30L)) }
                 }
-            }.onFailure { lastError = it.message ?: it.javaClass.simpleName; failures++ }
+            }.onFailure {
+                lastError = it.message ?: it.javaClass.simpleName; failures++
+                // not reached at all: the second question would only wait as long again
+                if (it is java.io.IOException && out.isEmpty()) failures = 2
+            }
+            if (failures == 2) break
         }
         val list = out.filter { !it.isAnyLocalAddress && !it.isLoopbackAddress }.sortedByDescending { it is java.net.Inet4Address }
         if (remember && list.isNotEmpty()) remember(key, Entry(list, System.currentTimeMillis() + minOf(ttl, 900L) * 1000))

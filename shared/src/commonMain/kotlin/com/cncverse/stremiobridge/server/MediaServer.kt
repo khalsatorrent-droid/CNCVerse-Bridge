@@ -190,7 +190,7 @@ object MediaServer {
      * [IDLE_STOP_MS] after the last activity on a file.
      */
     private fun checkPlayback() {
-        if (!prefs.enabled) return
+        if (!prefs.enabled || halted) return
         val now = System.currentTimeMillis()
         // Next episode: at 80 % of an episode that is being watched, the next one is searched and its best link opened ahead of time
         for (e in files.values) {
@@ -290,8 +290,15 @@ object MediaServer {
     }
 
     fun shutdown() {
+        // The check every 2 seconds went on after "Stop" and started the downloads again, for up to half an hour (data, battery)
+        halted = true
         files.values.forEach { it.stop = true }
+        hlsPlay.clear()
     }
+
+    /** The bridge runs (again). */
+    fun resume() { halted = false }
+    @Volatile private var halted = false
 
     fun stats(): MediaServerStats {
         val dir = root
@@ -1174,8 +1181,12 @@ object MediaServer {
         @Volatile var passthrough = false
         @Volatile var isPlaylist = false
         @Volatile var error: String? = null
+        @Volatile var errorAt = 0L
         @Volatile var focus = -1L
         @Volatile var stop = false
+        /** The connection of the player that called the main download last, and when, see [mayCall]. */
+        @Volatile var callBy = 0L
+        @Volatile var callAt = 0L
         /** Opened ahead of time ([prewarm]): only the first [PREWARM_BYTES] are fetched until a player asks for the file. */
         @Volatile var warmOnly = false
         @Volatile var lastAccess = System.currentTimeMillis()
@@ -1200,6 +1211,9 @@ object MediaServer {
         @Volatile var asking: okhttp3.Call? = null
         /** What one direct connection delivers once the host has begun to answer (bytes per second), 0 = not known yet. */
         @Volatile var directSpeed = 0.0
+        /** How long the host takes to begin an answer for this file (ms), 0 = not known yet. */
+        @Volatile var answerMs = 0L
+        fun noteAnswer(ms: Long) { answerMs = if (answerMs == 0L) ms else (answerMs * 2 + ms) / 3 }
         fun noteDirect(bytes: Long, ms: Long) {
             val r = bytes * 1000.0 / maxOf(1L, ms)
             directSpeed = if (directSpeed == 0.0) r else directSpeed * 0.7 + r * 0.3
@@ -1239,7 +1253,15 @@ object MediaServer {
     }
 
     private fun ensureWorker(e: FileEntry, warm: Boolean = false) {
-        if (e.passthrough || e.error != null && e.ready && e.total < 0) return
+        if (e.passthrough || halted) return
+        if (e.error != null && e.ready && e.total < 0) {
+            // The source could not be opened at all. That was kept for good: one bad moment at the start (an HTTP 500, no connection
+            // for a second) and the video could not be played any more until the app was restarted. Asked again after a moment.
+            synchronized(e.lock) {
+                if (e.worker != null || System.currentTimeMillis() - e.errorAt < REOPEN_AFTER_MS) return
+                if (e.error != null && e.total < 0) { e.error = null; e.ready = false }
+            }
+        }
         synchronized(e.lock) {
             if (!warm) e.warmOnly = false
             if (e.worker != null || e.complete) {
@@ -1255,6 +1277,11 @@ object MediaServer {
             if (!warm) startBoosters(e)
         }
     }
+
+    /** A source that could not be opened is asked again for a request that comes this long after the failure. */
+    private const val REOPEN_AFTER_MS = 2_000L
+    /** Waits between the tries of a source that does not even answer the first request properly. */
+    private val FIRST_TRIES_MS = longArrayOf(400, 1_200, 2_500)
 
     /** What an ahead-of-time open fetches: enough for playback to begin from disk while the real download reconnects. */
     private const val PREWARM_BYTES = 8L * 1024 * 1024
@@ -1382,6 +1409,8 @@ object MediaServer {
                 if (e.outBytes.get() == 0L && e.have.contiguousEnd(from) - from < STARTUP_BYTES &&
                     now - e.gateAt < (if (isHeavy(e)) HEAVY_STARTUP_WAIT_MS else STARTUP_WAIT_MS)) { Thread.sleep(100); continue }
                 val to = if (ahead > 0) minOf(e.total, from + ahead) else e.total
+                // The host takes long to answer and the main connection has only just begun: how much to leave it is known in a moment
+                if (e.answerMs >= QUICK_ANSWER_MS && e.directSpeed <= 0 && now - e.writeAt < 1_000L) { Thread.sleep(50); continue }
                 if (inTheWay(e, from)) { Thread.sleep(100); continue }
                 val piece = claimNext(e, from, to)
                 val did = piece != null
@@ -1427,17 +1456,18 @@ object MediaServer {
      */
     private fun claimNext(e: FileEntry, from: Long, to: Long): Pair<Long, Long>? = synchronized(e.claims) {
         val mainAt = mainSpot(e)
+        val part = partOf(e)
         var off = e.have.firstGapFrom(from)
         var guard = 0
         while (off < to && guard++ < 10_000) {
-            // the main download is writing here: leave it the next 2 MB
-            if (mainAt >= 0 && off >= mainAt && off < mainAt + NEAR_SEG) { off = e.have.firstGapFrom(mainAt + NEAR_SEG); continue }
+            // the main download is writing here: leave it what it will have fetched before another connection gets its first byte
+            if (mainAt >= 0 && off >= mainAt && off < mainAt + part) { off = e.have.firstGapFrom(mainAt + part); continue }
             val covering = e.claims.floorEntry(off)
             if (covering != null && covering.value > off) { off = e.have.firstGapFrom(covering.value); continue }
             val near = off < from + NEAR_BYTES
             val unit = if (near) NEAR_SEG else SEG
-            var end = minOf(to, e.total, (off / unit + 1) * unit)
-            if (!near && isHeavy(e)) end = minOf(to, e.total, (off / SEG + HEAVY_SEGMENTS) * SEG)
+            var end = minOf(to, e.total, maxOf((off / unit + 1) * unit, if (part > NEAR_SEG) off + part else 0L))
+            if (!near && part <= NEAR_SEG && isHeavy(e)) end = minOf(to, e.total, (off / SEG + HEAVY_SEGMENTS) * SEG)
             e.claims.ceilingEntry(off + 1)?.let { if (it.key < end) end = it.key }
             if (mainAt > off && mainAt < end) end = mainAt
             // stop at data already on disk inside the piece (the rest of it is fetched by the next claim)
@@ -1447,6 +1477,45 @@ object MediaServer {
             return off to end
         }
         null
+    }
+
+    /**
+     * How much of the file one connection takes at a time where it is needed soon. A host that needs two seconds to begin an answer
+     * gives those two seconds again for every new request: with small parts side by side the eight connections spent nearly all
+     * their time waiting, the main one ran into the next one's part after half a megabyte and had to ask again, and the video
+     * stood still although a single connection alone would have been fast enough. So the part grows with the wait: about twice what
+     * a connection brings in while another one waits for its answer.
+     */
+    internal fun partSize(answerMs: Long, speed: Double): Long {
+        if (answerMs < QUICK_ANSWER_MS || speed <= 0) return NEAR_SEG
+        val want = (speed * minOf(answerMs, 4_000L) / 1000 * 2).toLong()
+        return ((want + NEAR_SEG - 1) / NEAR_SEG * NEAR_SEG).coerceIn(NEAR_SEG, MAX_PART)
+    }
+    private fun partOf(e: FileEntry): Long = partSize(e.answerMs, e.directSpeed)
+    private const val QUICK_ANSWER_MS = 350L
+    private const val MAX_PART = 16L * 1024 * 1024
+
+    /**
+     * Why an answer cannot be a part of this file, or null. A host that is busy, or whose link has run out, sends a web page with
+     * "200 OK" ("please wait", "file not found"): its text was written into the video, at its very start, and stayed there. And a
+     * link that leads to a file of another size now is not the one that is being put together here.
+     */
+    internal fun isWebPage(r: okhttp3.Response): Boolean =
+        r.isSuccessful && r.header("Content-Type")?.trim()?.startsWith("text/html", true) == true &&
+            // (some hosts call their videos "text/html" as well: the text decides)
+            runCatching { isWebPage(r.peekBody(200).bytes()) }.getOrDefault(false)
+
+    internal fun isWebPage(b: ByteArray): Boolean {
+        val s = String(b, 0, minOf(b.size, 200), Charsets.ISO_8859_1).removePrefix("\u00EF\u00BB\u00BF").trimStart().lowercase()
+        return s.startsWith("<!doctype html") || s.startsWith("<html") || s.startsWith("<head") || s.startsWith("<!--")
+    }
+
+    private fun notThisFile(e: FileEntry, r: okhttp3.Response): String? {
+        val len = r.body?.contentLength() ?: -1L
+        if (isWebPage(r)) return "a web page instead of the video"
+        if (!e.ready || e.total <= 0) return null
+        val size = if (r.code == 206) parseTotal(r.header("Content-Range")) else if (r.code == 200) len else null
+        return if (size != null && size > 0 && size != e.total) "a file of another size ($size instead of ${e.total})" else null
     }
 
     /** First byte in [from, to) that is already on disk, or [to]. */
@@ -1531,13 +1600,14 @@ object MediaServer {
             val nextFree = e.have.contiguousEnd(s1) == s1 && synchronized(e.claims) {
                 val c = e.claims.floorEntry(s1)
                 val mainAt = mainSpot(e)
-                !(c != null && c.value > s1) && !(mainAt >= 0 && s1 >= mainAt && s1 < mainAt + NEAR_SEG)
+                !(c != null && c.value > s1) && !(mainAt >= 0 && s1 >= mainAt && s1 < mainAt + partOf(e))
             }
             val reqEnd = if (nextFree) minOf(hardEnd, pos + REQUEST_SPAN) else minOf(hardEnd, maxOf(s1, pos + 1))
             val range = "bytes=$pos-${reqEnd - 1}"
             opened = true; e.open.incrementAndGet()
             client.newCall(requestFor(e.src, e.url, range)).execute().use { r ->
                 noteTtfb(e.url, System.currentTimeMillis() - t0)
+                if (r.isSuccessful) e.noteAnswer(System.currentTimeMillis() - t0)
                 // The whole file from its start answers 200 to a range that begins at 0 (some hosts do): that is usable as it is
                 val whole = r.code == 200 && pos == 0L
                 if (r.code != 206 && !whole) {
@@ -1547,6 +1617,7 @@ object MediaServer {
                     noteRefused(e.url, r.code, 1 + e.boosters.get(), e.open.get() - 1)
                     throw IOException("HTTP ${r.code} from the source")
                 }
+                notThisFile(e, r)?.let { throw IOException("the source sent $it") }
                 val input = r.body?.byteStream() ?: return@use
                 var off = if (whole) 0L else (parseStart(r.header("Content-Range")) ?: pos)
                 var claimAt = System.currentTimeMillis()
@@ -1577,7 +1648,9 @@ object MediaServer {
                     // The piece is released (its bytes are already on disk, so nothing is lost) and the region ahead is left to
                     // the other connections. The connection itself stays open and takes the next free piece - a socket that is
                     // only slow, not dead, is still worth keeping.
-                    if (off < claimEnd && System.currentTimeMillis() - claimAt > SLOW_PIECE_MS) { slow = 1; break }
+                    // (a bigger part gets the time that belongs to it: it has to come in at the same pace)
+                    val on = System.currentTimeMillis() - claimAt
+                    if (off < claimEnd && on > SLOW_PIECE_MS && (off - claimStart) * SLOW_PIECE_MS / on < SEG) { slow = 1; break }
                     if (inTheWay(e, off)) break
                     // Enough fast proxies are at work by now: they finish this part sooner than this connection would (what it has
                     // brought in stays)
@@ -1627,7 +1700,7 @@ object MediaServer {
         val covering = e.claims.floorEntry(end)
         if (covering != null && covering.value > end) return null
         val mainAt = mainSpot(e)
-        if (mainAt >= 0 && end >= mainAt && end < mainAt + NEAR_SEG) return null
+        if (mainAt >= 0 && end >= mainAt && end < mainAt + partOf(e)) return null
         if (e.have.contiguousEnd(end) > end) return null
         val near = end < playPos(e) + NEAR_BYTES
         val unit = if (near) NEAR_SEG else SEG
@@ -2237,6 +2310,8 @@ object MediaServer {
             var busyTries = 0
             // "refused" answers (403...) in a row
             var refusals = 0
+            // tries of the very first request
+            var firstTries = 0
             var dropBytes = 0L
             // the connection was let go during a pause: wait (without one) until the window has room again
             var released = false
@@ -2295,7 +2370,12 @@ object MediaServer {
                 question.execute().use { r ->
                     e.asking = null
                     noteTtfb(e.url, System.currentTimeMillis() - t0)
+                    if (r.isSuccessful) e.noteAnswer(System.currentTimeMillis() - t0)
                     if (r.code != 200 && r.code != 206) { noteRefused(e.url, r.code, 1 + e.boosters.get(), e.open.get() - 1); throw IOException("HTTP ${r.code} from the source") }
+                    notThisFile(e, r)?.let { throw IOException("the source sent $it") }
+                    // The whole file from its start, though a later part was asked for: from now on the range names its end, which many
+                    // of these hosts do honour. (It was read from the start instead, while the player waited for the later part.)
+                    if (e.ready && e.ranges && r.code == 200 && pos > 0 && e.closedTotal <= 0 && e.total > 0) { e.closedTotal = e.total; cursor = pos; return@use }
                     if (!e.ready) {
                         // A 200 to a range request: the origin may still seek (it only answered "bytes=0-" with the whole
                         // file), or another address of the same file may. Only when neither does is it downloaded in order.
@@ -2419,7 +2499,9 @@ object MediaServer {
                     val busy = t.message == "HTTP 429 from the source" || t.message == "HTTP 503 from the source"
                     if (busy && !e.stop && busyTries < 6) {
                         busyTries++
-                        val wait = minOf(1_500L shl (busyTries - 1), 10_000L)
+                        // (the first time only for a moment: with others of this file open it is most likely one of those that was in
+                        // the way, and the surplus ones leave now)
+                        val wait = if (busyTries == 1 && e.open.get() > 0) 400L else minOf(1_500L shl (busyTries - 1), 10_000L)
                         ServerState.info("[MediaServer] ${hostOf(e.url)} is busy (${t.message?.substringBefore(" from")}) - trying again in ${wait / 1000.0} s ($busyTries/6)")
                         Thread.sleep(wait)
                         if (e.ready) cursor = pos
@@ -2428,6 +2510,13 @@ object MediaServer {
                     // Once playing, a dropped connection (the host or the network hiccupped, a link that answered 5xx once) is asked
                     // for again from the byte reached instead of ending the download - that used to stop the video wherever the
                     // player's buffer ran out. Gives up after [MAX_DROPS] drops in a row with nothing received in between.
+                    // (the first request too, unless the host clearly says no: a server error or a lost connection is often gone a moment later)
+                    if (!e.ready && !e.stop && firstTries < FIRST_TRIES_MS.size && t.message?.startsWith("HTTP 4") != true) {
+                        val wait = FIRST_TRIES_MS[firstTries++]
+                        ServerState.info("[MediaServer] ${hostOf(e.url)} did not open (${t.message}) - trying again in ${wait / 1000.0} s ($firstTries/${FIRST_TRIES_MS.size})")
+                        Thread.sleep(wait)
+                        continue
+                    }
                     if (!e.ready || !e.ranges || e.total <= 0 || e.stop) throw t
                     // (counted from the last drop on: what the other connections brought in while this one waited counts too)
                     val got = e.dlBytes.get()
@@ -2474,6 +2563,7 @@ object MediaServer {
             saveMeta(e)
             if (e.complete) scope.launch { runCatching { trim() } }
         } catch (t: Throwable) {
+            e.errorAt = System.currentTimeMillis()
             e.error = t.message ?: t.javaClass.simpleName
             e.ready = true
             ServerState.warn("[MediaServer] download failed: ${e.error}")
@@ -2555,7 +2645,8 @@ object MediaServer {
         val t0 = System.currentTimeMillis()
         val player = (call.request.header("CF-Connecting-IP") ?: call.request.local.remoteAddress) + "|" + call.request.header("User-Agent")
         val playingBefore = liveReaders(e).any { t0 - it[1] < 20_000L && it[0] < start }
-        if (e.ranges && !playingBefore && e.have.contiguousEnd(start) == start) e.focus = start
+        val me = readerSeq.incrementAndGet()
+        if (e.ranges && !playingBefore && e.have.contiguousEnd(start) == start) { e.focus = start; e.callBy = me; e.callAt = t0 }
         // (not over and over: two players in different places of one file would take turns stopping each other's download)
         if (e.ranges && e.have.contiguousEnd(start) == start && kotlin.math.abs(start - playPos(e)) > FAR_JUMP &&
             (e.jumpBy == player || t0 - e.jumpAt > 10_000L)) {
@@ -2565,7 +2656,7 @@ object MediaServer {
             // The main download goes there at once. A question to the host about another place that it has not answered yet is
             // dropped: waiting for that answer cost as much as the next one
             if (kotlin.math.abs(e.writePos - start) > FAR_JUMP) {
-                e.focus = start; runCatching { e.asking?.cancel() }
+                e.focus = start; e.callBy = me; e.callAt = t0; runCatching { e.asking?.cancel() }
                 // (its place already: the others would take the first part before it gets there, and send it on to the next free one)
                 if (e.worker != null) { e.writePos = start; e.writeAt = t0 }
             }
@@ -2579,7 +2670,6 @@ object MediaServer {
         }
         call.respondBytesWriter(ct, httpStatus, len) {
             val reader = e.store.rw(false)
-            val me = readerSeq.incrementAndGet()
             val slot = PlayHead.reader(start, System.currentTimeMillis(), e.outBytes.get())
             e.readerOf[me] = player
             e.readers[me] = slot
@@ -2617,7 +2707,9 @@ object MediaServer {
                         val now = System.currentTimeMillis()
                         val theirs = e.boosters.get() > 0 && (main in pos..(pos + 8L * 1024 * 1024) ||
                             liveReaders(e).let { l -> l.size > 1 && l.none { now - it[1] < 20_000L && it[0] < pos } })
-                        if (e.ranges && !aside && !near && e.focus < 0 && (!theirs || waited > 1_000L) && !isClaimed(e, pos)) e.focus = pos
+                        if (e.ranges && !aside && !near && e.focus < 0 && (!theirs || waited > 1_000L) && !isClaimed(e, pos) && mayCall(e, me, now)) {
+                            e.focus = pos; e.callBy = me; e.callAt = now
+                        }
                         if (!aside && waited > 8_000L && now - e.lastWaitLog > 15_000L) {
                             e.lastWaitLog = now
                             val claim = synchronized(e.claims) { e.claims.floorEntry(pos)?.takeIf { it.value > pos } }
@@ -2662,6 +2754,20 @@ object MediaServer {
                 runCatching { reader.close() }
             }
         }
+    }
+
+    /**
+     * Whether this connection of the player may send the main download to its place now. After a skip the connection from before
+     * is often still open here (it is noticed only when something is sent to it) and waits as well: the two called the main
+     * download back and forth, it dropped each answer of the host for the other one's question, and neither got a byte - on a host
+     * that takes only two connections the video stood still for many seconds. The newer one is served first, then they take turns
+     * long enough for something to arrive.
+     */
+    private fun mayCall(e: FileEntry, me: Long, now: Long): Boolean {
+        val by = e.callBy
+        if (me >= by || now - e.callAt > 1_000L + 2 * e.answerMs) return true
+        val at = e.readers[by]?.get(0) ?: return true
+        return e.have.contiguousEnd(at) > at
     }
 
     /** Streams the source straight through (no cache): unknown length or bigger than the cache limit. */
@@ -2715,7 +2821,12 @@ object MediaServer {
                     }
                     // where the answer really came from (after redirects): relative links inside a playlist start there
                     finalUrl?.set(0, r.request.url.toString())
-                    return (r.body?.let { readCapped(it, maxBytes) } ?: ByteArray(0)) to r.header("Content-Type")?.substringBefore(';')?.trim()
+                    val got = r.body?.let { readCapped(it, maxBytes) } ?: ByteArray(0)
+                    // "200 OK" with a web page ("too many requests") or with nothing in it: such a segment was stored and played (a
+                    // hole in the video that stayed there), now the host is asked again
+                    if (isWebPage(got)) throw IllegalStateException("the host sent a web page instead")
+                    if (got.isEmpty() && attempt < attempts) throw IllegalStateException("an empty answer")
+                    return got to r.header("Content-Type")?.substringBefore(';')?.trim()
                 }
             } catch (e: IOException) {
                 if (e.message?.startsWith("HTTP 4") == true || e.message?.startsWith("too big") == true) throw e
@@ -3021,6 +3132,7 @@ object MediaServer {
     }
 
     private fun prefetch(id: String, src: MediaSource, playlistKey: String, fromIndex: Int, deep: Boolean = false) {
+        if (halted) return
         val n = prefs.prefetchSegments.let { if (deep) minOf(it * DEEP_FACTOR, 120) else it }
         if (n <= 0) return
         val list = playlistSegs[playlistKey] ?: return
@@ -3032,7 +3144,7 @@ object MediaServer {
             if (!prefetching.add(key)) continue
             scope.launch {
                 try {
-                    prefetchLimit.withPermit { runCatching { ensureSegment(id, src, url) } }
+                    prefetchLimit.withPermit { if (!halted) runCatching { ensureSegment(id, src, url) } }
                 } finally { prefetching.remove(key) }
             }
         }

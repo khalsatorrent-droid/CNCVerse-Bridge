@@ -32,7 +32,15 @@ import kotlinx.coroutines.launch
 @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
 class MainActivity : com.lagradost.cloudstream3.MainActivity() {
 
-    companion object { @Volatile private var uiGuardInstalled = false }
+    companion object {
+        @Volatile private var uiGuardInstalled = false
+
+        // Settings backup: the system file picker (hooks used by Settings -> Backup & import). Kept outside the screen: Android can
+        // close it while the picker is open (turned phone, little memory), and the backup file was then left empty.
+        private var pendingSave: Pair<String, (String?) -> Unit>? = null
+        private var pendingOpen: ((String?) -> Unit)? = null
+        private const val MAX_IMPORT_BYTES = 40 * 1024 * 1024
+    }
 
     private var serviceBound = false
     private var bridgeService: StremioForegroundService? = null
@@ -53,13 +61,12 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (granted) startBridgeService()
-        else Toast.makeText(this, "Notification permission needed for foreground service", Toast.LENGTH_LONG).show()
+        // The bridge runs without it too, only its notification is not shown. It was never started without the permission, and after
+        // refusing twice Android does not even ask any more: Start did nothing at all.
+        if (!granted) Toast.makeText(this, "Notifications are off: the bridge runs without showing its status", Toast.LENGTH_LONG).show()
+        startBridgeService()
     }
 
-    // Settings backup: the system file picker (hooks used by Settings -> Backup & import)
-    private var pendingSave: Pair<String, (String?) -> Unit>? = null
-    private var pendingOpen: ((String?) -> Unit)? = null
 
     private val createDocLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -94,7 +101,12 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
             } else {
                 activityScope.launch(Dispatchers.IO) {
                     val text = try {
-                        contentResolver.openInputStream(uri)?.use { String(it.readBytes()) }
+                        // (a video picked by mistake does not fit into the memory)
+                        contentResolver.openInputStream(uri)?.use { ins ->
+                            val out = java.io.ByteArrayOutputStream(); val buf = ByteArray(64 * 1024)
+                            while (out.size() <= MAX_IMPORT_BYTES) { val n = ins.read(buf); if (n < 0) break; out.write(buf, 0, n) }
+                            if (out.size() > MAX_IMPORT_BYTES) null else String(out.toByteArray())
+                        }
                     } catch (e: Exception) {
                         null
                     }
@@ -279,10 +291,9 @@ class MainActivity : com.lagradost.cloudstream3.MainActivity() {
         if (com.cncverse.stremiobridge.plugin.PluginUIContext.currentActivity == this) {
             com.cncverse.stremiobridge.plugin.PluginUIContext.currentActivity = null
         }
-        if (serviceBound) {
-            unbindService(serviceConnection)
-            serviceBound = false
-        }
+        // (bound as soon as bindService was called, not only once the service answered)
+        runCatching { unbindService(serviceConnection) }
+        serviceBound = false
     }
 
     private fun isSubscribed(): Boolean {

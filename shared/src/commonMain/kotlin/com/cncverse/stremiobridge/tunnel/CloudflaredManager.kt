@@ -150,6 +150,8 @@ object CloudflaredManager {
     // waiting a little longer after each failed try (5 s, 15 s, 45 s ... at most 5 minutes) and only while the internet works.
     private var lastPort = 0
     private var guardJob: Job? = null
+    /** The guard has Stremio Mode switched off for a moment and will switch it on again. */
+    @Volatile private var switching = false
     private val guardScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val probeClient by lazy {
         okhttp3.OkHttpClient.Builder().dns(com.cncverse.stremiobridge.network.AppDns).connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS).readTimeout(8, java.util.concurrent.TimeUnit.SECONDS).callTimeout(10, java.util.concurrent.TimeUnit.SECONDS).build()
@@ -227,18 +229,22 @@ object CloudflaredManager {
                 if (!internetUp()) { ServerState.warn("Tunnel check: $why, but there is no internet right now - waiting"); continue }
                 val wait = minOf(300L, 5L * Math.pow(3.0, failedRestarts.toDouble()).toLong())
                 ServerState.warn("Tunnel check: $why - switching Stremio Mode off and on again (try ${failedRestarts + 1}, waiting ${wait}s)")
+                switching = true
                 ServerState.isStremioMode.value = false
                 stopInternal()
                 delay(wait * 1000)
                 if (!isActive) break
-                if (ServerState.status.value !is com.cncverse.stremiobridge.state.ServerStatus.Running) { bad = 0; continue }
+                switching = false
+                // (back on in any case: a bridge that is not running just now starts its tunnel itself when it does)
                 ServerState.isStremioMode.value = true
+                if (ServerState.status.value !is com.cncverse.stremiobridge.state.ServerStatus.Running) { bad = 0; continue }
                 if (!startTunnelInner(lastPort)) { ServerState.isStremioMode.value = false; failedRestarts++ } else failedRestarts++
                 bad = 0; sinceUrl = 0
             }
         }
     }
 
+    @Synchronized
     private fun startTunnelInner(port: Int): Boolean {
         if (tunnelProcess != null && tunnelProcess?.isAlive == true) {
             ServerState.info("Cloudflare Tunnel is already running")
@@ -316,8 +322,10 @@ object CloudflaredManager {
                     pb.redirectErrorStream(true)
                     applyTunnelEnvironment(pb, workDir)
                     val process = pb.start()
-                    if (!isActive || tunnelScope !== scope) { runCatching { process.destroyForcibly() }; break }
-                    tunnelProcess = process
+                    val current = synchronized(this@CloudflaredManager) {
+                        (isActive && tunnelScope === scope).also { if (it) tunnelProcess = process }
+                    }
+                    if (!current) { runCatching { process.destroyForcibly() }; break }
                     val registered = java.util.concurrent.atomic.AtomicBoolean(false)
                     val last = idx == attempts.lastIndex
                     ServerState.info("Cloudflare tunnel attempt: ${at.label}")
@@ -423,7 +431,11 @@ object CloudflaredManager {
             } catch (e: Exception) {
                 ServerState.error("Cloudflared tunnel error: ${e.message}")
             } finally {
-                ServerState.activeTunnelUrl.value = null; ServerState.directTunnelUrl = null
+                // Only its own link: a tunnel that was stopped while it was still being set up (that takes up to half a minute) ended
+                // after the next one had started, and took the link of that one away
+                synchronized(this@CloudflaredManager) {
+                    if (tunnelScope === scope || tunnelScope == null) { ServerState.activeTunnelUrl.value = null; ServerState.directTunnelUrl = null }
+                }
             }
         }
         return true
@@ -515,14 +527,22 @@ object CloudflaredManager {
         null
     }
 
-    /** Stopped on purpose (a switch, a new token): the guard stops too. */
-    fun stopTunnel() {
+    /**
+     * Stopped on purpose (a switch, a new token): the guard stops too. [withBridge]: only because the bridge stops - Stremio Mode
+     * stays as the user set it, also when the guard had it switched off for a moment just now (it was off after the next start then).
+     */
+    fun stopTunnel(withBridge: Boolean = false) {
         guardJob?.cancel()
         guardJob = null
+        val wasSwitching = switching
+        switching = false
         stopInternal()
+        if (withBridge && wasSwitching) ServerState.isStremioMode.value = true
     }
 
+    @Synchronized
     private fun stopInternal() {
+        val ran = tunnelScope != null || tunnelProcess != null
         tunnelScope?.cancel()
         tunnelScope = null
 
@@ -540,7 +560,7 @@ object CloudflaredManager {
         } finally {
             tunnelProcess = null
             ServerState.activeTunnelUrl.value = null; ServerState.directTunnelUrl = null
-            ServerState.info("Cloudflare Tunnel stopped")
+            if (ran) ServerState.info("Cloudflare Tunnel stopped")
         }
     }
 }

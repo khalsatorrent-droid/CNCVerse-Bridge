@@ -40,13 +40,19 @@ object AdaptiveHostDns : Dns {
             return cached.addresses
         }
 
-        return resolveFresh(hostname)
+        // One question per name at a time: a video that opens eight connections at once asked eight times
+        return synchronized(locks.getOrPut(hostname) { Any() }) {
+            val now = hostCache[hostname]
+            if (now != null && !now.isExpired()) now.addresses else resolveFresh(hostname, now?.addresses)
+        }.also { if (locks.size > 2_000) locks.clear() }
     }
+
+    private val locks = ConcurrentHashMap<String, Any>()
 
     /**
      * Resolves host via parallel interleaved race, falling back to DoH chain if direct DNS fails.
      */
-    private fun resolveFresh(hostname: String): List<InetAddress> {
+    private fun resolveFresh(hostname: String, before: List<InetAddress>? = null): List<InetAddress> {
         if (hostname.equals("localhost", true)) return Dns.SYSTEM.lookup(hostname)
         // A name that did not exist a moment ago (a site that is gone): every request for it used to go through the system
         // lookup and then five resolvers, two questions each, up to 8 seconds apiece - again and again, for each of an
@@ -87,6 +93,16 @@ object AdaptiveHostDns : Dns {
             return result
         }
 
+        // The name was known until just now and the DNS does not answer this moment (Wi-Fi hiccup, network change): the address it
+        // had is still good far more often than not, and a video that is playing goes on instead of waiting for five resolvers
+        if (before != null) {
+            hostCache[hostname] = CachedHostProtocol(before, System.currentTimeMillis() - 14 * 60_000L) // asked again in a minute
+            return before
+        }
+        // None of the resolvers could be reached a moment ago (offline, or a network that blocks them): each of them costs up to
+        // 8 seconds, and every new connection waited for all five again
+        if (System.currentTimeMillis() < dohDownUntil) return Dns.SYSTEM.lookup(hostname)
+
         // 3. Real DNS-over-HTTPS (the phone's DNS is blocked or broken): ask public resolvers over HTTPS by IP
         ServerState.warn("Direct DNS failed for $hostname - asking DNS-over-HTTPS resolvers...")
         for ((providerName, endpoint) in DOH_ENDPOINTS) {
@@ -103,7 +119,7 @@ object AdaptiveHostDns : Dns {
         if (lastDohAnswerAt >= startedAt) {
             if (failedHosts.size > 2_000) failedHosts.clear()
             failedHosts[hostname] = System.currentTimeMillis()
-        }
+        } else dohDownUntil = System.currentTimeMillis() + DOH_PAUSE_MS
         // let the caller see the system error
         return Dns.SYSTEM.lookup(hostname)
     }
@@ -118,6 +134,8 @@ object AdaptiveHostDns : Dns {
     private val failedHosts = ConcurrentHashMap<String, Long>()
     private const val NEGATIVE_TTL_MS = 60_000L
     @Volatile private var lastDohAnswerAt = 0L
+    @Volatile private var dohDownUntil = 0L
+    private const val DOH_PAUSE_MS = 20_000L
 
     private val DOH_ENDPOINTS = listOf(
         "Cloudflare" to "https://1.1.1.1/dns-query",
@@ -163,7 +181,9 @@ object AdaptiveHostDns : Dns {
                             ?.takeIf { !it.isAnyLocalAddress && !it.isLoopbackAddress }?.let { out.add(it) }
                     }
                 }
-            } catch (_: Exception) { /* next record type / resolver */ }
+            } catch (_: java.io.IOException) {
+                break // this resolver cannot be reached: its second question would only wait as long again
+            } catch (_: Exception) { /* next record type */ }
         }
         // IPv4 first: most phones' IPv6 routes to these sites are poor
         return out.sortedByDescending { it is Inet4Address }

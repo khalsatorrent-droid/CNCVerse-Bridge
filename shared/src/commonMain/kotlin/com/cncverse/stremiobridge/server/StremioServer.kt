@@ -51,6 +51,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import java.net.BindException
 import java.net.InetSocketAddress
@@ -118,7 +119,7 @@ class LoadedApiList : java.util.concurrent.CopyOnWriteArrayList<MainApiWrapper>(
  */
 object StremioServer {
 
-    private var engine: EmbeddedServer<*, *>? = null
+    @Volatile private var engine: EmbeddedServer<*, *>? = null
     private var activePort: Int = 8080
     val isRunning: Boolean get() = engine != null
 
@@ -469,8 +470,21 @@ object StremioServer {
         encodedCatalogs.clear()
     }
 
-    suspend fun start(port: Int = 8080, cacheDir: String? = null): Int {
+    /** Stops under way: a start waits for them, or it finds the port still taken and moves to another one. */
+    private val closing = java.util.concurrent.atomic.AtomicInteger()
+
+    private val startLock = kotlinx.coroutines.sync.Mutex()
+    /** How often the server was stopped: a restart that was overtaken by a stop knows it. */
+    private val stops = java.util.concurrent.atomic.AtomicInteger()
+
+    // (one at a time: two starts at once - the app and the watchdog - both found no server and brought up two)
+    suspend fun start(port: Int = 8080, cacheDir: String? = null): Int = startLock.withLock { startNow(port, cacheDir) }
+
+    private suspend fun startNow(port: Int, cacheDir: String?): Int {
+        var waited = 0
+        while (closing.get() > 0 && waited < 10_000) { delay(100); waited += 100 }
         if (engine != null) return activePort
+        MediaServer.resume()
         if (cacheDir != null) {
             loadConfig(cacheDir)
             // loadConfig does nothing the second time: what stop() ended has to be started again here
@@ -507,16 +521,19 @@ object StremioServer {
 
     /** Starts the web server again on the same port without touching the rest (extensions, tunnel, caches). */
     fun restartEngine() {
+        val before = stops.get()
         runCatching { engine?.stop(0, 500) }
         engine = null
         // the port is not always free the instant the old server has stopped: a few tries instead of giving up at the first
         var last: Throwable? = null
         for (attempt in 1..5) {
+            if (stops.get() != before) return
             try {
                 engine = embeddedServer(CIO, port = activePort, host = "0.0.0.0") {
                     setupPlugins()
                     setupRoutes()
                 }.start(wait = false)
+                if (stops.get() != before) { runCatching { engine?.stop(0, 500) }; engine = null; return } // Stop was pressed meanwhile
                 ServerState.info("Web server started again on port $activePort")
                 return
             } catch (t: Throwable) {
@@ -529,12 +546,19 @@ object StremioServer {
     }
 
     fun stop() {
+        closing.incrementAndGet()
+        stops.incrementAndGet()
+        try { stopNow() } finally { closing.decrementAndGet() }
+    }
+
+    private fun stopNow() {
         stopPeriodicRefreshJob()
-        com.cncverse.stremiobridge.tunnel.CloudflaredManager.stopTunnel()
+        com.cncverse.stremiobridge.tunnel.CloudflaredManager.stopTunnel(withBridge = true)
         com.cncverse.stremiobridge.cache.StreamCacheManager.shutdown()
         MediaServer.shutdown()
-        engine?.stop(0, 500)
+        val e = engine
         engine = null
+        e?.stop(0, 500)
         ServerState.info("Stremio server stopped")
     }
 
