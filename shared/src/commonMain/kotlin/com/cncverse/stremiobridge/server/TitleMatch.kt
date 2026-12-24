@@ -311,21 +311,105 @@ object TitleMatch {
      * each season on its own and leave the episodes' season empty); [absolute] is the running number (all earlier seasons +
      * this one) for pages that number the whole show in one list.
      */
-    fun findSeriesEpisode(episodes: List<MediaInfoEpisode>?, season: Int, episode: Int, entrySeason: Int?, absolute: Int?): MediaInfoEpisode? {
+    fun findSeriesEpisode(episodes: List<MediaInfoEpisode>?, season: Int, episode: Int, entrySeason: Int?, absolute: Int?, tmdbCounts: Map<Int, Int>? = null): MediaInfoEpisode? {
         val list = episodes.orEmpty()
         if (list.isEmpty()) return null
         val noSeasons = list.all { it.season == null }
-        fun effSeason(e: MediaInfoEpisode) = e.season ?: seasonOfEpisodeName(e.name) ?: (if (noSeasons) entrySeason else null) ?: 1
-        list.firstOrNull { effSeason(it) == season && numberOf(it) == episode }?.let { return it }
+        fun number(e: MediaInfoEpisode) = numberOf(e) ?: inLink(e.dataUrl)?.second
+        fun effSeason(e: MediaInfoEpisode) = e.season ?: seasonOfEpisodeName(e.name) ?: inLink(e.dataUrl)?.first ?: (if (noSeasons) entrySeason else null) ?: 1
+        // One number several times: the extension put all seasons in one list and left out which is which (or called them all
+        // "season 1"). The first "episode 4" of such a list was taken for season 1 - on a page that starts with the newest season
+        // it is the newest season's.
+        if (repeats(list)) {
+            val linked = list.map { inLink(it.dataUrl)?.first }
+            if (linked.all { it != null } && linked.distinct().size > 1)
+                return list.indices.firstOrNull { linked[it] == season && number(list[it]) == episode }?.let { list[it] }
+            val parts = parts(list)
+            bySeasonSize(parts, tmdbCounts)?.let { bySeason -> return bySeason[season]?.firstOrNull { number(it) == episode } }
+            if (season == 1 && parts.size > 1 && countsDown(list)) return parts.last().firstOrNull { effSeason(it) == 1 && number(it) == episode }
+        }
+        list.firstOrNull { effSeason(it) == season && number(it) == episode }?.let { return it }
         // a season's own entry ("The Boys Season 4") whose episodes the extension labels "season 1", because it is the only one there
-        if (entrySeason == season && season > 1 && list.all { effSeason(it) == 1 }) list.firstOrNull { numberOf(it) == episode }?.let { return it }
+        if (entrySeason == season && season > 1 && list.all { effSeason(it) == 1 }) list.firstOrNull { number(it) == episode }?.let { return it }
         // a one-list page of the whole show
-        if (absolute != null && season > 1) list.firstOrNull { effSeason(it) == 1 && numberOf(it) == absolute }?.let { return it }
+        if (absolute != null && season > 1) list.firstOrNull { effSeason(it) == 1 && number(it) == absolute }?.let { return it }
         // no numbers at all: the position, on a page that is this season (or the only season)
-        if (list.all { numberOf(it) == null } && (entrySeason == season || (season == 1 && entrySeason == null))) {
+        if (list.all { number(it) == null } && (entrySeason == season || (season == 1 && entrySeason == null))) {
             return ordered(list).getOrNull(episode - 1)
         }
         return null
+    }
+
+    private val LINK_SXE = listOf(
+        Regex("(?<![a-z0-9])s(?:eason)?[ _.=/-]*0*([0-9]{1,2})[ _./-]*e(?:p(?:isode)?)?[ _.=/-]*0*([0-9]{1,4})(?![0-9])"),
+        Regex("(?<![a-z0-9])(?<![0-9]\\.)0*([1-9][0-9]?)x0*(?!26[45])([0-9]{1,3})(?![0-9a-z])"), // (not "5.1x264")
+    )
+    private val LINK_SEASON = Regex("(?<![a-z0-9])(?:season|saison|temporada|staffel|sezon)(?:_?number)?[\"' ]*[:=/_-]+[\"' ]*0*([0-9]{1,2})(?![0-9])")
+    private val inLinks = Remembered<Pair<Int?, Int?>>(4_000)
+
+    /** Season and episode as the episode's own link writes them (".../the-boys-3x4/", "...S03E04...", "season-3/episode-4"); null when it does not, or names several. */
+    internal fun inLink(dataUrl: String): Pair<Int?, Int?>? {
+        if (dataUrl.length > 4_000) return null
+        return inLinks.of(dataUrl) {
+            val t = it.lowercase()
+            val both = LINK_SXE.flatMap { rx -> rx.findAll(t).map { m -> m.groupValues[1].toInt() to m.groupValues[2].toInt() } }.distinct()
+            if (both.size == 1) both[0].first to both[0].second
+            else if (both.isNotEmpty()) null to null
+            else LINK_SEASON.findAll(t).map { m -> m.groupValues[1].toInt() }.distinct().toList().singleOrNull() to null
+        }.takeIf { it.first != null || it.second != null }
+    }
+
+    /** True when a season of [list] has the same episode number twice (subbed and dubbed lists apart). */
+    fun repeats(list: List<MediaInfoEpisode>): Boolean {
+        val seen = HashSet<Triple<Int, Int, String?>>()
+        return list.any { e -> numberOf(e)?.let { n -> !seen.add(Triple(e.season ?: seasonOfEpisodeName(e.name) ?: 1, n, e.variant)) } == true }
+    }
+
+    private val KIND_RX = Regex("(?<![0-9])(?:360|480|540|720|1080|2160)p?(?![0-9])|4k|(?<![a-z])(?:dub|sub|hindi|english|tamil|telugu|japanese|korean)(?:bed|s)?(?![a-z])")
+
+    private fun countsDown(list: List<MediaInfoEpisode>): Boolean {
+        val n = list.mapNotNull { numberOf(it) }
+        return n.zipWithNext().count { (a, b) -> b == a - 1 } > n.zipWithNext().count { (a, b) -> b == a + 1 }
+    }
+
+    /** The list cut where its numbers start again. */
+    private fun parts(list: List<MediaInfoEpisode>): List<List<MediaInfoEpisode>> {
+        val down = countsDown(list)
+        val out = ArrayList<MutableList<MediaInfoEpisode>>()
+        var last: Int? = null
+        for (e in list) {
+            val n = numberOf(e)
+            val again = n != null && last != null && (if (down) n >= last else n <= last)
+            if (out.isEmpty() || again) out += ArrayList<MediaInfoEpisode>()
+            out.last() += e
+            if (n != null) last = n
+        }
+        return out
+    }
+
+    /**
+     * Which season each part is, when the parts are as long as TMDB's seasons (the last one may still be running). Read forwards or
+     * backwards; where both fit, a list that counts down starts with the newest season. Null when they do not fit: nothing is guessed.
+     */
+    private fun bySeasonSize(parts: List<List<MediaInfoEpisode>>, tmdbCounts: Map<Int, Int>?): Map<Int, List<MediaInfoEpisode>>? {
+        val counts = tmdbCounts?.filterKeys { it > 0 } ?: return null
+        if (parts.size < 2 || parts.size > counts.size || parts.flatten().any { it.variant != null && it.variant != parts[0][0].variant }) return null
+        // the same episodes once per quality or language are not seasons
+        fun kind(e: MediaInfoEpisode) = KIND_RX.findAll((e.name.orEmpty() + " " + e.dataUrl.take(1_500)).lowercase()).map { it.value }.toSet()
+        if (parts.map { kind(it[0]) }.distinct().size > 1) return null
+        fun fits(p: List<List<MediaInfoEpisode>>) = p.withIndex().all { (i, eps) ->
+            val want = counts[i + 1] ?: return@all false
+            val have = eps.mapNotNull { numberOf(it) }.maxOrNull() ?: return@all false
+            if (i == p.size - 1) have <= want + 1 else kotlin.math.abs(have - want) <= 1
+        }
+        val back = parts.reversed()
+        val pick = when (fits(parts) to fits(back)) {
+            true to true -> if (countsDown(parts.flatten())) back else parts
+            true to false -> parts
+            false to true -> back
+            else -> return null
+        }
+        return pick.withIndex().associate { (i, eps) -> i + 1 to eps }
     }
 }
 

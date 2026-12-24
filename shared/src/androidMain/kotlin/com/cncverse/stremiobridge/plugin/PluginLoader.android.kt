@@ -25,6 +25,7 @@ import com.cncverse.stremiobridge.server.SearchResult
 import com.cncverse.stremiobridge.server.StremioServer
 import com.cncverse.stremiobridge.state.LoadedPluginInfo
 import com.cncverse.stremiobridge.state.ServerState
+import com.cncverse.stremiobridge.state.replaceWith
 import dalvik.system.PathClassLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -171,12 +172,8 @@ actual class PluginLoader(private val context: Context) {
                     // Written under another name and moved into place: closed by the system half-way, the app kept the half-written
                     // file (it is newer than the extension), and the extension failed to load at every start until its next update
                     val part = File(dexFile.parentFile, "${dexFile.name}.part")
-                    java.nio.file.Files.copy(
-                        zip.getInputStream(dexEntry),
-                        part.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING
-                    )
-                    java.nio.file.Files.move(part.toPath(), dexFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                    zip.getInputStream(dexEntry).use { from -> part.outputStream().use { from.copyTo(it) } }
+                    dexFile.replaceWith(part)
                 }
             }
 

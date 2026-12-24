@@ -1456,7 +1456,7 @@ object StremioServer {
                 .map { st ->
                     try {
                         // Media server: links that need a Referer / Cookie are fetched by this bridge and cached here
-                        LocalRelay.rewriteStream(MediaServer.rewrite(withStreamBase(st), base, forWeb, runtimeGuess), base)
+                        LocalRelay.rewriteStream(MediaServer.rewrite(withStreamBase(st, base), base, forWeb, runtimeGuess), base)
                     } catch (e: Throwable) {
                         ServerState.warn("[Request] could not prepare a link (${st.info?.addonName}): ${e.javaClass.simpleName}: ${e.message}")
                         st
@@ -1947,20 +1947,40 @@ object StremioServer {
     /** Paths of the bridge's own relay endpoints (links that point back at this server). */
     private val RELAY_PATH = Regex("^https?://([^/:]+)(?::[0-9]+)?(/(proxy/|decrypt|init_decrypt).*)$")
 
+    /** The two links the extension loaders make: "…/proxy/subtitle?url=…" and "…/proxy/mpd/manifest.m3u8?d=…". */
+    private val LOADER_PATH = Regex("^/proxy/(?:subtitle\\?url=|mpd/manifest\\.m3u8\\?d=)")
+
+    /** True for a relay link of this bridge, also one made under an address it no longer has (an ended tunnel, last week's home address). */
+    private fun isOwnRelayLink(u: String, host: String, path: String): Boolean =
+        ServerState.isOwnUrl(u) || LOADER_PATH.containsMatchIn(path) &&
+            (host.endsWith(".trycloudflare.com", true) || LinkUrl.port(u) == ServerState.serverPort && (MediaServer.isPrivateHostOf(u) || MediaServer.isLoopbackUrl(u)))
+
+    /** Where a client that reached this bridge at [base] gets its relay links: a fixed address, the tunnel's direct one, or [base] itself. */
+    fun relayBase(base: String): String {
+        ServerState.streamBaseUrl?.let { return it }
+        val direct = ServerState.directTunnelUrl
+        if (direct != null && LinkUrl.host(base) == LinkUrl.host(ServerState.activeTunnelUrl.value)) return direct.trimEnd('/')
+        return base.trimEnd('/')
+    }
+    fun relayBase(call: ApplicationCall): String = relayBase(call.mediaBaseForRequest())
+
     /**
-     * Points the bridge's own relay links at [ServerState.streamBaseUrl] (the server IP) - also
-     * links cached earlier under the domain. Extension links to other sites are untouched.
+     * Points the bridge's own relay links (an extension's subtitles, DASH channels and films with a key) at the address the client
+     * asking now uses. They carry the address of the moment the extension answered: in a saved list that could be a tunnel that has
+     * ended since, or the home address for a player outside - its subtitles and DASH links then did not open. Links to other sites
+     * are untouched.
      */
-    private fun withStreamBase(s: StremioStream): StremioStream {
-        val base = ServerState.streamBaseUrl ?: return s
+    internal fun withStreamBase(s: StremioStream, clientBase: String): StremioStream {
+        if (clientBase.isBlank() && ServerState.streamBaseUrl == null) return s
+        val base = relayBase(clientBase)
         fun fix(u: String?): String? {
             val m = u?.let { RELAY_PATH.matchEntire(it) } ?: return u
             // Only links back to this bridge; another site's own /proxy/ path is left alone
-            if (u == null || !ServerState.isOwnUrl(u)) return u
-            return base + m.groupValues[2]
+            return if (isOwnRelayLink(u, m.groupValues[1], m.groupValues[2])) base + m.groupValues[2] else u
         }
-        val subs = s.subtitles?.map { it.copy(url = fix(it.url) ?: it.url) }
-        return s.copy(url = fix(s.url), subtitles = subs)
+        val subs = s.subtitles?.map { t -> val f = fix(t.url); if (f == null || f == t.url) t else t.copy(url = f) }
+        val url = if (s.info?.linkType == "UPSTREAM" && ServerState.streamBaseUrl == null) s.url else fix(s.url)
+        return if (url == s.url && subs == s.subtitles) s else s.copy(url = url, subtitles = subs)
     }
 
     private suspend fun ApplicationCall.respondSubtitles() {
@@ -1971,7 +1991,7 @@ object StremioServer {
             respond(StremioSubtitleResponse(emptyList()))
             return
         }
-        val streams = withContext(pluginDispatcher) { buildStreams(type, id) }
+        val streams = mediaBaseForRequest().let { b -> withContext(pluginDispatcher) { buildStreams(type, id) }.map { withStreamBase(it, b) } }
         val subtitles = SubtitleTools.process(streams.flatMap { it.subtitles ?: emptyList() }.distinctBy { it.id }, streamPrefs, mediaBaseForRequest(), isAnime(type, id))
 
         respond(StremioSubtitleResponse(subtitles.map { it.copy(id = cleanText(it.id) ?: "", lang = cleanText(it.lang) ?: "", url = cleanText(it.url) ?: "") }))
@@ -2593,7 +2613,7 @@ object StremioServer {
             // in an extension's local server (127.0.0.1) has to be prepared, since the player cannot reach it.
             // (or a host that refuses the link without the extension's headers: the bridge fetches it with them)
             val needsHelp = needsHeaders || com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(st.url)
-            if (!needsHelp) st else LocalRelay.rewriteStream(MediaServer.rewrite(withStreamBase(st), base, false, 4), base)
+            if (!needsHelp) st else LocalRelay.rewriteStream(MediaServer.rewrite(withStreamBase(st, base), base, false, 4), base)
         }
         catch (e: Throwable) { ServerState.warn("[Music] could not prepare a link: ${e.javaClass.simpleName}: ${e.message}"); st }
 
@@ -3461,7 +3481,7 @@ object StremioServer {
             "4320p", "2160p" -> "2160p"
             "1440p", "1080p" -> "1080p"
             "720p" -> "720p"
-            "576p", "480p" -> "480p"
+            "576p", "540p", "480p" -> "480p"
             "360p", "240p", "144p", "180p" -> "360p"
             else -> "other"
         }
@@ -3469,11 +3489,13 @@ object StremioServer {
     /** Returns true if the stream name/title indicates a CAM / TeleSync / Screener recording. */
     fun isCamStream(stream: StremioStream): Boolean {
         val text = "${stream.name.orEmpty()} ${stream.title.orEmpty()}".uppercase()
+        // (the film "Cam" is not a cinema recording: its own title does not count)
+        val own = stream.info?.metadataTitle?.trim()?.uppercase()?.takeIf { CAM_RX.containsMatchIn(it) }
         // No bare "TS"/"SCR": they match MPEG-TS / HLS ".ts" segments and language tags.
-        return CAM_RX.containsMatchIn(text)
+        return CAM_RX.containsMatchIn(if (own != null) text.replace(Regex("\\b" + Regex.escape(own) + "\\b"), " ") else text)
     }
 
-    private val CAM_RX = Regex("\\b(CAM|CAMRIP|CAM-RIP|HDCAM|HD-CAM|TELESYNC|HDTS|HD-TS|SCREENER|DVDSCR|DVDSCREENER)\\b")
+    private val CAM_RX = Regex("\\b(CAM|CAMRIP|CAM-RIP|HDCAM|HD-CAM|HQCAM|HQ-CAM|TELESYNC|HDTS|HD-TS|HQTS|HQ-TS|HDTC|HD-TC|TELECINE|PREDVD|PRE-DVD|PREDVDRIP|PRE-DVDRIP|SCREENER|DVDSCR|DVD-SCR|DVDSCREENER)\\b")
 
     /** Resolution tiers the configure page lets users pick; anything else is never filtered out. */
     private val SELECTABLE_RESOLUTIONS = setOf("2160p", "1080p", "720p", "480p", "360p")
@@ -4668,6 +4690,9 @@ object StremioServer {
             }
         }
 
+        // TMDB's season sizes, asked for only when a page has the same episode numbers several times (see TitleMatch.repeats)
+        var seasonSizes: Map<Int, Int>? = null
+
         fun accept(c: SearchResult, mi: MediaInfo): GenericMatch? {
             val verdict = idVerdict(mi)
             if (verdict == false) {
@@ -4716,7 +4741,7 @@ object StremioServer {
                 return null
             }
             if (verdict == null && c.url in byIdOnly && (my == null || year == null || kotlin.math.abs(my - year) > 1)) return null
-            val ep = TitleMatch.findSeriesEpisode(mi.episodeList, season!!, episode!!, entrySeason, absoluteEpisodes[id])
+            val ep = TitleMatch.findSeriesEpisode(mi.episodeList, season!!, episode!!, entrySeason, absoluteEpisodes[id], seasonSizes)
             if (ep == null) {
                 noEpisode = true
                 ServerState.debug("[${api.name}] '${c.name}' has no S${season}E$episode")
@@ -4730,6 +4755,7 @@ object StremioServer {
             tried.addAll(todo.map { it.url })
             for (pair in todo.chunked(2)) {
                 val infos = coroutineScope { pair.map { c -> async { c to loadInfo(c.url) } }.awaitAll() }
+                if (isEpisode && seasonSizes == null && parsed != null && infos.any { (_, mi) -> mi != null && TitleMatch.repeats(mi.episodeList) }) seasonSizes = tmdbAllSeasonCounts(parsed)
                 val accepted = infos.mapNotNull { (c, mi) -> mi?.let { accept(c, it)?.let { m -> m to idVerdict(it) } } }
                 val pick = accepted.firstOrNull { it.second == true } ?: accepted.firstOrNull()
                 if (pick != null) {
@@ -4760,6 +4786,7 @@ object StremioServer {
                 tried += u
                 val mi = loadInfo(u) ?: continue
                 if (idVerdict(mi) != true) { ServerState.debug("[${api.name}] id link $u did not confirm the id"); continue }
+                if (isEpisode && seasonSizes == null && parsed != null && TitleMatch.repeats(mi.episodeList)) seasonSizes = tmdbAllSeasonCounts(parsed)
                 val m = accept(SearchResult(mi.name.ifBlank { title }, u, null, type, mi.year), mi) ?: continue
                 ServerState.debug("[${api.name}] Match: '${m.match.name}' (by id, no search)")
                 MatchMemory.put(memKey, m.match.url, m.match.name)

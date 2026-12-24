@@ -1,5 +1,6 @@
 package com.cncverse.stremiobridge.repo
 
+import com.cncverse.stremiobridge.state.replaceWith
 import com.cncverse.stremiobridge.model.CncRepository
 import com.cncverse.stremiobridge.model.SitePlugin
 import com.cncverse.stremiobridge.state.ServerState
@@ -256,12 +257,7 @@ object PluginRepository {
                     // Verified bytes → temp file → rename: the plugin file is never half-written
                     val tmp = File(dir, "$fileName.part")
                     tmp.writeBytes(bytes)
-                    try {
-                        java.nio.file.Files.move(tmp.toPath(), destFile.toPath(),
-                            java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
-                    } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-                        java.nio.file.Files.move(tmp.toPath(), destFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
-                    }
+                    destFile.replaceWith(tmp)
                     ServerState.info("Downloaded '${plugin.name}' (${bytes.size / 1024} KB)")
                     return@withContext destFile
                 } catch (e: Exception) {

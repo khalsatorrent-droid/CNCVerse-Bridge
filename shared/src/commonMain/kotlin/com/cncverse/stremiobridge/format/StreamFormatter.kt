@@ -300,9 +300,14 @@ object StreamVariables {
 
     private fun rx(p: String) = Regex("(?<![A-Za-z0-9])(?:$p)(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
 
-    private val RES_RX = Regex("(?<![0-9])(4320|2160|1440|1080|720|576|480|360|240)[pi](?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
+    // ("1080p60" / "1080p50fps" too: the frame rate behind the "p" made such a link one of unknown quality)
+    private val RES_RX = Regex("(?<![0-9])(4320|2160|1440|1080|720|576|540|480|360|240)[pi](?:24|25|30|48|50|60|120)?(?:fps)?(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
     private val UHD_RX = rx("4k|uhd")
-    internal val SIZE_RX = Regex("(?<![A-Za-z0-9.])(\\d+(?:[.,]\\d+)?)\\s?(TB|TiB|GB|GiB|MB|MiB)(?![A-Za-z])", RegexOption.IGNORE_CASE)
+    private val FHD_RX = rx("fhd|full[ ._-]?hd")
+    /** "1920x1080", "3840 x 1600" (a wide picture is lower than its class: the width tells it). */
+    private val FRAME_RX = Regex("(?<![A-Za-z0-9])(\\d{3,4})\\s?[x×]\\s?(\\d{3,4})(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
+    // (after a dot only where the dot belongs to the name: "WEB-DL.1.2GB", not the end of another number)
+    internal val SIZE_RX = Regex("(?<![A-Za-z0-9])(?<![0-9]\\.)(\\d+(?:[.,]\\d+)?)\\s?(TB|TiB|GB|GiB|MB|MiB)(?![A-Za-z])", RegexOption.IGNORE_CASE)
     private val SXE_RX = Regex("(?<![A-Za-z0-9])S(\\d{1,2})\\s?E(\\d{1,4})(?![0-9])", RegexOption.IGNORE_CASE)
 
     private val QUALITY_TAGS = listOf(
@@ -314,6 +319,9 @@ object StreamVariables {
         "DVDRip" to rx("dvd-?rip"),
         "HDTV" to rx("hdtv"),
         "HDTC" to rx("hd-?tc"),
+        "HDTS" to rx("hd-?ts|hq-?ts|telesync"),
+        "PreDVD" to rx("pre-?dvd(?:-?rip)?"),
+        "SCR" to rx("dvd-?scr|web-?scr|screener"),
         "CAM" to rx("cam|cam-?rip|hd-?cam"),
     )
     private val VISUAL_TAGS = listOf(
@@ -343,13 +351,15 @@ object StreamVariables {
         "AAC" to rxAudio("aac"),
         "OPUS" to rxAudio("opus"),
     )
-    private val CHANNEL_RX = Regex("(?<![0-9.])(7\\.1|5\\.1|2\\.0)(?![0-9])")
+    // (not the "5.1" of "5.1 GB")
+    private val CHANNEL_RX = Regex("(?<![0-9.])(7\\.1|5\\.1|2\\.0)(?![0-9])(?!\\s?[KMGT]i?B)", RegexOption.IGNORE_CASE)
     private const val MAX_LANGUAGES = 5
 
     /** The audio languages of a stream: its own tracks (read from the stream), then the ones its names mention. */
     fun languagesOf(stream: StremioStream): List<String> {
         val text = listOfNotNull(stream.info?.linkName ?: stream.title, stream.name?.substringBeforeLast('\n', "")?.takeIf { it.isNotBlank() }, stream.name).joinToString(" ")
-        return (stream.info?.audioLanguages.orEmpty() + LANGUAGES.filter { (_, r) -> r.containsMatchIn(text) }.map { it.first }).distinct()
+        val spoken = SUBTITLE_LANGUAGE_RX.replace(text, " ")
+        return (stream.info?.audioLanguages.orEmpty() + LANGUAGES.filter { (_, r) -> r.containsMatchIn(spoken) }.map { it.first }).distinct()
     }
 
     private val LANGUAGES = listOf(
@@ -358,6 +368,11 @@ object StreamVariables {
         "German", "Italian", "Portuguese", "Russian", "Arabic", "Turkish", "Thai", "Indonesian", "Vietnamese",
         "Filipino", "Tagalog", "Polish", "Dutch", "Swedish", "Persian", "Hebrew", "Greek", "Ukrainian",
     ).map { it to rx(it) }
+
+    /** "English Subbed", "[English Sub]", "Subtitles: English": the language of the subtitles, not of the sound. */
+    private val SUBTITLE_LANGUAGE_RX = LANGUAGES.joinToString("|") { it.first }.let { l ->
+        Regex("(?<![A-Za-z0-9])(?:(?:$l)[ ._-]?(?:(?:hard|soft)[ ._-]?)?sub(?:s|bed|titles?|titled)?(?!\\w|\\s?:)|sub(?:s|titles?)?\\s?:\\s?(?:$l)(?:\\s?[,/&+]\\s?(?:$l))*)(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
+    }
 
     private fun tags(text: String, table: List<Pair<String, Regex>>, firstOnly: Boolean = false): List<String> {
         val found = table.filter { (_, r) -> r.containsMatchIn(text) }.map { it.first }
@@ -374,13 +389,18 @@ object StreamVariables {
     private fun resolutionFrom(quality: Int?, vararg texts: String?): String? {
         if (quality != null && quality > 0) return when {
             quality >= 4320 -> "4320p"; quality >= 2160 -> "2160p"; quality >= 1440 -> "1440p"
-            quality >= 1080 -> "1080p"; quality >= 720 -> "720p"; quality >= 576 -> "576p"
+            quality >= 1080 -> "1080p"; quality >= 720 -> "720p"; quality >= 576 -> "576p"; quality >= 540 -> "540p"
             quality >= 480 -> "480p"; quality >= 360 -> "360p"; else -> "${quality}p"
         }
         for (t in texts) {
             if (t.isNullOrBlank()) continue
             RES_RX.find(t)?.let { return it.groupValues[1] + "p" }
             if (UHD_RX.containsMatchIn(t)) return "2160p"
+            if (FHD_RX.containsMatchIn(t)) return "1080p"
+            FRAME_RX.find(t)?.let { m ->
+                val w = m.groupValues[1].toInt(); val h = m.groupValues[2].toInt()
+                if (w > h && w >= 426) return when { w >= 3200 || h >= 2000 -> "2160p"; w >= 2400 -> "1440p"; w >= 1700 || h >= 1000 -> "1080p"; w >= 1100 || h >= 700 -> "720p"; w >= 700 -> "480p"; else -> "360p" }
+            }
         }
         return null
     }
@@ -552,7 +572,8 @@ object StreamVariables {
         // "HDR"), so reading it labelled every unlabelled link 4K/HDR. Source type and
         // languages describe the whole release, so those may still use it.
         val resolution = resolutionOf(stream)
-        val linkOnly = linkText.orEmpty()
+        // (the file's name in the link is the link's own text too: "Play" with .../Movie.2160p.HDR.HEVC.mkv)
+        val linkOnly = listOfNotNull(linkText, fileNameOf(stream)?.takeIf { it != linkText }).joinToString(" ")
         val quality = tags(linkOnly, QUALITY_TAGS, firstOnly = true).ifEmpty { tags(allText, QUALITY_TAGS, firstOnly = true) }
         val visual = tags(linkOnly, VISUAL_TAGS)
         val encode = tags(linkOnly, ENCODE_TAGS, firstOnly = true)

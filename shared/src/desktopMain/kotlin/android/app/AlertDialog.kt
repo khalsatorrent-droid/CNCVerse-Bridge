@@ -34,7 +34,12 @@ open class Activity : Context() {
 }
 
 /** Base dialog — also the type DialogFragment.getDialog() returns. */
-open class Dialog : DialogInterface {
+open class Dialog(private val dialogContext: Context?, @Suppress("UNUSED_PARAMETER") themeResId: Int) : DialogInterface {
+    constructor() : this(null, 0)
+    constructor(context: Context?) : this(context, 0)
+
+    fun getContext(): Context? = dialogContext
+
     @JvmField var title: CharSequence? = null
     @JvmField var message: CharSequence? = null
     @JvmField var contentView: View? = null

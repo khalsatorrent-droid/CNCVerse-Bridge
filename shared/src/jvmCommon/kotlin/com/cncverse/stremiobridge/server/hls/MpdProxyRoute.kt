@@ -61,13 +61,10 @@ private suspend fun handleMpdProxy(call: ApplicationCall, converter: MpdConverte
             }
         }
 
-        var proxyBase = ServerState.streamBaseUrl ?: ("http://${call.request.host()}:" + (ServerState.serverPort))
-        val activeTunnel = ServerState.directTunnelUrl ?: ServerState.activeTunnelUrl.value
-        if (ServerState.isStremioMode.value && !activeTunnel.isNullOrBlank()) {
-            proxyBase = activeTunnel
-        }
-        // Asked by this device's own media server: everything stays on this device
-        if (call.request.host().let { it == "127.0.0.1" || it == "localhost" }) proxyBase = "http://127.0.0.1:" + ServerState.serverPort
+        // The address the player used (a TV on the home network was sent through the tunnel for every segment while one was open);
+        // asked by this device's own media server: everything stays on this device
+        val proxyBase = if (call.request.host().let { it == "127.0.0.1" || it == "localhost" }) "http://127.0.0.1:" + ServerState.serverPort
+            else com.cncverse.stremiobridge.server.StremioServer.relayBase(call)
         val headerParams = customHeaders.entries.joinToString("") { (key, value) ->
             "&h_${URLEncoder.encode(key, "UTF-8")}=${URLEncoder.encode(value, "UTF-8")}"
         }
@@ -133,6 +130,8 @@ private fun buildClearKey(keyId: String?, key: String?): String? {
     return "$keyId:$key"
 }
 
+private val SRT_TIME_RX = Regex("\\d{1,2}:\\d{2}:\\d{2},\\d{1,3}\\s*-->")
+
 private suspend fun handleSubtitleProxy(call: ApplicationCall) {
     try {
         val destinationUrl = call.request.queryParameters["url"]
@@ -159,10 +158,17 @@ private suspend fun handleSubtitleProxy(call: ApplicationCall) {
         call.response.headers.append(HttpHeaders.AccessControlAllowOrigin, "*")
         call.response.headers.append(HttpHeaders.CacheControl, "no-store")
         
+        // (by what the file is: many subtitle links have no ending, and went out as plain text, which some players do not show)
+        val start = content.take(600).trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+        if (start.startsWith("<!doctype html", true) || start.startsWith("<html", true)) return call.respond(HttpStatusCode.NotFound) // the site's error page
+        val path = decodedUrl.substringBefore('#')
         val contentType = when {
-            decodedUrl.contains(".vtt", ignoreCase = true) -> ContentType.parse("text/vtt")
-            decodedUrl.contains(".srt", ignoreCase = true) -> ContentType.parse("application/x-subrip")
-            decodedUrl.contains(".ass", ignoreCase = true) || decodedUrl.contains(".ssa", ignoreCase = true) -> ContentType.parse("text/x-ssa")
+            start.startsWith("WEBVTT") -> ContentType.parse("text/vtt")
+            start.startsWith("[Script Info]", true) -> ContentType.parse("text/x-ssa")
+            SRT_TIME_RX.containsMatchIn(start) -> ContentType.parse("application/x-subrip")
+            path.contains(".vtt", ignoreCase = true) -> ContentType.parse("text/vtt")
+            path.contains(".srt", ignoreCase = true) -> ContentType.parse("application/x-subrip")
+            path.contains(".ass", ignoreCase = true) || path.contains(".ssa", ignoreCase = true) -> ContentType.parse("text/x-ssa")
             else -> ContentType.Text.Plain
         }
         call.respondText(content, contentType)
