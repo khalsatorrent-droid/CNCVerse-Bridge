@@ -16,6 +16,7 @@ object MusicPrefs {
 
     private const val KEY_SEARCH_S = "KEY_MUSIC_SEARCH_SECONDS"
     private const val KEY_LINK_S = "KEY_MUSIC_LINK_SECONDS"
+    private const val KEY_READY = "KEY_MUSIC_READY_AHEAD"
 
     /** Seconds offered for the two time limits. */
     val SECONDS = listOf(2, 3, 4, 6, 8, 10, 15)
@@ -29,6 +30,11 @@ object MusicPrefs {
     var linkSeconds: Int
         get() = (getExtensionSetting(KEY_LINK_S)?.toIntOrNull() ?: 8).coerceIn(1, 30)
         set(v) = setExtensionSetting(KEY_LINK_S, v.coerceIn(1, 30).toString())
+
+    /** Look up the link of the song that was searched for, and of the next song of an album, before they are tapped. */
+    var readyAhead: Boolean
+        get() = getExtensionSetting(KEY_READY) != "false"
+        set(v) = setExtensionSetting(KEY_READY, if (v) "true" else "false")
 
     /** The sound levels offered: label to rank. */
     val LEVELS: List<Pair<String, Int>> = listOf(

@@ -51,6 +51,7 @@ object BridgeRuntime {
     private var periodicUpdateJob: Job? = null
 
     private val REFRESH_INTERVAL_MS = 30L * 60L * 1000L // 30 minutes
+    private const val IDLE_REFRESH_MS = 3 * 3600_000L - 60_000L
 
     /** The address the system itself uses to reach the internet (nothing is sent): the right one of several networks. */
     private fun routedAddress(): String? = runCatching {
@@ -116,6 +117,7 @@ object BridgeRuntime {
     }
 
     private suspend fun doReloadPlugins() {
+        reloadOwed = false
         initState()
         val installed = withContext(Dispatchers.IO) { PluginInstaller.loadInstalledPlugins(cacheDir) }
         RepoState.setInstalledPlugins(installed)
@@ -160,7 +162,8 @@ object BridgeRuntime {
         watchdogJob?.cancel()
         watchdogJob = appScope?.launch(Dispatchers.IO) {
             while (isActive) {
-                delay(60 * 1000L)
+                // (every minute while somebody watches, every two otherwise)
+                delay(if (PowerUse.inUse) 60_000L else 120_000L)
                 runCatching {
                     if (ServerState.status.value !is ServerStatus.Running) return@runCatching
                     if (!StremioServer.isRunning) {
@@ -210,15 +213,33 @@ object BridgeRuntime {
         installed.forEach { com.cncverse.stremiobridge.state.StreamTracker.ensureSeen(it.internalName, it.displayName) }
     }
 
-    /** Install a plugin and hot-reload it into the running server. */
-    suspend fun installPlugin(ap: AvailablePlugin): Boolean = pluginMutationMutex.withLock {
-        val success = PluginInstaller.installPlugin(ap, cacheDir)
-        if (success) {
-            ServerState.info("Loading installed plugin '${ap.plugin.name}'…")
-            forceReloadPlugins()
+    /**
+     * Install a plugin and hot-reload it into the running server. Several tapped one after the other are all installed first and
+     * loaded once: every one of them used to unload and load every extension of the bridge again.
+     */
+    suspend fun installPlugin(ap: AvailablePlugin): Boolean {
+        changesWaiting.incrementAndGet()
+        var counted = true
+        try {
+            return pluginMutationMutex.withLock {
+                changesWaiting.decrementAndGet(); counted = false
+                val success = PluginInstaller.installPlugin(ap, cacheDir)
+                if (success) reloadOwed = true
+                if (reloadOwed && changesWaiting.get() == 0) {
+                    ServerState.info("Loading installed plugin '${ap.plugin.name}'…")
+                    forceReloadPlugins()
+                }
+                success
+            }
+        } finally {
+            // given up while waiting (the screen was left): the loading the others left to this one is still done
+            if (counted && changesWaiting.decrementAndGet() == 0 && reloadOwed) appScope?.launch(Dispatchers.IO) { if (reloadOwed) reloadAllPluginsSafely() }
         }
-        return success
     }
+
+    /** Installs that wait for their turn, and whether an earlier one left the loading to the last of them. */
+    private val changesWaiting = java.util.concurrent.atomic.AtomicInteger()
+    @Volatile private var reloadOwed = false
 
     /**
      * "Update all": every waiting update is downloaded, then the extensions are loaded once. The button used to install them
@@ -327,10 +348,7 @@ object BridgeRuntime {
         }
         if (toInstall.isEmpty()) return@withLock 0
         ServerState.info("Downloading " + toInstall.size + " extension(s) from " + repoUrl)
-        var ok = 0
-        toInstall.forEach { ap ->
-            if (PluginInstaller.installPlugin(ap, cacheDir)) ok++
-        }
+        val ok = PluginInstaller.installSeveral(toInstall, cacheDir).size
         if (ok > 0) {
             if (disableNewPluginsByDefault) {
                 RepoState.installedPlugins.value
@@ -471,8 +489,7 @@ object BridgeRuntime {
             StremioServer.cleanupDisabledPlugins()
             refreshRunningStatus()
             if (stopped()) return@afterStart
-            // Load every home page (genres + items) once the extensions are there; StremioServer
-            // refreshes them every 30 minutes after that
+            // Load every home page (genres + items) once the extensions are there; after that a page is loaded again when it is opened
             runCatching { StremioServer.preWarmHomepages() }
                 .onFailure { e -> ServerState.warn("Startup pre-warm error: ${e.message}") }
         }
@@ -494,7 +511,11 @@ object BridgeRuntime {
         periodicUpdateJob = appScope?.launch(Dispatchers.IO) {
             // First check after 30 minutes
             delay(REFRESH_INTERVAL_MS)
+            var last = System.currentTimeMillis()
             while (isActive) {
+                // Nobody used the bridge since the last check: every 3 hours is enough (each check downloads the list of every repository)
+                if (PowerUse.lastUse < last && System.currentTimeMillis() - last < IDLE_REFRESH_MS) { delay(REFRESH_INTERVAL_MS); continue }
+                last = System.currentTimeMillis()
                 runCatching {
                     ServerState.info("Periodic update check — refreshing repos…")
                     RepoManager.refreshAllRepos()
@@ -506,11 +527,14 @@ object BridgeRuntime {
                         // reloading the extensions stops their own local servers, and with them a video that plays through one
                         ServerState.info("Extension updates found (${toUpdate.size}) - installing them at the next check, a video is playing now")
                     } else if (toUpdate.isNotEmpty()) {
+                        // while somebody looks for something, unloading the extensions would end the search with nothing
+                        val from = System.currentTimeMillis()
+                        while (System.currentTimeMillis() - PowerUse.lastUse < 60_000L && System.currentTimeMillis() - from < 20 * 60_000L) delay(15_000)
                         ServerState.info("Auto-updating ${toUpdate.size} plugin(s)…")
                         updateAllPlugins()
                         // Updated plugins need fresh home pages now rather than at the
-                        // next 30-minute refresh
-                        runCatching { StremioServer.preWarmHomepages() }
+                        // next refresh (when anybody opens home pages at all)
+                        if (StremioServer.catalogsUsed()) runCatching { StremioServer.preWarmHomepages() }
                             .onFailure { e -> ServerState.warn("Periodic pre-warm error: ${e.message}") }
                     } else {
                         ServerState.info("Periodic check complete — all plugins up to date")

@@ -341,7 +341,7 @@ object Relay {
                     }
                     val head0 = pre
                     val dur = (if (start == 0L && head0 != null && preLen > 0) runCatching { MkvProbe.parse(head0.copyOf(minOf(preLen, 512 * 1024)))?.durationSec }.getOrNull() else null)
-                        ?: MkvProbe.knownDuration(url)
+                        ?: MkvProbe.knownDuration(url) ?: SizeProbe.seconds(url)
                         ?: ((runtimeMin[id] ?: 45) * 60.0)
                     val bitrate = total?.let { it * 8.0 / dur }
                     val choice = decide(id, url, "file", speed, bitrate, System.currentTimeMillis() - t0, how)

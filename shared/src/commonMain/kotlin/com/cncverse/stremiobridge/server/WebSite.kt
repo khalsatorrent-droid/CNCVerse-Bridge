@@ -212,23 +212,24 @@ object WebSite {
 
     private var groupedFrom: List<com.cncverse.stremiobridge.model.StremioMeta>? = null
     private var grouped: List<ChannelGroup> = emptyList()
-    private val NAME_SEP = Regex("[^\\p{L}\\p{N}]+")
 
     private suspend fun channelGroups(): List<ChannelGroup> {
         val all = StremioServer.liveChannels()
         if (all === groupedFrom) return grouped
         val by = LinkedHashMap<String, MutableList<com.cncverse.stremiobridge.model.StremioMeta>>()
         for (m in all) {
-            val key = m.name.lowercase().replace(NAME_SEP, " ").trim()
+            // the same rules as the add-on's combined TV catalog ("Star Plus HD" and "IN: STAR PLUS" are one)
+            val key = TvNames.parse(m.name).key
             if (key.isNotEmpty()) by.getOrPut(key) { mutableListOf() }.add(m)
         }
         grouped = by.map { (key, ms) ->
+            val name = if (ms.size == 1) ms.first().name.trim() else TvNames.shown(ms.map { it.name }).ifEmpty { ms.first().name.trim() }
             ChannelGroup(
-                ms.first().name.trim(), key, letterOf(ms.first().name),
+                name, key, letterOf(name),
                 ms.firstNotNullOfOrNull { m -> (m.poster ?: m.logo)?.takeIf { it.startsWith("http") } },
-                ms.map { it.id }.distinct().take(8),
+                ms.sortedByDescending { TvNames.sharpness(it.name) }.map { it.id }.distinct().take(8),
             )
-        }
+        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name.replace(LEADING_SYMBOLS, "").ifEmpty { it.name } })
         groupedFrom = all
         return grouped
     }
@@ -305,9 +306,8 @@ object WebSite {
             val q = call.request.queryParameters["q"]?.trim().orEmpty().take(100).lowercase()
             val letter = call.request.queryParameters["l"]?.trim().orEmpty().take(1).uppercase()
             val offset = call.request.queryParameters["offset"]?.toIntOrNull()?.coerceAtLeast(0) ?: 0
-            val words = q.split(' ').filter { it.isNotEmpty() }
             val found = channelGroups().filter { c ->
-                (words.isEmpty() || words.all { c.key.contains(it) }) && (letter.isEmpty() || c.letter == letter)
+                (q.isEmpty() || TvNames.found(q, c.name)) && (letter.isEmpty() || c.letter == letter)
             }
             call.json(buildJsonObject {
                 put("total", found.size)

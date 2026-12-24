@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+Every part of the app was tested with simulations (without a phone, so battery use and pop-ups on a real device are not measured). The most important changes since 1.10.78:
+
+### Faster
+- **The list comes sooner.** When only sites that hang are left, the bridge answers instead of waiting for them, and slow sites make room for others after 0.8 seconds (it was 2). With 30 simulated sites and "wait for all" on, the answer came after 18 seconds instead of 29, with every link in it.
+- **Music starts much faster.** The links of the first search result and of the next song of an album are ready before they are tapped (can be switched off in Settings > Music), several extensions are asked at once, and a slow song keeps being looked up when the app gives up on it.
+- **Installing and updating extensions.** Several are downloaded at once and loaded once at the end, not one full reload for each. Background updates wait until nobody has used the bridge for a minute.
+- **Settings opens faster.**
+
+### Bitrates
+- **Files:** worked out from the real size and running time of the file itself (MP4, MKV, WebM, MOV, AVI, TS), no longer from the size in the link's name and the usual length of the film. A season pack's size is no longer taken for one episode's.
+- **Adaptive streams:** also shown for streams with one quality, with separate sound, and for DASH. Playlists with made-up figures are measured; a value that is not exact has a "~" in front.
+- **Music:** the real sound quality is read from the file, so a 128 kbps file named "320kbps", an MP3 named "FLAC" or an unlabelled 30-second sample no longer goes before a better link.
+- Sorting by size and the size limits use the real size too.
+
+### TV channels and stream settings
+- **Combined TV channels:** the same channel written in different ways ("Star Sports 1 HD", "STAR SPORTS-1 (1080p)") is joined far more often, different channels stay apart, the sharpest source comes first, and one source that hangs no longer holds the list.
+- **Always play the highest resolution** now also works for streams with separate sound or subtitles, and avoids formats many devices cannot show when an equal one is there. Wrong resolution labels are put right.
+- **Pixeldrain fast mirror:** checked while the search runs, keeps the original link when the mirror fails.
+- **Block extension pop-ups:** adverts are closed, windows of Cloudflare checks and logins stay open.
+
+### Fixed
+- Encrypted DASH streams: decryption rewritten, more kinds of streams play.
+- Website player: a dead link is skipped at once (it could load for ever), links that need headers play, subtitle times are right in every phone language.
+- MKV files with very many subtitle tracks list all their audio languages.
+- The Extensions screen closed the app when a repository listed the same extension twice.
+- Leaving the Extensions tab no longer stops an install, a removal or a repository that is being added.
+- "Update all" covered the title and the other buttons on phones.
+- The link of a deleted profile went on working, with every extension in it.
+- Merged add-ons also answer titles asked for by TMDB or anime id, and one that hangs no longer holds the list.
+- Stremio Mode could stay switched on without a tunnel.
+
+### Battery
+- Less work while nothing plays: fewer checks, fewer writes, and the Wi-Fi lock is held only while it is needed. The bridge still runs all the time.
+
 ## 1.10.65
 
 - **The first links are not held back any more.** When the time to answer a Stremio request comes, it now gets the links found so far instead of an empty list, and the search keeps running in the background, adding the remaining links to the saved results for the next request. A title opened directly from an extension's own catalogue answers the same way after a short window, so a slow extension with many sources cannot hold the player.

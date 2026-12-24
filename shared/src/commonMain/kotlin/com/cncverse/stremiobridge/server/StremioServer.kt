@@ -353,6 +353,8 @@ object StremioServer {
         val f = catalogsOffMarker ?: return
         runCatching { if (ServerState.disableCatalogsGlobally) f.writeText("1") else f.delete() }
             .onFailure { ServerState.warn("Failed to save global catalog setting: ${it.message}") }
+        // switched on again: the genres (not asked for while they were off) are needed now
+        if (!ServerState.disableCatalogsGlobally && engine != null) manifestRefreshScope.launch { refreshManifestAndHomepages() }
     }
 
     private fun loadDisabledPlugins() {
@@ -813,6 +815,7 @@ object StremioServer {
         intercept(io.ktor.server.application.ApplicationCallPipeline.Call) {
             call.response.header("Access-Control-Allow-Origin", "*")
             call.response.header("Access-Control-Allow-Headers", "*")
+            if (PowerUse.counts(call.request.path())) PowerUse.touch()
 
             // Track the public base URL from the Host header so proxy/admin URLs
             // reflect the domain the client is connecting through (not the LAN IP).
@@ -966,10 +969,14 @@ object StremioServer {
     }
     private val JSON_HEAD = object : io.ktor.http.content.OutgoingContent.NoContent() { override val contentType = ContentType.Application.Json }
 
-    /** Runs [block] as the profile named in the link (/u/{profileId}/…), or as the main profile. */
+    /** Runs [block] as the profile named in the link (/u/{profileId}/…), or as the main profile when there is none in it. */
     private suspend fun ApplicationCall.asProfile(block: suspend () -> Unit) {
         // the NSFW link answers only while it is switched on (never as the main add-on)
-        if (parameters["profileId"] == Profiles.NSFW_ID && !Profiles.nsfwAddon) return respond(HttpStatusCode.NotFound)
+        val asked = parameters["profileId"]
+        if (asked == Profiles.NSFW_ID && !Profiles.nsfwAddon) return respond(HttpStatusCode.NotFound)
+        // the link of a deleted profile stops (it must not turn into the main add-on with every extension);
+        // while profiles are switched off, the links of those kept act as the main add-on
+        if (asked != null && asked != Profiles.NSFW_ID && !Profiles.exists(asked)) return respond(HttpStatusCode.NotFound)
         Profiles.run(Profiles.find(parameters["profileId"])) { block() }
     }
 
@@ -986,6 +993,7 @@ object StremioServer {
 
     /** Serves a catalog request (empty when catalogs are turned off). */
     private suspend fun ApplicationCall.respondCatalog() {
+        lastCatalogUse = System.currentTimeMillis()
         if (ServerState.disableCatalogsGlobally) {
             respond(StremioCatalogResponse(emptyList()))
             return
@@ -1407,7 +1415,7 @@ object StremioServer {
         // a web page (it used to be hidden as "not a file") while the fast mirror it becomes is a seekable file
         // and the mirror's redirect is followed here: the list carries the address of the server that holds the file
         val profiled = if (fast) sorted else filterStreamsByProfile(sorted, p) { why, b, a -> trace.step(why, b, a) }
-        val kept = if (fast) sorted else PixeldrainResolver.resolveAll(profiled.map { pixeldrainBypass(it, p) }).also { trace.step("Pixeldrain link could not be used", profiled, it) }
+        val kept = if (fast) sorted else PixeldrainResolver.resolveAll(profiled, p.pixeldrainBypass).also { trace.step("Pixeldrain link could not be used", profiled, it) }
         // Whatever the settings above did, the list that goes out is sorted by resolution and has nothing below 720p
         val playableHere = if (p.hideHeaderLinks && !MediaServer.prefs.enabled) kept.filterNot { needsHeaders(it) }.also { trace.step("Setting \"Hide links that need headers\"", kept, it) } else kept
         val seekable = if (!fast && p.filterNonSeekable) SeekProbe.dropNonSeekable(playableHere).also { trace.step("Setting \"Hide non-seekable files\" (the server cannot seek or the link is download-only)", playableHere, it) } else playableHere
@@ -1434,10 +1442,12 @@ object StremioServer {
             // the running time gives each link's bitrate (size / time); a slow lookup is skipped, the next request has it cached
             // (looked up together with the files' sizes, which the links' own text rarely gives)
             val skipBitrate = type == "tv" || own.isEmpty()
-            val (runtime, fileSizes) = if (skipBitrate) Pair<Int?, Map<String, Long>>(null, emptyMap()) else coroutineScope {
+            val runtime: Int? = if (skipBitrate) null else coroutineScope {
                 val r = async { withTimeoutOrNull(2_500L) { runtimeSec(type, id) } }
-                val z = async { runCatching { SizeProbe.fill(own, 2_500L) }.getOrDefault(emptyMap()) }
-                r.await() to z.await()
+                val z = async { runCatching { SizeProbe.fill(own, 2_500L) } }
+                val h = async { runCatching { PlaylistRate.await(own, 900L) } }
+                z.await(); h.await()
+                r.await()
             }
             // No answer for the running time: a usual length for the kind of title, and the bitrate is shown with a "~"
             val usualSec = when {
@@ -1449,7 +1459,10 @@ object StremioServer {
             val ownFormatted = com.cncverse.stremiobridge.format.StreamFormatter.applyFor(
                 own,
                 com.cncverse.stremiobridge.format.StreamFormatter.contextFromId(type, id)
-                    .copy(runtimeSec = runtime ?: usualSec, runtimeApprox = runtime == null && usualSec != null, sizes = fileSizes,
+                    .copy(runtimeSec = runtime ?: usualSec, runtimeApprox = runtime == null && usualSec != null,
+                        sizes = own.mapNotNull { s -> SizeProbe.known(s.url)?.let { s.url!! to it } }.toMap(),
+                        seconds = own.mapNotNull { s -> SizeProbe.seconds(s.url)?.let { s.url!! to it } }.toMap(),
+                        rates = own.mapNotNull { s -> s.info?.playlist?.let { p -> PlaylistRate.known(p)?.let { p to it } } }.toMap(),
                         preferredLanguages = p.audioLangs.split(',', '/', '|').mapNotNull { AudioLangs.canonical(it) }),
                 null,
             ).associateBy { it.url ?: it.infoHash ?: it.hashCode().toString() }
@@ -1882,13 +1895,19 @@ object StremioServer {
         },
     )
 
-    private val PIXELDRAIN = Regex("^https?://(?:www\\.)?pixeldrain\\.(?:com|dev|net)/(?:api/file|u)/([A-Za-z0-9_-]+)(?:[/?#].*)?$", RegexOption.IGNORE_CASE)
-
-    /** pixeldrain.com / .dev / .net file links -> https://cdn.pixeldrain.eu.cc/<id> (no hotlink / download limits). */
-    fun pixeldrainBypass(s: StremioStream, p: StreamPrefs): StremioStream {
-        if (!p.pixeldrainBypass) return s
-        val id = s.url?.let { PIXELDRAIN.matchEntire(it) }?.groupValues?.get(1) ?: return s
-        return s.copy(url = "https://cdn.pixeldrain.eu.cc/$id")
+    /**
+     * The checks every link goes through before the list is sent (what resolutions an adaptive playlist holds, which audio tracks
+     * an MKV has, where a mirror link leads) start the moment the link is found: they used to start when the search was over, and
+     * the finished search then waited up to four seconds more for them.
+     */
+    private fun earlyChecks(found: List<StremioStream>) {
+        val p = streamPrefs
+        runCatching {
+            if (p.probeHls || p.splitHls) QualityProbe.early(if (p.hideHlsLinks) emptyList() else found)
+            if (p.readAudioTracks && !p.hideDirectFiles) MkvProbe.early(found)
+            if (!p.hideDirectFiles) SizeProbe.early(found, mkvToo = !p.readAudioTracks)
+            PixeldrainResolver.early(found, p.pixeldrainBypass)
+        }
     }
 
     private val lastRefresh = java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -2140,14 +2159,21 @@ object StremioServer {
         providerCatalogCache.keys.retainAll(currentNames)
     }
 
-    private const val HOME_REFRESH_INTERVAL_MS = 30 * 60_000L
+    private const val HOME_REFRESH_INTERVAL_MS = 24 * 3600_000L
+    /** When a catalog of this bridge was last opened (0: not since the start). */
+    @Volatile private var lastCatalogUse = 0L
 
-    /** Reloads every extension's home page (genres + items) every 30 minutes while the server runs. */
+    /**
+     * Once a day, and only when somebody opened one of the bridge's catalogs since: the home pages' genres are asked for again. A
+     * page that is opened refreshes by itself (see [buildCatalog]). This ran every 30 minutes, day and night, for every installed
+     * extension - hundreds of pages, also for people who only use other catalogs - and cost battery, data and speed.
+     */
     fun startPeriodicRefreshJob() {
         periodicRefreshJob?.cancel()
         periodicRefreshJob = manifestRefreshScope.launch {
             while (isActive) {
                 delay(HOME_REFRESH_INTERVAL_MS)
+                if (System.currentTimeMillis() - lastCatalogUse > HOME_REFRESH_INTERVAL_MS) continue
                 // the refresh asks 30+ extensions' sites at once: while a video is being streamed it waits (at most 15 min) so it does not compete for the connection
                 var waited = 0L
                 while (waited < 15 * 60_000L && MediaServer.isStreaming()) { delay(15_000L); waited += 15_000L }
@@ -2223,6 +2249,8 @@ object StremioServer {
             ServerState.info("🔄 Refreshing home pages & provider manifest catalogs in background…")
             val apis = loadedApis.toList()
             if (apis.isEmpty()) return
+            // catalogs switched off: nobody can open these pages (one is loaded when it is opened after they are switched on again)
+            if (ServerState.disableCatalogsGlobally) { firstCatalogDefs.complete(Unit); return }
 
             // 1. Clear dynamic sections cache on providers so fresh sections are fetched
             apis.forEach { runCatching { it.clearCache() } }
@@ -2253,7 +2281,8 @@ object StremioServer {
             firstCatalogDefs.complete(Unit)
 
             // 3. Pre-warm home page catalogs into newHomePageCache
-            val catalogsToPrewarm = newProviderCatalogs.values.flatten().distinctBy { it.id }
+            val hidden = streamPrefs.disabledCatalogs
+            val catalogsToPrewarm = newProviderCatalogs.values.flatten().distinctBy { it.id }.filter { "${it.type}/${it.id}" !in hidden }
             ServerState.info("🔥 Pre-warming ${catalogsToPrewarm.size} fresh home page(s)…")
             // Home pages are background work: while someone is waiting for a stream search they hold back (at most 3
             // minutes in all per refresh), so the extensions' sites and the device's connections go to the search first
@@ -2301,6 +2330,9 @@ object StremioServer {
     /**
      * Pre-warms every plugin's home page by refreshing manifests and home pages in the background.
      */
+    /** Whether a catalog was opened in the last day (many use the bridge for links only and never open one). */
+    fun catalogsUsed(): Boolean = System.currentTimeMillis() - lastCatalogUse <= HOME_REFRESH_INTERVAL_MS
+
     suspend fun preWarmHomepages() {
         refreshManifestAndHomepages()
     }
@@ -2859,6 +2891,17 @@ object StremioServer {
     private val imdbOfMovie = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /** The IMDb id of a movie or series id (tt as is; tmdb / tvdb through TMDB's external ids), or null. */
+    /** The (type, id) other add-ons know a title by: "tt123" / "tt123:2:5" for a TMDB or anime id; null when it is one already or there is none. */
+    private suspend fun imdbFormOf(type: String, id: String, altId: kotlinx.coroutines.Deferred<String?>): Pair<String, String>? {
+        val ext = ExternalIds.parse(id) ?: return null
+        if (ext.scheme == "imdb") return null
+        val known = if (ext.scheme == "tmdb") id else altId.await() ?: return null
+        val e = ExternalIds.parse(known) ?: return null
+        val t = if (type == "movie" && e.episode == null) "movie" else "series"
+        val tt = (if (e.scheme == "imdb") e.key else withTimeoutOrNull(8_000L) { runCatching { imdbOfAny(t, e) }.getOrNull() }) ?: return null
+        return t to (if (e.episode != null) "$tt:${e.season ?: 1}:${e.episode}" else tt)
+    }
+
     private suspend fun imdbOfAny(type: String, ext: ExternalId): String? {
         if (ext.scheme == "imdb") return ext.key
         if (type != "movie") return imdbIdOf(ext)
@@ -3188,6 +3231,8 @@ object StremioServer {
     private suspend fun buildAllTv(search: String?, skip: Int, merge: Boolean = true): List<StremioMeta> {
         if (skip > 0) return emptyList()
         val defs = tvSources()
+        // Pages that have become old are loaded again in the background, this list goes out at once (opening a page refreshes it)
+        streamSearchScope.launch { for (d in defs) if (homePageCatalogCache["tv:${d.id}:null"]?.isNotEmpty() == true) runCatching { buildCatalog("tv", d.id, null, 0, null) } }
         // a source whose first page is not loaded yet is loaded now (each one is cached by buildCatalog), all at the same time
         coroutineScope {
             defs.filter { d -> homePageCatalogCache.keys.none { it.startsWith("tv:${d.id}:") } }.map { d ->
@@ -3204,8 +3249,7 @@ object StremioServer {
         }
         val merged = if (merge) cache.merged else cache.metas
         if (search.isNullOrBlank()) return merged
-        val words = normalizeTitle(search).split(' ').filter { it.isNotEmpty() }
-        return merged.filter { m -> val n = m.name.lowercase(); words.all { n.contains(it) } }.take(200)
+        return merged.filter { m -> TvNames.found(search, m.name) }.take(200)
     }
 
 
@@ -3213,40 +3257,11 @@ object StremioServer {
     private const val TV_GROUP_KEY = "cnc_tvgroup"
     /** Group id -> the ids of the channels it merges (filled when the catalog is built; rebuilt on demand after a restart). */
     private val tvGroupMembers = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
-    private val TV_BRACKETS = Regex("[\\[(].*?[\\])]")
-    private val TV_QUALITY_WORDS = Regex("\\b(hd|fhd|uhd|sd|hq|4k|hevc|hdr|h264|h265|x264|x265|1080p|720p|480p|360p|50fps|60fps|epg|stb)\\b")
-    private val TV_NON_ALNUM = Regex("[^\\p{L}\\p{N}]+")
-    /** "IN| ", "UK | ", "|US| ": the country / group tag some playlists put in front of every channel name. */
-    private val TV_PREFIX = Regex("^[^\\p{L}\\p{N}]*[a-z]{2,4}\\s*\\|\\s*", RegexOption.IGNORE_CASE)
-    /** "Max 2" and "Max2" are the same channel. */
-    private val TV_LETTER_DIGIT = Regex("(?<=\\p{L})\\s+(?=\\d)")
-
-    /**
-     * "Star Plus HD", "STAR PLUS (1080p)" and "star-plus" are the same channel: lower case, no bracket text, no quality words
-     * (HD, FHD, EPG, STB...), no symbols, no "IN|" tag in front and no space between a name and its number ("Max 2" = "Max2").
-     */
-    internal fun tvNameKey(name: String): String {
-        var low = name.lowercase()
-        repeat(2) { low = low.replace(TV_PREFIX, "") }
-        val k = low.replace(TV_BRACKETS, " ").replace(TV_QUALITY_WORDS, " ").replace(TV_NON_ALNUM, " ").trim()
-            .replace(TV_LETTER_DIGIT, "")
-        return k.ifEmpty { name.lowercase().replace(TV_NON_ALNUM, " ").trim() }
-    }
+    /** The same for every spelling of one channel ("Star Plus HD", "IN| STAR PLUS", "StarPlus (1080p)"), see [TvNames]. */
+    internal fun tvNameKey(name: String): String = TvNames.parse(name).key
 
     /** The name a merged channel is shown under: the tag, the bracket text and the quality words taken off, the most common spelling. */
-    internal fun tvDisplayName(names: List<String>): String {
-        fun clean(n: String): String {
-            var t = n
-            repeat(2) { t = t.replace(TV_PREFIX, "") }
-            t = t.replace(TV_BRACKETS, " ").replace(TV_QUALITY_WORDS_ANY_CASE, " ")
-            return t.replace(Regex("\\s+"), " ").trim().trim('-', '|', ':', '•', '·', ' ')
-        }
-        val cleaned = names.map { clean(it) }.filter { it.isNotEmpty() }
-        if (cleaned.isEmpty()) return names.firstOrNull().orEmpty()
-        val best = cleaned.groupBy { it.lowercase() }.values.maxByOrNull { it.size }!!
-        return best.firstOrNull { c -> c.any { it.isLowerCase() } } ?: best.first()
-    }
-    private val TV_QUALITY_WORDS_ANY_CASE = Regex(TV_QUALITY_WORDS.pattern, RegexOption.IGNORE_CASE)
+    internal fun tvDisplayName(names: List<String>): String = TvNames.shown(names)
 
     /** One entry per channel name; the entry of several channels opens all their links (see [tvGroupStreams]). */
     private fun mergeSameTvChannels(sorted: List<StremioMeta>): List<StremioMeta> {
@@ -3258,7 +3273,7 @@ object StremioServer {
         return by.map { (k, ms) ->
             if (ms.size == 1) ms[0] else {
                 val gid = StremioIds.encode(TV_GROUP_KEY, k)
-                tvGroupMembers[k] = ms.map { it.id }.distinct().take(12)
+                tvGroupMembers[k] = tvMembersInOrder(ms)
                 val first = ms[0]
                 first.copy(
                     id = gid,
@@ -3268,8 +3283,19 @@ object StremioServer {
                     description = "${ms.size} sources of this channel",
                 )
             }
-        }
+            // (a channel first found as "IN: STAR PLUS" stands under S, not under I)
+        }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { m -> m.name.replace(LEADING_SYMBOLS, "").trim().ifEmpty { m.name } })
     }
+
+    /**
+     * The channels a merged entry opens: one of each extension in turn (a playlist that lists the channel fifteen times does not
+     * push the others out), the sharpest picture its name promises first.
+     */
+    private fun tvMembersInOrder(ms: List<StremioMeta>): List<String> {
+        val byExtension = ms.distinctBy { it.id }.sortedByDescending { TvNames.sharpness(it.name) }.groupBy { StremioIds.decode(it.id)?.first }.values
+        return (0 until (byExtension.maxOfOrNull { it.size } ?: 0)).flatMap { i -> byExtension.mapNotNull { it.getOrNull(i)?.id } }.take(TV_GROUP_MAX)
+    }
+    private const val TV_GROUP_MAX = 16
 
     /** The detail page of a merged channel: the first source that answers, under the merged id. */
     private suspend fun tvGroupMeta(type: String, id: String, key: String): StremioMeta? {
@@ -3288,21 +3314,43 @@ object StremioServer {
         return tvGroupMembers[key] ?: emptyList()
     }
 
-    /** Every link of every source of a merged channel, all sources asked at the same time. */
+    /**
+     * The links of a merged channel's sources, all asked at the same time. Nobody waits for the slowest: once three of them have
+     * links and nothing more comes for a moment the channel opens, after six seconds with whatever there is. (With "Show results
+     * once, after all extensions answered" the wait is longer, but never for a source that hangs.)
+     */
     private suspend fun tvGroupStreams(type: String, key: String): List<StremioStream> {
         val members = tvGroupMembersOf(type, key)
         if (members.isEmpty()) return emptyList()
-        val gate = Semaphore(4)
-        return coroutineScope {
-            members.map { mid ->
-                async {
-                    gate.withPermit {
-                        withTimeoutOrNull(40_000L) { runCatching { buildStreamsRaw(type, mid) }.getOrDefault(emptyList()) } ?: emptyList()
-                    }
+        val gate = Semaphore(6)
+        val found = java.util.concurrent.ConcurrentHashMap<Int, List<StremioStream>>()
+        val bell = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+        val lastAt = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+        // not children of the request: a source that hangs in a network read could not be stopped and would be waited for
+        val profile = Profiles.element()
+        val jobs = members.mapIndexed { i, mid ->
+            streamSearchScope.launch(profile) {
+                gate.withPermit {
+                    withTimeoutOrNull(TV_SOURCE_MS) { runCatching { buildStreamsRaw(type, mid) }.getOrDefault(emptyList()) }
+                        ?.takeIf { it.isNotEmpty() }?.let { found[i] = it; lastAt.set(System.currentTimeMillis()) }
                 }
-            }.awaitAll().flatten()
+            }.also { j -> j.invokeOnCompletion { bell.trySend(Unit) } }
         }
+        val start = System.currentTimeMillis()
+        val patient = streamPrefs.waitForAll
+        while (jobs.any { it.isActive }) {
+            val now = System.currentTimeMillis()
+            val t = now - start
+            val quiet = now - lastAt.get()
+            if (t >= TV_SOURCE_MS) break
+            if (found.isNotEmpty() && t >= (if (patient) 10_000L else 6_000L)) break
+            if (found.size >= 3 && quiet >= 1_500L && t >= (if (patient) 5_000L else 2_500L)) break
+            withTimeoutOrNull(500L) { bell.receive() }
+        }
+        jobs.forEach { it.cancel() }
+        return found.toSortedMap().values.flatten()
     }
+    private const val TV_SOURCE_MS = 40_000L
 
     private suspend fun buildCatalog(
         type: String, id: String, search: String?, skip: Int, genre: String?
@@ -4156,6 +4204,7 @@ object StremioServer {
                                         pathCounts.merge(side, fresh.size) { x, y -> x + y }
                                         accumulated.addAll(fresh)
                                         saveLocalLinks(fresh)
+                                        earlyChecks(fresh)
                                         status.counts[api.name] = got.addAndGet(fresh.size)
                                         // links that arrive one by one re-save the cached list at most once a second
                                         if (answered.get()) {
@@ -4214,7 +4263,10 @@ object StremioServer {
                     streamSearchScope.launch {
                         withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
                             try {
-                                val got = UpstreamAddons.fetch(up, type, id)
+                                // most add-ons only know IMDb ids: asked with a TMDB or anime id they answer with nothing
+                                val got = UpstreamAddons.fetch(up, type, id).ifEmpty {
+                                    imdbFormOf(type, id, altIdJob)?.let { (t2, tt) -> UpstreamAddons.fetch(up, t2, tt) }.orEmpty()
+                                }
                                 accumulated.addAll(got)
                                 status.counts[up.name] = got.size
                                 ServerState.info("[Upstream] ${up.name}: ${got.size} stream(s)")
@@ -4276,13 +4328,17 @@ object StremioServer {
                         // Something found: movies and series answer once enough extensions have given links and no new link has come
                         // for a moment, or at 22 s (see AnswerTiming). Anime keeps its earlier rule.
                         if (accumulated.size != lastCount) { lastCount = accumulated.size; lastNewAt = now }
+                        val open = stages.filter { !it.done }
+                        val youngest = open.minOfOrNull { if (it.startedAt == 0L) 0L else now - it.startedAt } ?: Long.MAX_VALUE
+                        val withLinks = status.counts.count { it.value > 0 }
+                        // (another add-on gets ten seconds; one that hangs no longer than that)
+                        val othersDone = t >= 10_000L || jobs.drop(activePlugins.size).none { it.isActive }
+                        if (waitAll && othersDone && AnswerTiming.onlyHangingLeft(withLinks, now - lastNewAt, turns.queued, open.count { it.linking }, youngest)) break
                         if (!waitAll && firstFoundAt != 0L) {
-                            val withLinks = status.counts.count { it.value > 0 }
                             if (animeForSearch != null) { if (AnswerTiming.answerAnime(t, withLinks, now - firstFoundAt, now - lastNewAt)) break }
                             else if (AnswerTiming.answerNow(t, withLinks, now - lastNewAt)) break
-                            val open = stages.filter { !it.done }
-                            if (UpstreamAddons.active().isEmpty() && AnswerTiming.nothingPromisingLeft(t, withLinks, now - lastNewAt, turns.queued, open.count { it.linking },
-                                    open.minOfOrNull { if (it.startedAt == 0L) 0L else now - it.startedAt } ?: Long.MAX_VALUE)) break
+                            if (othersDone &&
+                                AnswerTiming.nothingPromisingLeft(t, withLinks, now - lastNewAt, turns.queued, open.count { it.linking }, youngest)) break
                         }
                         // Never later than ANSWER_CAP after the request arrived (searching the title already took time) -
                         // but the providers always get STREAM_MIN_WINDOW_MS first: when the title lookup used up the

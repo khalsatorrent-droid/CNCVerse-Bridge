@@ -55,8 +55,9 @@ object UpstreamAddons {
     }
 
     fun base(url: String): String =
-        url.trim().removeSuffix("/").removeSuffix("/manifest.json").removeSuffix("/")
+        url.trim().substringBefore('#').let { if ("/manifest.json" in it) it.substringBeforeLast("/manifest.json") else it }.trimEnd('/')
             .replaceFirst(Regex("^stremio://", RegexOption.IGNORE_CASE), "https://")
+            .let { if (it.isEmpty() || "://" in it) it else "https://$it" }
 
     fun add(name: String, url: String) {
         val b = base(url)

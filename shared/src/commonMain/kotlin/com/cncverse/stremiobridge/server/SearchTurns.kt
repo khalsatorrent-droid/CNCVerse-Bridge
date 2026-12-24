@@ -31,7 +31,7 @@ internal class SearchTurns(private val scope: CoroutineScope, slots: Int, spare:
                     if (state.compareAndSet(0, 1)) turns.release() else aside.release()
                     return@launch
                 }
-                delay(500)
+                delay(250)
             }
         }
         try { return block() } finally {
@@ -40,7 +40,7 @@ internal class SearchTurns(private val scope: CoroutineScope, slots: Int, spare:
         }
     }
 
-    companion object { const val SLOW_MS = 2_000L }
+    companion object { const val SLOW_MS = 800L }
 }
 
 /** Marks that an extension has matched the title and is getting its links ([linking]): worth waiting for. */

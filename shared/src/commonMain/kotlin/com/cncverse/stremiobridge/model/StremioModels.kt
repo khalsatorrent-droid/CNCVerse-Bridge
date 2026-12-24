@@ -171,6 +171,10 @@ data class StreamInfo(
     val matchedEpisode: String? = null,
     /** HLS rendition bandwidth from the master playlist (bits per second), when this link is one rendition. */
     val bandwidth: Long? = null,
+    /** True when [bandwidth] is the playlist's peak or a round made-up figure, not its average: the bitrate is then shown with a "~". */
+    val bandwidthRough: Boolean = false,
+    /** The media playlist that is played (the chosen rendition's), whose bitrate can be measured from its pieces. */
+    val playlist: String? = null,
     /** Audio track languages read from the stream itself (an HLS master's audio tracks, an MKV's track list); null when not read. */
     val audioLanguages: List<String>? = null,
 )

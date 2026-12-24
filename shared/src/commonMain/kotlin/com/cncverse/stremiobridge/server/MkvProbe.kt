@@ -33,6 +33,7 @@ object MkvProbe {
     private const val BUDGET_MS = 2_500L
     private const val HEAD_BYTES = 256 * 1024
     private const val TRACKS_BYTES = 128 * 1024
+    private const val MAX_TRACKS_BYTES = 2L * 1024 * 1024
 
     /** What one read of a file's start told. */
     class Facts(val languages: List<String>?, val sizeBytes: Long?, val durationSec: Double?) {
@@ -57,7 +58,7 @@ object MkvProbe {
     private val MKV_HINT = Regex("\\.mkv\\b|\\bmkv\\b", RegexOption.IGNORE_CASE)
 
     /** A direct MKV file (by its link or name) whose audio languages are not known yet: only those are read (256 KB each). */
-    private fun candidate(s: StremioStream) =
+    internal fun candidate(s: StremioStream) =
         s.info?.audioLanguages == null && SeekProbe.isDirectFile(s) && !SeekProbe.isDownloadOnlyUrl(s.url) &&
             listOfNotNull(s.url?.substringBefore('?'), s.info?.linkName, s.behaviorHints?.filename, s.title).any { it.contains("mkv", ignoreCase = true) && MKV_HINT.containsMatchIn(it) }
 
@@ -71,19 +72,24 @@ object MkvProbe {
         return e
     }
 
+    private fun readNow(s: StremioStream): kotlinx.coroutines.Deferred<Unit> = inFlight.computeIfAbsent(s.url!!) { url ->
+        scope.async {
+            try { results[url] = read(s) to System.currentTimeMillis() } finally { inFlight.remove(url) }
+        }
+    }
+
+    /** Starts reading the files of links that have just been found, so they are read by the time the list goes out. */
+    fun early(streams: List<StremioStream>) {
+        for (s in streams) if (candidate(s) && cached(s.url!!) == null) readNow(s)
+    }
+
     /** [streams] with audio languages, real size and running time filled in where the file's start was read. */
     suspend fun enrich(streams: List<StremioStream>): List<StremioStream> {
         if (results.size > 5_000) { val now = System.currentTimeMillis(); results.entries.removeIf { now - it.value.second > TTL_MS } }
         if (results.size > 8_000) results.clear()
         val todo = streams.filter { candidate(it) && cached(it.url!!) == null }.distinctBy { it.url }
         if (todo.isNotEmpty()) {
-            val jobs = todo.map { s ->
-                inFlight.computeIfAbsent(s.url!!) { url ->
-                    scope.async {
-                        try { results[url] = read(s) to System.currentTimeMillis() } finally { inFlight.remove(url) }
-                    }
-                }
-            }
+            val jobs = todo.map { readNow(it) }
             withTimeoutOrNull(BUDGET_MS) { jobs.awaitAll() }
         }
         return streams.map { s ->
@@ -91,7 +97,7 @@ object MkvProbe {
             val f = cached(s.url!!)?.first ?: return@map s
             val info = s.info ?: com.cncverse.stremiobridge.model.StreamInfo()
             // the file's real size feeds the bitrate (SizeProbe), the track list the audio line
-            f.sizeBytes?.let { SizeProbe.remember(s.url!!, it) }
+            f.sizeBytes?.let { SizeProbe.remember(s.url!!, it, f.durationSec) }
             val langs = f.languages?.takeIf { it.isNotEmpty() } ?: return@map s
             s.copy(info = info.copy(audioLanguages = langs))
         }
@@ -128,7 +134,7 @@ object MkvProbe {
                 val facts = when (val r = parse(head.bytes)) {
                     is Parsed.Tracks -> Facts(r.languages, head.total, r.durationSec)
                     is Parsed.SeekTo -> Facts(
-                        if (!head.ranged) null else fetch(s, r.offset, TRACKS_BYTES)?.bytes?.let { tracksAt(it) },
+                        if (!head.ranged) null else fetch(s, r.offset, r.length)?.bytes?.let { tracksAt(it) },
                         head.total, r.durationSec,
                     )
                     null -> Facts(null, head.total, null) // not an MKV: its size is still worth having
@@ -162,7 +168,7 @@ object MkvProbe {
         abstract val durationSec: Double?
         class Tracks(val languages: List<String>, override val durationSec: Double? = null) : Parsed()
         /** The track list is not in the bytes read; it starts at this file offset. */
-        class SeekTo(val offset: Long, override val durationSec: Double? = null) : Parsed()
+        class SeekTo(val offset: Long, override val durationSec: Double? = null, val length: Int = TRACKS_BYTES) : Parsed()
     }
 
     /** Variable-length integer at [pos]: (value, length). IDs keep their length marker, sizes don't. */
@@ -218,10 +224,15 @@ object MkvProbe {
         val segEnd = if (segment.unknownSize) Long.MAX_VALUE else segment.end
         var tracksOffset: Long? = null
         var duration: Double? = null
+        var at = segment.data
         for (e in children(b, segment.data, segEnd)) {
+            // (where this element starts: its id and size come before its data)
+            val start = at.also { at = minOf(e.end, Int.MAX_VALUE.toLong()).toInt() }
             when (e.id) {
                 INFO -> duration = durationOf(b, e)
-                TRACKS -> return Parsed.Tracks(audioLanguages(b, e), duration)
+                // cut off in the middle (many subtitle tracks bring long headers): read again as a whole, or the tracks at its end are missing
+                TRACKS -> return if (e.end > b.size && e.size in 1..MAX_TRACKS_BYTES) Parsed.SeekTo(start.toLong(), duration, (e.end - start).toInt())
+                    else Parsed.Tracks(audioLanguages(b, e), duration)
                 SEEK_HEAD -> for (seek in children(b, e.data, e.end).filter { it.id == SEEK }) {
                     val parts = children(b, seek.data, seek.end).toList()
                     val target = parts.firstOrNull { it.id == SEEK_ID }?.let { id -> (0 until id.size.toInt()).fold(0L) { v, i -> (v shl 8) or (b[id.data + i].toLong() and 0xFF) } }
@@ -231,6 +242,24 @@ object MkvProbe {
             }
         }
         return tracksOffset?.let { Parsed.SeekTo(it, duration) }
+    }
+
+    /** An MKV's / WebM's running time in seconds, from its first bytes [b] (or from where they say it is, through [more]). */
+    internal fun secondsOf(b: ByteArray, more: (Long, Int) -> ByteArray?): Double? {
+        val header = element(b, 0)?.takeIf { it.id == EBML } ?: return null
+        val segment = element(b, header.end.toInt())?.takeIf { it.id == SEGMENT } ?: return null
+        var infoAt: Long? = null
+        for (e in children(b, segment.data, if (segment.unknownSize) Long.MAX_VALUE else segment.end)) when (e.id) {
+            INFO -> { durationOf(b, e)?.let { return it }; return null }
+            SEEK_HEAD -> for (seek in children(b, e.data, e.end).filter { it.id == SEEK }) {
+                val parts = children(b, seek.data, seek.end).toList()
+                val target = parts.firstOrNull { it.id == SEEK_ID }?.let { id -> uint(b, id) }
+                if (target == INFO) parts.firstOrNull { it.id == SEEK_POSITION }?.let { infoAt = segment.data + uint(b, it) }
+            }
+            CLUSTER -> break
+        }
+        val piece = more(infoAt?.takeIf { it + 64 > b.size } ?: return null, 2048) ?: return null
+        return element(piece, 0)?.takeIf { it.id == INFO }?.let { durationOf(piece, it) }
     }
 
     /** Info's Duration (a float in TimestampScale units, 1 ms by default) in seconds. */

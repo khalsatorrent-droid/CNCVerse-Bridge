@@ -43,25 +43,18 @@ fun SettingsScreen() {
             modifier = Modifier.padding(bottom = 8.dp)
         )
 
-            KeepAliveCard()
-            TunnelSettingsCard()
-            WebsiteCard()
-            ConfigurePasswordCard()
-            CloudflareChecksCard()
-            DnsCard()
-            StreamsCard()
-            CatalogsCard()
-            ProfilesCard()
-            NsfwCard()
-            MusicCard()
-            FormatterCard()
-            StreamCacheCard()
-            MediaServerCard()
-            UpstreamAddonsCard()
-            BackupCard()
+            // The first cards at once, the others one per frame: building all of them together kept the screen still for a moment
+            val cards = listOf<@Composable () -> Unit>(
+                { KeepAliveCard() }, { TunnelSettingsCard() }, { WebsiteCard() }, { ConfigurePasswordCard() }, { CloudflareChecksCard() },
+                { DnsCard() }, { StreamsCard() }, { CatalogsCard() }, { ProfilesCard() }, { NsfwCard() }, { MusicCard() }, { FormatterCard() },
+                { StreamCacheCard() }, { MediaServerCard() }, { UpstreamAddonsCard() }, { BackupCard() },
+            )
+            var ready by remember { mutableStateOf(2) }
+            LaunchedEffect(Unit) { while (ready <= cards.size) { withFrameNanos { }; ready++ } }
+            cards.take(ready).forEachIndexed { i, card -> key(i) { card() } }
 
             // About Section
-            AmoledCard {
+            if (ready > cards.size) AmoledCard {
                 Text(
                     "About CNCVerse",
                     color = TextPrimary,

@@ -88,12 +88,19 @@ object RepoState {
         _installedPlugins.update { list -> list.filter { it.repoUrl != url } }
     }
 
+    /** One entry per extension of a repository (the newest): some list the same one twice, which closed the Extensions screen with an error. */
+    private fun once(plugins: List<AvailablePlugin>): List<AvailablePlugin> {
+        val best = LinkedHashMap<Pair<String, String>, AvailablePlugin>()
+        for (p in plugins) best.merge(p.repoEntry.url to p.plugin.internalName, p) { a, b -> if (b.plugin.version > a.plugin.version) b else a }
+        return if (best.size == plugins.size) plugins else best.values.toList()
+    }
+
     fun mergeAvailablePlugins(plugins: List<AvailablePlugin>, repoUrl: String) {
-        _availablePlugins.update { list -> list.filter { it.repoEntry.url != repoUrl } + plugins }
+        _availablePlugins.update { list -> list.filter { it.repoEntry.url != repoUrl } + once(plugins) }
     }
 
     fun setAvailablePlugins(plugins: List<AvailablePlugin>) {
-        _availablePlugins.value = plugins
+        _availablePlugins.value = once(plugins)
     }
 
     fun setInstalledPlugins(plugins: List<InstalledPlugin>) { _installedPlugins.value = plugins }

@@ -50,7 +50,8 @@ object LogFile {
             val batch = ArrayList<Entry>(512)
             while (true) {
                 try {
-                    val first = queue.poll(2, TimeUnit.SECONDS)
+                    // (it only looks again by itself while lines wait for the file's place; otherwise it sleeps until there is a line)
+                    val first = if (pending.isEmpty()) queue.take() else queue.poll(2, TimeUnit.SECONDS)
                     if (first != null) { batch.add(first); queue.drainTo(batch, 2_000) }
                     if (batch.isNotEmpty() || pending.isNotEmpty()) write(batch)
                 } catch (_: Throwable) {

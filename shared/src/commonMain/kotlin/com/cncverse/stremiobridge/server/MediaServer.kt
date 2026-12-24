@@ -172,8 +172,21 @@ object MediaServer {
         scope.launch { runCatching { trim() } }
         // Old entries go after "Keep hours" even if nothing is being played
         if (cleaner?.isActive != true) cleaner = scope.launch { while (true) { delay(10 * 60_000L); runCatching { trim() } } }
-        if (monitor?.isActive != true) monitor = scope.launch { while (true) { delay(MONITOR_MS); runCatching { checkPlayback() } } }
+        if (monitor?.isActive != true) monitor = scope.launch {
+            while (true) {
+                // Nothing being played: no checks at all until a player asks for something (they ran every 2 seconds, day and night)
+                if (!somethingPlays()) kotlinx.coroutines.withTimeoutOrNull(10 * 60_000L) { monitorWake.receive() }
+                delay(MONITOR_MS); runCatching { checkPlayback() }
+            }
+        }
     }
+    private val monitorWake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private fun somethingPlays(): Boolean {
+        val now = System.currentTimeMillis()
+        return hlsPlay.isNotEmpty() || files.values.any { !it.warmOnly && now - it.lastAccess <= IDLE_STOP_MS }
+    }
+    /** True while a file is being loaded for a player (also while the player is paused and the read-ahead fills up). */
+    fun isLoading(): Boolean = files.values.any { it.worker != null && !it.complete && !it.stop }
     @Volatile private var monitor: kotlinx.coroutines.Job? = null
     /** How often the read-ahead is checked and topped up. It was 5 s, which is a long time to notice that a downloader has died. */
     private const val MONITOR_MS = 2_000L
@@ -625,6 +638,13 @@ object MediaServer {
         // left as it was, though the player could not tell it is a playlist: it goes out through the relay, whose address
         // ends in ".m3u8" (whatever the relay / media server settings say; the relay passes it through, nothing is stored)
         if (out.url == s.url && isHiddenHls(s)) Relay.rewrite(s, base, forWeb, runtimeMin, force = true)?.let { return it }
+        // The website plays in a browser, which cannot send an extension's headers and reads a playlist only from a server that allows
+        // it: such a link has to come through this bridge, or it does not play there at all (whatever the two switches say)
+        if (forWeb && out.url == s.url && s.url != null) {
+            val headers = s.behaviorHints?.proxyHeaders?.request.orEmpty()
+            if (looksLikeHls(s.url, s.info?.linkType) || (headers.isNotEmpty() && HeaderNeed.verdict(s.url, headers) != false))
+                Relay.rewrite(s, base, forWeb, runtimeMin, force = true)?.let { return it }
+        }
         return out
     }
 
@@ -2608,6 +2628,7 @@ object MediaServer {
         val e = fileEntry(id) ?: return call.respondText("Not found", status = HttpStatusCode.NotFound)
         Relay.logPlay(id, e.src.url, "media server")
         e.lastAccess = System.currentTimeMillis()
+        monitorWake.trySend(Unit)
         served.incrementAndGet()
         ensureWorker(e)
         withTimeoutOrNull((FIRST_ANSWER_S + 10) * 1_000) { while (!e.ready) delay(10) }
@@ -2926,7 +2947,7 @@ object MediaServer {
     internal fun keepBestVariant(text: String, pinHeight: Int? = null): String {
         if (!text.contains("#EXT-X-STREAM-INF")) return text
         val lines = text.lines()
-        class V(val infoIdx: Int, val urlIdx: Int, val w: Int, val height: Int, val bw: Long, val audio: String?) { var tier = 0 }
+        class V(val infoIdx: Int, val urlIdx: Int, val w: Int, val height: Int, val bw: Long, val audio: String?, val ease: Int) { var tier = 0 }
         val vs = ArrayList<V>()
         var i = 0
         while (i < lines.size) {
@@ -2939,7 +2960,7 @@ object MediaServer {
                 val bw = a["AVERAGE-BANDWIDTH"]?.toLongOrNull() ?: a["BANDWIDTH"]?.toLongOrNull() ?: 0L
                 var j = i + 1
                 while (j < lines.size && (lines[j].isBlank() || lines[j].startsWith("#"))) j++
-                if (j < lines.size) vs += V(i, j, w, h, bw, a["AUDIO"])
+                if (j < lines.size) vs += V(i, j, w, h, bw, a["AUDIO"], QualityProbe.easeOf(a["CODECS"]))
                 i = j
             }
             i++
@@ -2949,13 +2970,13 @@ object MediaServer {
         val noRes = vs.all { it.height == 0 }
         vs.forEach { it.tier = if (noRes) QualityProbe.tierFromBandwidth(it.bw) else if (it.height > 0) QualityProbe.tierOf(it.w, it.height) else 0 }
         val pool = pinHeight?.let { p -> vs.filter { it.tier == p }.ifEmpty { null } } ?: vs
-        val top = pool.maxWithOrNull(compareBy<V>({ it.height }, { it.bw })) ?: return text
+        val top = pool.maxWithOrNull(compareBy<V>({ it.height }, { it.ease }, { it.bw })) ?: return text
         val drop = HashSet<Int>()
         val keep = ArrayList<V>()
         keep += top
         // the same picture with another sound track (another AUDIO group) stays, so every language can still be picked
         if (top.height > 0 || pinHeight != null) pool.filter { it.tier == top.tier && it.height == top.height && it.audio != top.audio }
-            .groupBy { it.audio }.values.forEach { g -> g.maxByOrNull { it.bw }?.let { keep += it } }
+            .groupBy { it.audio }.values.forEach { g -> g.maxWithOrNull(compareBy<V>({ it.ease }, { it.bw }))?.let { keep += it } }
         for (v in vs) if (keep.none { it === v }) { drop += v.infoIdx; for (k in v.infoIdx..v.urlIdx) drop += k }
         // (the #EXT-X-MEDIA audio / subtitle groups are never dropped: a rendition without its group plays without sound)
         return lines.filterIndexed { idx, _ -> idx !in drop }.joinToString("\n")
@@ -3240,6 +3261,7 @@ object MediaServer {
         segPos["$id|$ref"]?.let { (pk, i) ->
             if (hlsPlay.size > 2_000) hlsPlay.clear()
             hlsPlay[pk] = Triple(id, i, System.currentTimeMillis())
+            monitorWake.trySend(Unit)
             prefetch(id, src, pk, i + 1)
         }
         if (ranged) {

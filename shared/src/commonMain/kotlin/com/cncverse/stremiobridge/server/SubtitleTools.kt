@@ -218,7 +218,7 @@ object SubtitleTools {
 
     private fun assStamp(total: Long): String {
         val t = maxOf(0L, total) / 10
-        return "%d:%02d:%02d.%02d".format(t / 360_000, t / 6000 % 60, t / 100 % 60, t % 100)
+        return "%d:%02d:%02d.%02d".format(java.util.Locale.ROOT, t / 360_000, t / 6000 % 60, t / 100 % 60, t % 100)
     }
 
     private val VTT_BLOCK = Regex("^(NOTE|STYLE|REGION)\\b")
@@ -360,6 +360,7 @@ object SubtitleTools {
             }
     }
 
+    private val ARROW = Regex("\\s*-->\\s*")
     private val ASS_TAG = Regex("\\{[^}]*\\}")
 
     /** ASS / SSA (what many anime releases use) as plain WebVTT: the timings and the text, without the styling. */
@@ -401,7 +402,7 @@ object SubtitleTools {
         val body = text.replace("\r\n", "\n").replace('\r', '\n')
         if (body.contains("[Script Info]", true) || (body.contains("[Events]", true) && body.contains("Dialogue:"))) return assToVtt(body, ms)
         val shifted = body.split('\n').joinToString("\n") { line ->
-            if ("-->" in line) TIME.replace(line) { m -> fmt(toMs(m) + ms) } else line
+            if ("-->" in line) TIME.replace(line.trim().replace(ARROW, " --> ")) { m -> fmt(toMs(m) + ms) } else line
         }
         return if (shifted.trimStart().startsWith("WEBVTT")) shifted else "WEBVTT\n\n$shifted"
     }
@@ -413,6 +414,7 @@ object SubtitleTools {
 
     private fun fmt(total: Long): String {
         val t = maxOf(0L, total)
-        return "%02d:%02d:%02d.%03d".format(t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
+        // (without a locale the digits come out in the phone's own script - Bengali, Marathi, Arabic - and no player reads those)
+        return "%02d:%02d:%02d.%03d".format(java.util.Locale.ROOT, t / 3_600_000, t / 60_000 % 60, t / 1000 % 60, t % 1000)
     }
 }

@@ -103,7 +103,7 @@ object SegmentCache {
             kotlinx.coroutines.delay(SEGMENT_CACHE_TTL_MS + 5_000L)
             sweepPlanned.set(false)
             runCatching { cleanup() }
-            if (segmentCache.isNotEmpty() || initSegmentCache.isNotEmpty() || nextSegments.isNotEmpty() || mpdCache.isNotEmpty()) planSweep()
+            if (segmentCache.isNotEmpty() || initSegmentCache.isNotEmpty() || nextSegments.isNotEmpty() || films.isNotEmpty() || mpdCache.isNotEmpty()) planSweep()
         }
     }
 
@@ -149,22 +149,44 @@ object SegmentCache {
 
     fun unmarkPrefetching(key: String) = prefetchingUrls.remove(key)
 
-    /** Live segment URL (without query) → the segments listed after it in the last playlist. */
+    /**
+     * What comes after each segment, so the decrypting relay can fetch ahead whatever the segments are called. Live streams: the last
+     * playlist's end (players sit about 20 s behind it). Films: the whole order, for the few that were opened last. A segment that is
+     * a part of one big file is written as "address#first-last".
+     */
     private class NextSegs(val at: Long, val urls: List<String>)
     private val nextSegments = ConcurrentHashMap<String, NextSegs>()
+    private class Order(val urls: List<String>, val index: Map<String, Int>) { @Volatile var used = System.currentTimeMillis() }
+    private val films = ConcurrentHashMap<String, Order>()
+    private const val MAX_FILMS = 12
+    private const val FILM_KEEP_MS = 30 * 60_000L
+
+    private fun nameOf(url: String, range: String?): String = DecryptHandler.keyOf(url, range)
 
     fun rememberNextSegments(ordered: List<String>, ahead: Int) {
         val now = System.currentTimeMillis()
         // Only the live edge matters: players sit ~20 s behind it
         val tail = ordered.takeLast(20)
         for (i in 0 until tail.size - 1) {
-            nextSegments[tail[i].substringBefore("?")] = NextSegs(now, tail.subList(i + 1, minOf(tail.size, i + 1 + ahead)).toList())
+            nextSegments[nameOf(tail[i], null)] = NextSegs(now, tail.subList(i + 1, minOf(tail.size, i + 1 + ahead)).toList())
         }
         // a clear (not encrypted) live channel never writes a segment here, so nothing else would start the sweep
         planSweep()
     }
 
-    fun nextSegments(url: String): List<String>? = nextSegments[url.substringBefore("?")]?.urls
+    fun rememberFilm(key: String, urls: List<String>) {
+        films[key]?.let { if (it.urls.size == urls.size && it.urls.firstOrNull() == urls.firstOrNull()) { it.used = System.currentTimeMillis(); return } }
+        if (films.size >= MAX_FILMS) films.entries.minByOrNull { it.value.used }?.let { films.remove(it.key) }
+        films[key] = Order(urls, urls.withIndex().associate { (i, u) -> nameOf(u.substringBefore('#'), u.substringAfter('#', "").ifEmpty { null }) to i })
+        planSweep()
+    }
+
+    fun nextSegments(url: String, range: String? = null): List<String>? {
+        val name = nameOf(url, range)
+        nextSegments[name]?.let { return it.urls }
+        for (f in films.values) { val i = f.index[name] ?: continue; f.used = System.currentTimeMillis(); return f.urls.subList(i + 1, minOf(f.urls.size, i + 1 + MpdConverter.PREFETCH_AHEAD)) }
+        return null
+    }
 
     // ==================== Single-flight ====================
 
@@ -222,6 +244,7 @@ object SegmentCache {
         }
 
         nextSegments.entries.removeIf { now - it.value.at > 120_000L }
+        films.entries.removeIf { now - it.value.used > FILM_KEEP_MS }
 
         // Clean MPD cache
         mpdCache.entries.removeIf { now - it.value.timestamp > MPD_CACHE_TTL_MS * 5 }
@@ -239,5 +262,6 @@ object SegmentCache {
         mpdCache.clear()
         prefetchingUrls.clear()
         nextSegments.clear()
+        films.clear()
     }
 }

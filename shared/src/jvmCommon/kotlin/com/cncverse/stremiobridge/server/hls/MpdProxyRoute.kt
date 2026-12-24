@@ -70,7 +70,16 @@ private suspend fun handleMpdProxy(call: ApplicationCall, converter: MpdConverte
         }
 
         val hlsContent = if (repId != null) {
-            converter.convertMediaPlaylist(mpdContent, repId, proxyBase, decodedUrl, headerParams, clearKey, SegmentCache.mpdSource(decodedUrl))
+            val source = SegmentCache.mpdSource(decodedUrl)
+            // a film in one file: its index says where the segments are
+            val index = converter.wholeFile(mpdContent, repId, source)?.let { f ->
+                val range = f.indexRange ?: "0-262143"
+                val key = "index|" + DecryptHandler.keyOf(f.url, range)
+                SegmentCache.getInitSegment(key) ?: SegmentCache.singleFlight(key) {
+                    HttpClientManager.getBytes(f.url, customHeaders, null, range).also { SegmentCache.putInitSegment(key, it) }
+                }
+            }
+            converter.convertMediaPlaylist(mpdContent, repId, proxyBase, decodedUrl, headerParams, clearKey, source, index)
         } else {
             converter.convertMasterPlaylist(mpdContent, proxyBase, decodedUrl, headerParams, clearKey)
         }

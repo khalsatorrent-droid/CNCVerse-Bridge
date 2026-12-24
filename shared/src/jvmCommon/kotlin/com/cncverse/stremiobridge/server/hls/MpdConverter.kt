@@ -40,7 +40,7 @@ class MpdConverter {
         
         // Stateful tracker for live HLS MEDIA-SEQUENCE.
         // Maps "baseUrl|repId" -> Pair<List of Segment Times, Last Sequence Number>
-        private val sequenceState = java.util.concurrent.ConcurrentHashMap<String, Pair<List<Long>, Int>>()
+        private val sequenceState = java.util.concurrent.ConcurrentHashMap<String, Pair<List<Long>, Long>>()
     }
 
     /** An attribute, or null when the element has none (the XML parser gives "" for it, so the "?:" defaults were never used). */
@@ -54,6 +54,33 @@ class MpdConverter {
             n = n.nextSibling
         }
         return null
+    }
+
+    /**
+     * The renditions of [set] that are [kind] ("audio" / "video"). What they are is said by the group or by each rendition, as
+     * contentType, mimeType or only through the codec; looked for in the group alone, films without sound came out. Pictures for
+     * the seek bar ("trick mode", a few frames a second) are not a quality to watch.
+     */
+    private fun representationsOf(set: Element, kind: String): List<Element> {
+        for (name in listOf("EssentialProperty", "SupplementalProperty")) { val l = set.getElementsByTagName(name); for (i in 0 until l.length) if ((l.item(i) as Element).getAttribute("schemeIdUri").contains("trickmode")) return emptyList() }
+        val reps = set.getElementsByTagName("Representation").let { l -> (0 until l.length).map { l.item(it) as Element } }
+        return reps.filter { rep -> kindOf(set, rep) == kind }
+    }
+
+    private fun kindOf(set: Element, rep: Element): String? {
+        for (said in listOf(set.attr("contentType"), rep.attr("contentType"), rep.attr("mimeType"), set.attr("mimeType"))) {
+            val s = said?.lowercase() ?: continue
+            when { s.startsWith("video") -> return "video"; s.startsWith("audio") -> return "audio"; s.startsWith("text") || s.startsWith("image") -> return s.substringBefore('/') }
+        }
+        val codec = (rep.attr("codecs") ?: set.attr("codecs")).orEmpty().lowercase()
+        return when {
+            Regex("^(avc|hvc|hev|dvh|dva|vp0?[89]|av01)").containsMatchIn(codec) -> "video"
+            Regex("^(mp4a|ac-?[34]|ec-?3|opus|flac|dts)").containsMatchIn(codec) -> "audio"
+            codec.isNotEmpty() -> null
+            rep.attr("width") != null || set.attr("width") != null || rep.attr("height") != null -> "video"
+            rep.attr("audioSamplingRate") != null || set.attr("audioSamplingRate") != null -> "audio"
+            else -> null
+        }
     }
 
     /** "25000/1000" -> "25.000": HLS wants a number, and players read the fraction as 25000 pictures a second. */
@@ -101,41 +128,23 @@ class MpdConverter {
         val audioTracks = mutableListOf<AudioTrack>()
         for (i in 0 until adaptationSets.length) {
             val adaptationSet = adaptationSets.item(i) as Element
-            val mimeType = adaptationSet.attr("mimeType") ?: ""
-            val contentType = adaptationSet.attr("contentType") ?: ""
-
-            // Rileva audio anche senza mimeType esplicito
-            val isAudio = mimeType.startsWith("audio/") ||
-                          contentType.equals("audio", ignoreCase = true) ||
-                          mimeType.contains("audio")
-
-            if (isAudio) {
-                val lang = adaptationSet.attr("lang") ?:
-                           adaptationSet.attr("language") ?: "und"
-                val label = adaptationSet.attr("label") ?: lang
-                val representations = adaptationSet.getElementsByTagName("Representation")
-
-                for (j in 0 until representations.length) {
-                    val rep = representations.item(j) as Element
-                    val repId = rep.getAttribute("id")
-                    val bandwidth = rep.getAttribute("bandwidth")?.toIntOrNull() ?: 0
-                    val codecs = rep.attr("codecs")
-                        ?: adaptationSet.attr("codecs") ?: ""
-
-                    // every track needs a name of its own
-                    val plain = (adaptationSet.child("Label")?.textContent?.trim()?.takeIf { it.isNotEmpty() } ?: label).replace('"', ' ')
-                    val shown = if (plain == lang) lang.uppercase() else plain
-                    var name = shown; var k = 2
-                    while (audioTracks.any { it.name == name }) name = "$shown ${k++}"
-                    audioTracks.add(AudioTrack(
-                        id = repId,
-                        name = name,
-                        language = lang,
-                        bandwidth = bandwidth,
-                        codecs = codecs,
-                        isDefault = audioTracks.isEmpty() // Prima traccia è default
-                    ))
-                }
+            val lang = adaptationSet.attr("lang") ?: adaptationSet.attr("language") ?: "und"
+            val label = adaptationSet.attr("label") ?: lang
+            // the best sound of a language first: the first track is the one that plays (it was whichever came first, often the poorest)
+            for (rep in representationsOf(adaptationSet, "audio").sortedByDescending { it.attr("bandwidth")?.toLongOrNull() ?: 0L }) {
+                // every track needs a name of its own
+                val plain = (adaptationSet.child("Label")?.textContent?.trim()?.takeIf { it.isNotEmpty() } ?: label).replace('"', ' ')
+                val shown = if (plain == lang) lang.uppercase() else plain
+                var name = shown; var k = 2
+                while (audioTracks.any { it.name == name }) name = "$shown ${k++}"
+                audioTracks.add(AudioTrack(
+                    id = rep.getAttribute("id"),
+                    name = name,
+                    language = lang,
+                    bandwidth = rep.getAttribute("bandwidth")?.toIntOrNull() ?: 0,
+                    codecs = rep.attr("codecs") ?: adaptationSet.attr("codecs") ?: "",
+                    isDefault = audioTracks.isEmpty() // Prima traccia è default
+                ))
             }
         }
 
@@ -157,25 +166,9 @@ class MpdConverter {
         var videoCount = 0
         for (i in 0 until adaptationSets.length) {
             val adaptationSet = adaptationSets.item(i) as Element
-            val mimeType = adaptationSet.attr("mimeType") ?: ""
-            val contentType = adaptationSet.attr("contentType") ?: ""
-
-            // Rileva video in modi più flessibili
-            val isVideo = mimeType.startsWith("video/") ||
-                          contentType.equals("video", ignoreCase = true) ||
-                          mimeType.contains("video") ||
-                          // Se non c'è contentType/mimeType ma ha width/height, è probabilmente video
-                          ((mimeType.isEmpty() && contentType.isEmpty()) &&
-                           (adaptationSet.getAttribute("width")?.isNotBlank() == true ||
-                            adaptationSet.getElementsByTagName("Representation").let { reps ->
-                                (0 until reps.length).any { (reps.item(it) as Element).getAttribute("width").isNotBlank() }
-                            }))
-
-            if (isVideo) {
-                val representations = adaptationSet.getElementsByTagName("Representation")
-
-                for (j in 0 until representations.length) {
-                    val rep = representations.item(j) as Element
+            val videos = representationsOf(adaptationSet, "video")
+            if (videos.isNotEmpty()) {
+                for (rep in videos) {
                     val repId = rep.getAttribute("id")
                     val bandwidth = rep.getAttribute("bandwidth")?.toIntOrNull() ?: 0
                     val width = rep.getAttribute("width")?.toIntOrNull()
@@ -218,6 +211,12 @@ class MpdConverter {
             }
         }
 
+        // Sound only (radio, music): the tracks are the entries themselves - a list with no entry at all plays nothing
+        if (videoCount == 0) for (track in audioTracks.distinctBy { it.language }) {
+            sb.appendLine("#EXT-X-STREAM-INF:BANDWIDTH=${track.bandwidth.coerceAtLeast(1)}" + (if (track.codecs.isNotEmpty()) ",CODECS=\"${track.codecs}\"" else "") + ",AUDIO=\"audio\"")
+            sb.appendLine("$proxyBase/proxy/mpd/manifest.m3u8?d=${URLEncoder.encode(mpdUrl, "UTF-8")}&rep_id=${URLEncoder.encode(track.id, "UTF-8")}$headerParams$clearKeyParam")
+        }
+
         return sb.toString()
     }
 
@@ -236,6 +235,8 @@ class MpdConverter {
         clearKey: String? = null,
         /** Where the manifest really came from (after redirects): its relative addresses start there. */
         sourceUrl: String = mpdUrl,
+        /** A film in one file (see [wholeFile]): the part of the file that lists its segments. */
+        index: ByteArray? = null,
     ): String {
         val doc = parseXml(mpdContent)
         val mpd = doc.documentElement
@@ -261,91 +262,13 @@ class MpdConverter {
             LIVE_WINDOW_SECONDS.toDouble()
         }
 
-        // Multi-period support: iterate ALL periods and aggregate segments
-        val periods = mpd.getElementsByTagName("Period")
-        val allSegments = mutableListOf<Segment>()
-        var lastTargetRep: Element? = null
-        var lastParentAdaptationSet: Element? = null
-        var lastSegmentTemplate: Element? = null
-        var periodCounter = 0
-
+        val found = collect(mpd, baseUrl, repId, isLive, index)
+        val lastTargetRep = found?.rep
+        val lastParentAdaptationSet = found?.set
+        val lastSegmentTemplate = found?.template
+        val allSegments = found?.segments.orEmpty()
         // ClearKey: decryption server-side (come EasyProxy)
         val useClearKeyDecryption = !clearKey.isNullOrBlank()
-
-        if (periods.length > 0) {
-            for (p in 0 until periods.length) {
-                val period = periods.item(p) as Element
-                // Only process direct children of MPD (not nested elements)
-                if (period.parentNode != mpd) continue
-
-                // Find BaseURL for this period (fallback to MPD-level baseUrl)
-                val periodBaseUrl = findPeriodBaseUrl(period, baseUrl)
-
-                // Search for matching Representation within this period
-                val adaptationSets = period.getElementsByTagName("AdaptationSet")
-                var foundInPeriod = false
-                for (a in 0 until adaptationSets.length) {
-                    val adaptSet = adaptationSets.item(a) as Element
-                    if (adaptSet.parentNode != period) continue
-
-                    val representations = adaptSet.getElementsByTagName("Representation")
-                    for (r in 0 until representations.length) {
-                        val rep = representations.item(r) as Element
-                        if (rep.getAttribute("id") == repId) {
-                            lastTargetRep = rep
-                            lastParentAdaptationSet = adaptSet
-
-                            val segmentTemplate = findSegmentTemplate(rep, adaptSet)
-                            lastSegmentTemplate = segmentTemplate
-                            val segmentList = rep.getElementsByTagName("SegmentList").item(0) as? Element
-                                ?: adaptSet.getElementsByTagName("SegmentList")?.item(0) as? Element
-
-                            // (a rendition or its group can have an address of its own)
-                            val ownBaseUrl = findPeriodBaseUrl(rep, findPeriodBaseUrl(adaptSet, periodBaseUrl))
-                            // Compute per-period init URL
-                            val periodInitUrl = getInitializationUrl(
-                                segmentTemplate, rep, adaptSet, repId, ownBaseUrl
-                            )
-
-                            val periodSegments = generateSegments(
-                                segmentTemplate, segmentList, rep, adaptSet, repId,
-                                ownBaseUrl, isLive, periodCounter, periodInitUrl
-                            )
-                            allSegments.addAll(periodSegments)
-                            foundInPeriod = true
-                            break
-                        }
-                    }
-                    if (foundInPeriod) {
-                        periodCounter++
-                        break
-                    }
-                }
-            }
-        } else {
-            // No Period elements - search globally (legacy fallback)
-            val representations = mpd.getElementsByTagName("Representation")
-            for (i in 0 until representations.length) {
-                val rep = representations.item(i) as Element
-                if (rep.getAttribute("id") == repId) {
-                    lastTargetRep = rep
-                    lastParentAdaptationSet = rep.parentNode as? Element
-                    break
-                }
-            }
-            if (lastTargetRep != null) {
-                lastSegmentTemplate = findSegmentTemplate(lastTargetRep!!, lastParentAdaptationSet)
-                val segmentList = lastTargetRep!!.getElementsByTagName("SegmentList").item(0) as? Element
-                    ?: lastParentAdaptationSet?.getElementsByTagName("SegmentList")?.item(0) as? Element
-                val fallbackInitUrl = getInitializationUrl(
-                    lastSegmentTemplate, lastTargetRep!!, lastParentAdaptationSet, repId, baseUrl
-                )
-                allSegments.addAll(generateSegments(
-                    lastSegmentTemplate, segmentList, lastTargetRep!!, lastParentAdaptationSet,
-                    repId, baseUrl, isLive, 0, fallbackInitUrl
-                ))
-            }
-        }
 
         if (lastTargetRep == null) {
             return generateErrorPlaylist("Representation not found: $repId")
@@ -378,6 +301,8 @@ class MpdConverter {
         // the naming scheme (Jio's numbers are timestamps: +1200 per segment, not +1)
         if (isLive && segments.size > 1) {
             SegmentCache.rememberNextSegments(segments.map { it.url }, PREFETCH_AHEAD)
+        } else if (useClearKeyDecryption && segments.size > 1) {
+            SegmentCache.rememberFilm("$mpdUrl|$repId", segments.map { if (it.range != null) it.url + "#" + it.range else it.url })
         }
 
         // Calcola TARGETDURATION dal segmento più lungo + 1 (come EasyProxy)
@@ -397,7 +322,7 @@ class MpdConverter {
             val newSeq = if (prevState == null) {
                 // First time we see this stream
                 val mediaTemplate = lastSegmentTemplate?.attr("media") ?: ""
-                val initialSeq = if (mediaTemplate.contains("\$Number\$")) segments.first().number else 0
+                val initialSeq = if (mediaTemplate.contains("\$Number")) segments.first().number else 0L
                 initialSeq
             } else {
                 val oldTimes = prevState.first
@@ -418,7 +343,7 @@ class MpdConverter {
                         val firstSeg = segments.first()
                         val modeDur = segments.map { Math.round(it.duration * firstSeg.timescale) }
                             .groupBy { it }.maxByOrNull { it.value.size }?.key?.coerceAtLeast(1L) ?: 1L
-                        val estimatedJump = Math.round(timeDiff.toDouble() / modeDur.toDouble()).toInt().coerceAtLeast(1)
+                        val estimatedJump = Math.round(timeDiff.toDouble() / modeDur.toDouble()).coerceAtLeast(1L)
                         oldSeq + estimatedJump
                     } else {
                         oldSeq + 1
@@ -430,7 +355,7 @@ class MpdConverter {
             sequenceState[stateKey] = Pair(currentTimes, newSeq)
             newSeq
         } else {
-            0
+            0L
         }
 
         // Default init URL (first segment's init, or last period's as fallback)
@@ -456,12 +381,13 @@ class MpdConverter {
         val firstInitUrl = defaultInitUrl
         if (firstInitUrl != null) {
             val encodedInit = URLEncoder.encode(firstInitUrl, "UTF-8")
+            val initRange = segments.firstOrNull()?.initRange
             val proxyInitUrl = if (useClearKeyDecryption) {
-                "$proxyBase/init_decrypt?url=$encodedInit$headerParams"
+                "$proxyBase/init_decrypt?url=$encodedInit${initRange?.let { "&range=$it" }.orEmpty()}$headerParams"
             } else {
                 firstInitUrl
             }
-            sb.appendLine("""#EXT-X-MAP:URI="$proxyInitUrl"""")
+            sb.appendLine("""#EXT-X-MAP:URI="$proxyInitUrl"""" + (initRange?.takeIf { !useClearKeyDecryption }?.let { ",BYTERANGE=\"${lengthAt(it)}\"" }.orEmpty()))
         }
 
         // Segmenti
@@ -479,11 +405,11 @@ class MpdConverter {
                 if (segment.initUrl != null && segment.initUrl != lastInitUrlEmitted) {
                     val encodedNewInit = URLEncoder.encode(segment.initUrl, "UTF-8")
                     val newProxyInitUrl = if (useClearKeyDecryption) {
-                        "$proxyBase/init_decrypt?url=$encodedNewInit$headerParams"
+                        "$proxyBase/init_decrypt?url=$encodedNewInit${segment.initRange?.let { "&range=$it" }.orEmpty()}$headerParams"
                     } else {
                         segment.initUrl
                     }
-                    sb.appendLine("""#EXT-X-MAP:URI="$newProxyInitUrl"""")
+                    sb.appendLine("""#EXT-X-MAP:URI="$newProxyInitUrl"""" + (segment.initRange?.takeIf { !useClearKeyDecryption }?.let { ",BYTERANGE=\"${lengthAt(it)}\"" }.orEmpty()))
                     lastInitUrlEmitted = segment.initUrl
                 }
                 lastPeriodIndex = segment.periodIndex
@@ -521,13 +447,15 @@ class MpdConverter {
 
             val proxySegmentUrl = if (useClearKeyDecryption) {
                 // Usa decrypt endpoint per decrittare server-side
-                val parts = clearKey!!.split(":")
-                if (parts.size == 2) {
-                    val keyId = parts[0]
-                    val key = parts[1]
-                    val initParam = if (encodedSegInit != null) "&init_url=$encodedSegInit" else ""
+                // ("id:key", or several: "id1:key1,id2:key2")
+                val parts = clearKey!!.split(',').map { it.trim().split(":") }
+                if (parts.isNotEmpty() && parts.all { it.size == 2 }) {
+                    val keyId = parts.joinToString(",") { it[0].trim() }
+                    val key = parts.joinToString(",") { it[1].trim() }
+                    val initParam = (if (encodedSegInit != null) "&init_url=$encodedSegInit" else "") +
+                        segment.range?.let { "&range=$it" }.orEmpty() + segment.initRange?.let { "&init_range=$it" }.orEmpty()
                     // Aggiungiamo mpd_url e rep_id per permettere refresh URL se scaduti
-                    val mpdParam = "&mpd_url=$encodedMpdUrl&rep_id=$repId&seg_num=${segment.number}"
+                    val mpdParam = "&mpd_url=$encodedMpdUrl&rep_id=${URLEncoder.encode(repId, "UTF-8")}&seg_num=${segment.number}" + (if (segment.time > 0) "&seg_t=${segment.time}" else "")
                     "$proxyBase/decrypt?url=$encodedSegmentUrl$initParam&key_id=$keyId&key=$key$mpdParam$headerParams"
                 } else {
                     segment.url
@@ -536,6 +464,7 @@ class MpdConverter {
                 segment.url
             }
 
+            if (segment.range != null && !useClearKeyDecryption) sb.appendLine("#EXT-X-BYTERANGE:${lengthAt(segment.range)}")
             sb.appendLine(proxySegmentUrl)
         }
 
@@ -544,6 +473,160 @@ class MpdConverter {
         }
 
         return sb.toString()
+    }
+
+    /** "first-last" -> "length@first", as HLS writes it. */
+    private fun lengthAt(range: String): String = range.split('-').let { (a, b) -> "${b.toLong() - a.toLong() + 1}@$a" }
+
+    private class Found(val rep: Element, val set: Element?, val template: Element?, val segments: List<Segment>)
+
+    /** Every segment of the rendition [repId], of all periods. Null when the manifest has no such rendition. */
+    private fun collect(mpd: Element, baseUrl: String, repId: String, isLive: Boolean, index: ByteArray?): Found? {
+        // Multi-period support: iterate ALL periods and aggregate segments
+        val periods = mpd.getElementsByTagName("Period")
+        val allSegments = mutableListOf<Segment>()
+        var lastTargetRep: Element? = null
+        var lastParentAdaptationSet: Element? = null
+        var lastSegmentTemplate: Element? = null
+        var periodCounter = 0
+
+        if (periods.length > 0) {
+            for (p in 0 until periods.length) {
+                val period = periods.item(p) as Element
+                // Only process direct children of MPD (not nested elements)
+                if (period.parentNode != mpd) continue
+
+                // Find BaseURL for this period (fallback to MPD-level baseUrl)
+                val periodBaseUrl = findPeriodBaseUrl(period, baseUrl)
+
+                // Search for matching Representation within this period
+                val adaptationSets = period.getElementsByTagName("AdaptationSet")
+                var foundInPeriod = false
+                for (a in 0 until adaptationSets.length) {
+                    val adaptSet = adaptationSets.item(a) as Element
+                    if (adaptSet.parentNode != period) continue
+
+                    val representations = adaptSet.getElementsByTagName("Representation")
+                    for (r in 0 until representations.length) {
+                        val rep = representations.item(r) as Element
+                        if (rep.getAttribute("id") == repId) {
+                            lastTargetRep = rep
+                            lastParentAdaptationSet = adaptSet
+
+                            val segmentTemplate = findSegmentTemplate(rep, adaptSet)
+                            lastSegmentTemplate = segmentTemplate
+                            val segmentList = rep.child("SegmentList") ?: adaptSet.child("SegmentList") ?: period.child("SegmentList")
+
+                            // (a rendition or its group can have an address of its own)
+                            val ownBaseUrl = findPeriodBaseUrl(rep, findPeriodBaseUrl(adaptSet, periodBaseUrl))
+                            // Compute per-period init URL
+                            val periodInitUrl = getInitializationUrl(
+                                segmentTemplate, rep, adaptSet, repId, ownBaseUrl
+                            )
+
+                            val periodSegments = generateSegments(
+                                segmentTemplate, segmentList, rep, adaptSet, repId,
+                                ownBaseUrl, isLive, periodCounter, periodInitUrl
+                            ).ifEmpty { if (segmentTemplate == null && segmentList == null) ofWholeFile(rep, adaptSet, ownBaseUrl, index, periodCounter) else emptyList() }
+                            allSegments.addAll(periodSegments)
+                            foundInPeriod = true
+                            break
+                        }
+                    }
+                    if (foundInPeriod) {
+                        periodCounter++
+                        break
+                    }
+                }
+            }
+        } else {
+            // No Period elements - search globally (legacy fallback)
+            val representations = mpd.getElementsByTagName("Representation")
+            for (i in 0 until representations.length) {
+                val rep = representations.item(i) as Element
+                if (rep.getAttribute("id") == repId) {
+                    lastTargetRep = rep
+                    lastParentAdaptationSet = rep.parentNode as? Element
+                    break
+                }
+            }
+            if (lastTargetRep != null) {
+                lastSegmentTemplate = findSegmentTemplate(lastTargetRep!!, lastParentAdaptationSet)
+                val segmentList = lastTargetRep!!.getElementsByTagName("SegmentList").item(0) as? Element
+                    ?: lastParentAdaptationSet?.getElementsByTagName("SegmentList")?.item(0) as? Element
+                val fallbackInitUrl = getInitializationUrl(
+                    lastSegmentTemplate, lastTargetRep!!, lastParentAdaptationSet, repId, baseUrl
+                )
+                allSegments.addAll(generateSegments(
+                    lastSegmentTemplate, segmentList, lastTargetRep!!, lastParentAdaptationSet,
+                    repId, baseUrl, isLive, 0, fallbackInitUrl
+                ).ifEmpty { if (lastSegmentTemplate == null && segmentList == null) ofWholeFile(lastTargetRep!!, lastParentAdaptationSet, findPeriodBaseUrl(lastTargetRep!!, baseUrl), index, 0) else emptyList() })
+            }
+        }
+
+        return lastTargetRep?.let { Found(it, lastParentAdaptationSet, lastSegmentTemplate, allSegments) }
+    }
+
+    /** One segment as the manifest lists it now: by its time when the names are times, else by its number. */
+    fun segment(mpdContent: String, repId: String, mpdUrl: String, sourceUrl: String, number: Long, time: Long?): Segment? {
+        val mpd = parseXml(mpdContent).documentElement
+        val all = collect(mpd, findMpdBaseUrl(mpd, sourceUrl) ?: getBaseUrl(sourceUrl), repId, mpd.attr("type") == "dynamic", null)?.segments.orEmpty()
+        // (a live list that starts anew with each refresh gives the same segment another number: its time stays)
+        return (if (time != null && all.any { it.time > 0 }) all.firstOrNull { it.time == time } else null) ?: all.firstOrNull { it.number == number }
+    }
+
+    /** A film in one file ("SegmentBase"): where the file is, and which part of it says where the segments are. */
+    class WholeFile(val url: String, val indexRange: String?)
+
+    /** Not null when [repId] is one big file without a list of segments: its index has to be read first (the "index" of convertMediaPlaylist). */
+    fun wholeFile(mpdContent: String, repId: String, sourceUrl: String): WholeFile? {
+        val mpd = parseXml(mpdContent).documentElement
+        val base = findMpdBaseUrl(mpd, sourceUrl) ?: getBaseUrl(sourceUrl)
+        val reps = mpd.getElementsByTagName("Representation")
+        val rep = (0 until reps.length).map { reps.item(it) as Element }.firstOrNull { it.getAttribute("id") == repId } ?: return null
+        val set = rep.parentNode as? Element
+        val period = set?.parentNode as? Element
+        if (findSegmentTemplate(rep, set) != null || listOfNotNull(rep, set, period).any { it.child("SegmentList") != null }) return null
+        val url = findPeriodBaseUrl(rep, set?.let { x -> findPeriodBaseUrl(x, period?.let { findPeriodBaseUrl(it, base) } ?: base) } ?: base)
+        if (rep.child("BaseURL") == null && set?.child("BaseURL") == null) return null
+        return WholeFile(url, listOfNotNull(rep, set, period).firstNotNullOfOrNull { it.child("SegmentBase") }?.attr("indexRange"))
+    }
+
+    /** The segments of a film in one file, from its index box ("sidx") in [index] - the bytes of the file's indexRange, or its start. */
+    private fun ofWholeFile(rep: Element, set: Element?, url: String, index: ByteArray?, periodIndex: Int): List<Segment> {
+        val d = index ?: return emptyList()
+        val base = listOfNotNull(rep, set, set?.parentNode as? Element).firstNotNullOfOrNull { it.child("SegmentBase") }
+        val from = base?.attr("indexRange")?.substringBefore('-')?.toLongOrNull() ?: 0L
+        fun u32(p: Int) = java.nio.ByteBuffer.wrap(d).getInt(p).toLong() and 0xFFFFFFFFL
+        // the box itself (other boxes may come before it, when the start of the file was read)
+        var at = 0
+        while (at + 8 <= d.size && String(d, at + 4, 4, Charsets.ISO_8859_1) != "sidx") {
+            val size = if (u32(at) == 1L && at + 16 <= d.size) java.nio.ByteBuffer.wrap(d).getLong(at + 8) else u32(at)
+            if (size < 8 || at + size > d.size) return emptyList()
+            at += size.toInt()
+        }
+        if (at + 32 > d.size) return emptyList()
+        val v1 = d[at + 8].toInt() == 1
+        val timescale = u32(at + 16).coerceAtLeast(1L)
+        var p = at + 20 + (if (v1) 8 else 4)
+        val firstOffset = if (v1) java.nio.ByteBuffer.wrap(d).getLong(p) else u32(p)
+        p += (if (v1) 8 else 4) + 2
+        val count = java.nio.ByteBuffer.wrap(d).getShort(p).toInt() and 0xFFFF
+        p += 2
+        var pos = from + at + u32(at) + firstOffset
+        val header = base?.child("Initialization")?.attr("range") ?: "0-${from + at - 1}"
+        val out = ArrayList<Segment>()
+        var time = 0L
+        for (i in 0 until count) {
+            if (p + 12 > d.size) break
+            val size = u32(p) and 0x7FFFFFFFL
+            val length = u32(p + 4)
+            p += 12
+            if (size <= 0) continue
+            out += Segment(url, length.toDouble() / timescale, i + 1L, time, periodIndex, timescale, initUrl = url, range = "$pos-${pos + size - 1}", initRange = header)
+            pos += size; time += length
+        }
+        return out
     }
 
     /**
@@ -632,7 +715,7 @@ class MpdConverter {
     private val NUMBERED = Regex("\\$(Number|Time|Bandwidth)(?:%0(\\d+)d)?\\$")
 
     /** The address pattern of a manifest with its $...$ parts filled in. */
-    private fun fill(template: String, repId: String, bandwidth: String, number: Int, time: Long): String =
+    private fun fill(template: String, repId: String, bandwidth: String, number: Long, time: Long): String =
         NUMBERED.replace(template.replace("\$RepresentationID\$", repId)) { m ->
             val v = when (m.groupValues[1]) { "Number" -> number.toString(); "Time" -> time.toString(); else -> bandwidth }
             v.padStart(m.groupValues[2].toIntOrNull() ?: 0, '0')
@@ -652,7 +735,7 @@ class MpdConverter {
         if (initAttr.isNullOrBlank()) return null
 
         // Sostituisci template variables
-        return resolveUrl(baseUrl, fill(initAttr, repId, rep.attr("bandwidth") ?: "", 0, 0L))
+        return resolveUrl(baseUrl, fill(initAttr, repId, rep.attr("bandwidth") ?: "", 0L, 0L))
     }
 
     /**
@@ -677,7 +760,7 @@ class MpdConverter {
             // IMPORTANTE: usa Long per timescale alto (es. 10000000)
             val timescale = segmentTemplate.getAttribute("timescale")?.toLongOrNull() ?: 1L
             val mediaTemplate = segmentTemplate.attr("media") ?: return segments
-            val startNumber = segmentTemplate.getAttribute("startNumber")?.toIntOrNull() ?: 1
+            val startNumber = segmentTemplate.getAttribute("startNumber")?.toLongOrNull() ?: 1L // (some count from a time stamp, too big for an Int)
             val bandwidth = rep.attr("bandwidth") ?: ""
 
             // Cerca SegmentTimeline
@@ -816,18 +899,28 @@ class MpdConverter {
             val defaultDuration = if (duration != null) duration.toDouble() / timescale.toDouble() else DEFAULT_TARGET_DURATION.toDouble()
 
             val segmentUrls = segmentList.getElementsByTagName("SegmentURL")
+            // The header of the film: without it no player can read the segments (it was not looked for)
+            val start = segmentList.child("Initialization") ?: rep.child("SegmentBase")?.child("Initialization") ?: adaptationSet?.child("SegmentBase")?.child("Initialization")
+            val header = start?.let { i -> i.attr("sourceURL")?.let { resolveUrl(baseUrl, it) } ?: baseUrl.takeIf { i.attr("range") != null } }
+            // lengths written one by one
+            val lengths = segmentList.child("SegmentTimeline")?.getElementsByTagName("S")?.let { l -> (0 until l.length).flatMap { k -> val e = l.item(k) as Element; List((e.attr("r")?.toIntOrNull() ?: 0).coerceIn(0, 100_000) + 1) { e.attr("d")?.toDoubleOrNull() ?: 0.0 } } }
+            val firstNumber = segmentList.attr("startNumber")?.toLongOrNull() ?: 1L
 
             for (i in 0 until segmentUrls.length) {
                 val segmentUrl = segmentUrls.item(i) as Element
-                val media = segmentUrl.attr("media") ?: continue
+                val media = segmentUrl.attr("media")
+                val part = segmentUrl.attr("mediaRange")
+                if (media == null && part == null) continue
 
                 segments.add(Segment(
-                    url = resolveUrl(baseUrl, media),
-                    duration = defaultDuration,
-                    number = i + 1,
+                    url = if (media != null) resolveUrl(baseUrl, media) else baseUrl,
+                    duration = lengths?.getOrNull(i)?.takeIf { it > 0 }?.let { it / timescale } ?: defaultDuration,
+                    number = firstNumber + i,
                     periodIndex = periodIndex,
                     timescale = timescale,
-                    initUrl = periodInitUrl
+                    initUrl = header ?: periodInitUrl,
+                    range = part,
+                    initRange = start?.attr("range"),
                 ))
             }
         }
@@ -932,17 +1025,20 @@ class MpdConverter {
     /**
      * Data class per segmento
      */
-    private data class Segment(
+    data class Segment(
         val url: String,
         val duration: Double,
-        val number: Int,
+        val number: Long,
         val time: Long = 0,
         /** Which Period this segment belongs to (0-based) */
         val periodIndex: Int = 0,
         /** Timescale from the SegmentTemplate for this segment's period */
         val timescale: Long = 1L,
         /** Init segment URL for this segment's period */
-        val initUrl: String? = null
+        val initUrl: String? = null,
+        /** "first-last" when the segment (its header) is only a part of the file at [url] ([initUrl]). */
+        val range: String? = null,
+        val initRange: String? = null,
     )
 
     /**

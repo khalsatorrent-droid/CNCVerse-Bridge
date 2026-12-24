@@ -425,7 +425,8 @@ fun ServerScreen(
                                         if (enable) {
                                             val running = status as? ServerStatus.Running
                                             ServerState.isStremioMode.value = true
-                                            coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                                            launchBackground {
+                                                // (also when the tab is left at once: the switch then stood on with no tunnel behind it)
                                                 // No token needed: without one the bridge starts a free quick tunnel
                                                 if (!CloudflaredManager.isInstalled()) {
                                                     ServerState.isStremioMode.value = false
@@ -436,7 +437,7 @@ fun ServerScreen(
                                             }
                                         } else {
                                             ServerState.isStremioMode.value = false
-                                            coroutineScope.launch(kotlinx.coroutines.Dispatchers.IO) { CloudflaredManager.stopTunnel() }
+                                            launchBackground { CloudflaredManager.stopTunnel() }
                                         }
                                     },
                                     colors = SwitchDefaults.colors(

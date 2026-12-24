@@ -43,7 +43,6 @@ fun ExtensionsScreen(
     onRefreshRepos: suspend () -> Unit,
     onOpenSettings: (String) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     val globalLoadedPlugins by ServerState.globalLoadedPlugins.collectAsState()
     
     var searchQuery by remember { mutableStateOf("") }
@@ -88,7 +87,8 @@ fun ExtensionsScreen(
                     ap.plugin.description?.contains(searchQuery, ignoreCase = true) == true) &&
                 (!showOnlyInstalled || installedPlugins.any { it.internalName == ap.plugin.internalName && it.repoUrl == ap.repoEntry.url })
             }
-            .sortedBy { it.plugin.name }
+            .distinctBy { it.repoEntry.url to it.plugin.internalName }
+            .sortedBy { it.plugin.name.lowercase() }
     }
 
     Column(
@@ -102,15 +102,17 @@ fun ExtensionsScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 20.dp, vertical = 16.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column {
+            Column(Modifier.weight(1f)) {
                 Text(
                     "Extensions",
                     color = TextPrimary,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                 )
                 Text(
                     "${installedPlugins.size} installed · ${availablePlugins.size} available",
@@ -119,22 +121,6 @@ fun ExtensionsScreen(
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                val updatable = installedPlugins.filter { installStates[it.internalName] is PluginInstallState.UpdateAvailable }
-                if (updatable.isNotEmpty()) {
-                    OutlinedButton(
-                        onClick = {
-                            launchBackground { com.cncverse.stremiobridge.server.BridgeRuntime.updateAllPlugins() }
-                        },
-                        modifier = Modifier.height(36.dp),
-                        shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, Amber400),
-                        contentPadding = PaddingValues(horizontal = 12.dp),
-                    ) {
-                        Icon(Icons.Filled.Upgrade, contentDescription = null, tint = Amber400, modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Update all (${updatable.size})", color = Amber400, fontSize = 11.sp)
-                    }
-                }
                 if (isRefreshing) {
                     CircularProgressIndicator(
                         color = Violet400,
@@ -143,7 +129,7 @@ fun ExtensionsScreen(
                     )
                 } else {
                     IconButton(
-                        onClick = { scope.launch { onRefreshRepos() } },
+                        onClick = { launchBackground { onRefreshRepos() } },
                         modifier = Modifier
                             .size(36.dp)
                             .background(AmoledCard, CircleShape),
@@ -166,6 +152,24 @@ fun ExtensionsScreen(
                 ) {
                     Icon(Icons.Filled.Add, contentDescription = "Add Repo", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
+            }
+        }
+
+        // on a line of its own: next to the other buttons it covered them (and the title) on a phone
+        val updatable = installedPlugins.count { installStates[it.internalName] is PluginInstallState.UpdateAvailable }
+        if (updatable > 0) {
+            OutlinedButton(
+                onClick = {
+                    launchBackground { com.cncverse.stremiobridge.server.BridgeRuntime.updateAllPlugins() }
+                },
+                modifier = Modifier.padding(start = 20.dp, end = 20.dp, bottom = 12.dp).heightIn(min = 36.dp),
+                shape = RoundedCornerShape(18.dp),
+                border = BorderStroke(1.dp, Amber400),
+                contentPadding = PaddingValues(horizontal = 14.dp),
+            ) {
+                Icon(Icons.Filled.Upgrade, contentDescription = null, tint = Amber400, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Update all ($updatable)", color = Amber400, fontSize = 12.sp)
             }
         }
 
@@ -367,8 +371,10 @@ fun ExtensionsScreen(
                             com.cncverse.stremiobridge.server.StremioServer.saveDisabledPlugins()
                             enabledTick++
                         },
-                        onInstall = { scope.launch { onInstallPlugin(ap) } },
-                        onUninstall = { scope.launch { onUninstallPlugin(ap.plugin.internalName) } },
+                        // on the app's own scope: leaving this tab stopped them half way (deleted but still loaded, a
+                        // repository that stayed at "loading" and was not saved)
+                        onInstall = { launchBackground { onInstallPlugin(ap) } },
+                        onUninstall = { launchBackground { onUninstallPlugin(ap.plugin.internalName) } },
                         onOpenSettings = { onOpenSettings(ap.plugin.internalName) },
                         selecting = selecting && name in installedNames,
                         checked = name in selected,
@@ -383,7 +389,7 @@ fun ExtensionsScreen(
     // ── Add Repo Dialog ────────────────────────────────────────────────────
     if (showReportCard) ReportCardDialog(
         onDismiss = { showReportCard = false },
-        onUninstall = { id -> scope.launch { onUninstallPlugin(id) } },
+        onUninstall = { id -> launchBackground { onUninstallPlugin(id) } },
         onUninstallMany = { ids -> launchBackground { com.cncverse.stremiobridge.server.BridgeRuntime.uninstallPlugins(ids) } },
     )
 
@@ -422,7 +428,7 @@ fun ExtensionsScreen(
             onDismiss = { showAddRepoDialog = false },
             onAdd = { url ->
                 showAddRepoDialog = false
-                scope.launch { onAddRepo(url) }
+                launchBackground { onAddRepo(url) }
             },
             onRemove = onRemoveRepo,
         )

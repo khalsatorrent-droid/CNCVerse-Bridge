@@ -282,8 +282,12 @@ data class StreamRequestContext(
     val runtimeSec: Int? = null,
     /** True when [runtimeSec] is a usual length for this kind of title (no lookup answered): the bitrate is then shown with a "~". */
     val runtimeApprox: Boolean = false,
-    /** File sizes the servers reported for direct links (link -> bytes), for links whose text gives none. */
+    /** File sizes the servers reported for direct links (link -> bytes): these win over a size in the link's text. */
     val sizes: Map<String, Long> = emptyMap(),
+    /** Running times read from the files themselves (link -> seconds): the right one for this very version of the film. */
+    val seconds: Map<String, Double> = emptyMap(),
+    /** Measured bitrates of adaptive streams (media playlist -> what was measured). */
+    val rates: Map<String, com.cncverse.stremiobridge.server.PlaylistRate.Rate> = emptyMap(),
     /** The preferred audio languages (Settings → Streams): listed first, so "+N more" never hides them. */
     val preferredLanguages: List<String> = emptyList(),
 )
@@ -454,6 +458,16 @@ object StreamVariables {
         return if (all.size == 1) parseSizeMatch(all[0]) else null // ambiguous pack listing → unknown
     }
 
+    /** A link's text that stands for more than one episode ("S01 Complete", "S02 1080p", "E01-E10", "Batch"). */
+    private val PACK_RX = Regex(
+        "(?<![A-Za-z0-9])(?:s(?:eason)?[ ._]?[0-9]{1,2}(?![0-9]|[ ._-]*(?:e|ep|episode|x)[ ._]?[0-9])|complete|batch|(?:season|series) pack|all episodes|" +
+            "(?:s[0-9]{1,2}[ ._-]?)?e(?:p(?:isode)?s?)?[ ._]?[0-9]{1,3} ?(?:-|to) ?(?:e(?:p)?)?[0-9]{1,3})(?![A-Za-z0-9])", RegexOption.IGNORE_CASE)
+
+    /** More than any film of this resolution needs, in bits per second. */
+    private fun mostFor(resolution: String?): Double = when (resolution) {
+        "2160p", "4320p", null -> 130e6; "1440p" -> 80e6; "1080p" -> 55e6; "720p" -> 20e6; else -> 10e6
+    }
+
     private fun streamTypeFrom(info: StreamInfo?, stream: StremioStream): String {
         when (info?.linkType?.uppercase()) {
             "M3U8" -> return "HLS"
@@ -540,7 +554,12 @@ object StreamVariables {
      * File size in bytes when the link's own name says so, else null - never guessed from a
      * multi-quality pack title. Same value the formatter shows as {stream.size}.
      */
-    fun sizeBytesOf(stream: StremioStream): Long? {
+    fun sizeBytesOf(stream: StremioStream): Long? =
+        // the real size, once the file's server has told it
+        com.cncverse.stremiobridge.server.SizeProbe.known(stream.url) ?: statedSizeOf(stream)
+
+    /** The size the link's own text gives. */
+    internal fun statedSizeOf(stream: StremioStream): Long? {
         val linkText = stream.info?.linkName ?: stream.title
         val releaseText = stream.name?.substringBeforeLast('\n', "")?.takeIf { it.isNotBlank() }
         return sizeFrom(resolutionOf(stream), linkText, releaseText)
@@ -632,15 +651,25 @@ object StreamVariables {
         val file = fileNameOf(stream)
 
         // Bitrate: file size over running time (or the HLS rendition's bandwidth); an HLS link without a size gets an estimated one
-        val size = sizeFrom(resolution, linkText, releaseText) ?: stream.url?.let { ctx.sizes[it] }
-        val runtime = ctx.runtimeSec?.takeIf { it > 0 }
-        val bw = info?.bandwidth?.takeIf { it > 0 }
-        val bps: Long? = if (size != null && size > 0 && runtime != null) size * 8 / runtime else bw
-        val estSize: Long? = if ((size == null || size <= 0) && bw != null && runtime != null && !ctx.runtimeApprox) bw * runtime / 8 else null
+        val realSize = stream.url?.let { ctx.sizes[it] }?.takeIf { it > 0 }
+        val size = realSize ?: sizeFrom(resolution, linkText, releaseText)?.takeIf { it > 0 }
+        val ownTime = stream.url?.let { ctx.seconds[it] }?.takeIf { it > 0 }
+        val titleTime = ctx.runtimeSec?.takeIf { it > 0 }
+        val measured = info?.playlist?.let { ctx.rates[it] }
+        val bw = measured?.bps ?: info?.bandwidth?.takeIf { it > 0 }
+        val time: Double? = ownTime ?: measured?.seconds ?: titleTime?.toDouble()
+        // a size from the text alone can be the one of a whole season: no bitrate is better than that one
+        val packSize = realSize == null && size != null && time != null && ctx.episode != null &&
+            (PACK_RX.containsMatchIn(linkText.orEmpty()) || size * 8 / time > mostFor(resolution))
+        val fromFile = size != null && time != null && !packSize
+        val bps: Long? = if (fromFile) (size!! * 8 / time!!).toLong() else bw
+        val timeSure = ownTime != null || measured != null || !ctx.runtimeApprox
+        val estSize: Long? = if (size == null && bw != null && time != null && timeSure) (bw * time / 8).toLong() else null
         val bitrate = bps?.takeIf { it in 50_000L..400_000_000L }?.let { b ->
             val mbps = b / 1_000_000.0
-            (if (ctx.runtimeApprox && size != null && size > 0 && runtime != null) "~" else "") +
-                (if (mbps < 10) String.format(java.util.Locale.ROOT, "%.1f", mbps) else mbps.toLong().toString()) + " Mbps"
+            val rough = if (fromFile) !timeSure else if (measured != null) !measured.exact else info?.bandwidthRough == true
+            (if (rough) "~" else "") +
+                (if (mbps < 9.95) String.format(java.util.Locale.ROOT, "%.1f", mbps) else Math.round(mbps).toString()) + " Mbps"
         }
 
         return mapOf(

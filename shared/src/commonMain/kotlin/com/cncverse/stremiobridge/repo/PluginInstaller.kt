@@ -54,7 +54,8 @@ object PluginInstaller {
         }
     }
 
-    /** Persist the current installed plugin list to disk. */
+    /** Persist the current installed plugin list to disk. (One at a time: several extensions are installed side by side.) */
+    @Synchronized
     private fun saveInstalledPlugins(cacheDir: String) {
         try {
             keepBackup(cacheDir)
@@ -70,7 +71,8 @@ object PluginInstaller {
         RepoState.setInstallState(plugin.internalName, PluginInstallState.Installing("Downloading…"))
         ServerState.info("Installing '${plugin.name}'…")
 
-        val file = PluginRepository.downloadPlugin(plugin, cacheDir, fileBaseFor(plugin.internalName, ap.repoEntry.url))
+        val key = plugin.internalName + "|" + ap.repoEntry.url
+        val file = try { PluginRepository.downloadPlugin(plugin, cacheDir, fileBaseFor(plugin.internalName, ap.repoEntry.url, key)) } finally { basesInUse.remove(key) }
         return if (file != null) {
             val installed = InstalledPlugin(
                 internalName = plugin.internalName,
@@ -94,6 +96,18 @@ object PluginInstaller {
             false
         }
     }
+
+    /**
+     * Installs all of [list], a few downloads at a time ("Install all" of a repository with a hundred extensions, or thirty
+     * updates at once, went one by one and took minutes). Returns the ones that worked.
+     */
+    suspend fun installSeveral(list: List<AvailablePlugin>, cacheDir: String): List<AvailablePlugin> = coroutineScope {
+        val gate = kotlinx.coroutines.sync.Semaphore(DOWNLOADS)
+        list.map { ap ->
+            async(Dispatchers.IO) { gate.acquire(); try { ap.takeIf { installPlugin(it, cacheDir) } } finally { gate.release() } }
+        }.awaitAll().filterNotNull()
+    }
+    private const val DOWNLOADS = 5
 
     /** Uninstall a plugin: remove the .cs3 file (and its converted jars) from disk and clear install record. */
     suspend fun uninstallPlugin(internalName: String, cacheDir: String) = withContext(Dispatchers.IO) {
@@ -215,16 +229,20 @@ object PluginInstaller {
      * File name (without ".cs3") for a plugin from [repoUrl]: the one it already has, else its
      * lower-cased name, else that name plus a repo tag when another installed plugin uses it.
      */
-    private fun fileBaseFor(internalName: String, repoUrl: String): String {
+    @Synchronized
+    private fun fileBaseFor(internalName: String, repoUrl: String, key: String): String {
         val installed = RepoState.installedPlugins.value
         val isSelf = { p: InstalledPlugin ->
             p.internalName == internalName && normalizeRepoUrl(p.repoUrl) == normalizeRepoUrl(repoUrl)
         }
-        val taken = installed.filterNot(isSelf).map { File(it.localPath).nameWithoutExtension }.toSet()
+        // (also the names of the ones being downloaded at this moment)
+        val taken = installed.filterNot(isSelf).map { File(it.localPath).nameWithoutExtension }.toSet() + basesInUse.filterKeys { it != key }.values
         val own = installed.find(isSelf)?.let { File(it.localPath).nameWithoutExtension }
         val plain = sanitizeName(internalName)
-        return listOfNotNull(own, plain).firstOrNull { it !in taken } ?: "$plain-${repoTag(repoUrl)}"
+        return (listOfNotNull(own, plain).firstOrNull { it !in taken } ?: "$plain-${repoTag(repoUrl)}").also { basesInUse[key] = it }
     }
+
+    private val basesInUse = java.util.concurrent.ConcurrentHashMap<String, String>()
 
     /**
      * Startup fix for older installs: plugins whose names differ only in case or symbols
@@ -277,10 +295,11 @@ object PluginInstaller {
             RepoState.getInstallState(inst.internalName) is PluginInstallState.UpdateAvailable
         }
 
-        toUpdate.forEach { inst ->
+        val gate = kotlinx.coroutines.sync.Semaphore(DOWNLOADS)
+        coroutineScope { toUpdate.map { inst -> async(Dispatchers.IO) { gate.acquire(); try {
             val ap = available.find {
                 it.plugin.internalName == inst.internalName && it.repoEntry.url == inst.repoUrl
-            } ?: return@forEach
+            } ?: return@async
 
             // 1. Snapshot the current globally-disabled state before touching anything.
             val wasDisabled = com.cncverse.stremiobridge.server.StremioServer.disabledPlugins
@@ -305,7 +324,7 @@ object PluginInstaller {
                 RepoState.setInstallState(inst.internalName, PluginInstallState.UpdateAvailable(ap.plugin.version))
                 saveInstalledPlugins(cacheDir)
                 ServerState.warn("Update of '${inst.displayName}' to v${ap.plugin.version} failed — keeping v${inst.version}")
-                return@forEach
+                return@async
             }
 
             // 3. Restore the enabled/disabled state the plugin had before the update.
@@ -317,7 +336,7 @@ object PluginInstaller {
                         if (wasDisabled) "kept disabled" else "re-enabled"
                 )
             }
-        }
+        } finally { gate.release() } } }.awaitAll() }
     }
 
     /**
