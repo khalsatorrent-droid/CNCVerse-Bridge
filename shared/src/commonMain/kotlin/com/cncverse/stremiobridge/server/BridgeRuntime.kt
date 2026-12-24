@@ -51,6 +51,7 @@ object BridgeRuntime {
     private var periodicUpdateJob: Job? = null
 
     private val REFRESH_INTERVAL_MS = 30L * 60L * 1000L // 30 minutes
+    private const val IDLE_REFRESH_MS = 3 * 3600_000L - 60_000L
 
     /** The address the system itself uses to reach the internet (nothing is sent): the right one of several networks. */
     private fun routedAddress(): String? = runCatching {
@@ -160,7 +161,8 @@ object BridgeRuntime {
         watchdogJob?.cancel()
         watchdogJob = appScope?.launch(Dispatchers.IO) {
             while (isActive) {
-                delay(60 * 1000L)
+                // (every minute while somebody watches, every two otherwise)
+                delay(if (PowerUse.inUse) 60_000L else 120_000L)
                 runCatching {
                     if (ServerState.status.value !is ServerStatus.Running) return@runCatching
                     if (!StremioServer.isRunning) {
@@ -471,8 +473,7 @@ object BridgeRuntime {
             StremioServer.cleanupDisabledPlugins()
             refreshRunningStatus()
             if (stopped()) return@afterStart
-            // Load every home page (genres + items) once the extensions are there; StremioServer
-            // refreshes them every 30 minutes after that
+            // Load every home page (genres + items) once the extensions are there; after that a page is loaded again when it is opened
             runCatching { StremioServer.preWarmHomepages() }
                 .onFailure { e -> ServerState.warn("Startup pre-warm error: ${e.message}") }
         }
@@ -494,7 +495,11 @@ object BridgeRuntime {
         periodicUpdateJob = appScope?.launch(Dispatchers.IO) {
             // First check after 30 minutes
             delay(REFRESH_INTERVAL_MS)
+            var last = System.currentTimeMillis()
             while (isActive) {
+                // Nobody used the bridge since the last check: every 3 hours is enough (each check downloads the list of every repository)
+                if (PowerUse.lastUse < last && System.currentTimeMillis() - last < IDLE_REFRESH_MS) { delay(REFRESH_INTERVAL_MS); continue }
+                last = System.currentTimeMillis()
                 runCatching {
                     ServerState.info("Periodic update check — refreshing repos…")
                     RepoManager.refreshAllRepos()

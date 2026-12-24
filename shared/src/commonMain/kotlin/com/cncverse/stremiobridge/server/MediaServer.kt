@@ -172,8 +172,21 @@ object MediaServer {
         scope.launch { runCatching { trim() } }
         // Old entries go after "Keep hours" even if nothing is being played
         if (cleaner?.isActive != true) cleaner = scope.launch { while (true) { delay(10 * 60_000L); runCatching { trim() } } }
-        if (monitor?.isActive != true) monitor = scope.launch { while (true) { delay(MONITOR_MS); runCatching { checkPlayback() } } }
+        if (monitor?.isActive != true) monitor = scope.launch {
+            while (true) {
+                // Nothing being played: no checks at all until a player asks for something (they ran every 2 seconds, day and night)
+                if (!somethingPlays()) kotlinx.coroutines.withTimeoutOrNull(10 * 60_000L) { monitorWake.receive() }
+                delay(MONITOR_MS); runCatching { checkPlayback() }
+            }
+        }
     }
+    private val monitorWake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    private fun somethingPlays(): Boolean {
+        val now = System.currentTimeMillis()
+        return hlsPlay.isNotEmpty() || files.values.any { !it.warmOnly && now - it.lastAccess <= IDLE_STOP_MS }
+    }
+    /** True while a file is being loaded for a player (also while the player is paused and the read-ahead fills up). */
+    fun isLoading(): Boolean = files.values.any { it.worker != null && !it.complete && !it.stop }
     @Volatile private var monitor: kotlinx.coroutines.Job? = null
     /** How often the read-ahead is checked and topped up. It was 5 s, which is a long time to notice that a downloader has died. */
     private const val MONITOR_MS = 2_000L
@@ -2608,6 +2621,7 @@ object MediaServer {
         val e = fileEntry(id) ?: return call.respondText("Not found", status = HttpStatusCode.NotFound)
         Relay.logPlay(id, e.src.url, "media server")
         e.lastAccess = System.currentTimeMillis()
+        monitorWake.trySend(Unit)
         served.incrementAndGet()
         ensureWorker(e)
         withTimeoutOrNull((FIRST_ANSWER_S + 10) * 1_000) { while (!e.ready) delay(10) }
@@ -3240,6 +3254,7 @@ object MediaServer {
         segPos["$id|$ref"]?.let { (pk, i) ->
             if (hlsPlay.size > 2_000) hlsPlay.clear()
             hlsPlay[pk] = Triple(id, i, System.currentTimeMillis())
+            monitorWake.trySend(Unit)
             prefetch(id, src, pk, i + 1)
         }
         if (ranged) {

@@ -59,7 +59,13 @@ class StremioForegroundService : Service() {
 
     override fun onBind(intent: Intent): IBinder = binder
 
-    /** Keeps the CPU and Wi-Fi awake while the bridge runs, so the system does not put it to sleep. */
+    /**
+     * Keeps the processor and Wi-Fi on while the bridge runs, so the system does not put it to sleep (the tunnel would drop). Wi-Fi
+     * at full power is a large part of what the bridge cost while nobody used it: on battery it is only asked for while a player
+     * uses the bridge ([com.cncverse.stremiobridge.server.PowerUse]); in between Wi-Fi stays connected in its normal mode, and the
+     * first request switches it back. Plugged in (a TV stick, a tablet on its charger) it stays at full power.
+     */
+    @Synchronized
     private fun acquireLocks() {
         runCatching {
             if (cpuLock?.isHeld != true) {
@@ -68,17 +74,51 @@ class StremioForegroundService : Service() {
                     .apply { setReferenceCounted(false); acquire() }
             }
         }
+        locksWanted = true
+        com.cncverse.stremiobridge.server.PowerUse.onChange = { setWifi() }
         runCatching {
-            if (wifiLock?.isHeld != true) {
-                @Suppress("DEPRECATION")
-                wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager)
-                    .createWifiLock(android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF, "CNCVerseBridge:wifi")
-                    .apply { setReferenceCounted(false); acquire() }
+            if (plugReceiver == null) plugReceiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: Intent?) { setWifi() }
+            }.also { r ->
+                registerReceiver(r, android.content.IntentFilter().apply { addAction(Intent.ACTION_POWER_CONNECTED); addAction(Intent.ACTION_POWER_DISCONNECTED) })
             }
+        }
+        setWifi()
+    }
+
+    private var locksWanted = false
+    private var wifiFull = false
+    private var plugReceiver: android.content.BroadcastReceiver? = null
+
+    private fun pluggedIn(): Boolean = runCatching {
+        val b = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return@runCatching true
+        b.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0 || !b.getBooleanExtra(android.os.BatteryManager.EXTRA_PRESENT, true)
+    }.getOrDefault(true)
+
+    /** The Wi-Fi lock that fits this moment. The new one is taken before the old one is given back. */
+    @Suppress("DEPRECATION")
+    @Synchronized
+    private fun setWifi() {
+        if (!locksWanted) return
+        val full = com.cncverse.stremiobridge.server.PowerUse.inUse || pluggedIn()
+        if (wifiLock?.isHeld == true && wifiFull == full) return
+        runCatching {
+            val old = wifiLock
+            val mode = if (full) android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF else android.net.wifi.WifiManager.WIFI_MODE_FULL
+            wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager)
+                .createWifiLock(mode, "CNCVerseBridge:wifi")
+                .apply { setReferenceCounted(false); acquire() }
+            wifiFull = full
+            old?.takeIf { it.isHeld }?.release()
         }
     }
 
+    @Synchronized
     private fun releaseLocks() {
+        locksWanted = false
+        com.cncverse.stremiobridge.server.PowerUse.onChange = null
+        plugReceiver?.let { r -> runCatching { unregisterReceiver(r) } }
+        plugReceiver = null
         runCatching { cpuLock?.takeIf { it.isHeld }?.release() }
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
         cpuLock = null; wifiLock = null

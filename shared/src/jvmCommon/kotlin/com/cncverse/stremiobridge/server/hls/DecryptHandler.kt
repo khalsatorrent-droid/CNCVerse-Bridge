@@ -39,9 +39,9 @@ object DecryptHandler {
      * when the path names a file. Hosts that number their segments in the query ("/segment?n=5") have the same path for every
      * segment; cut there, they all shared one cache entry and the player was handed the wrong piece of video.
      */
-    private fun keyOf(url: String): String {
+    internal fun keyOf(url: String, range: String? = null): String {
         val path = url.substringBefore("?")
-        return if (FILE_NAME_END.containsMatchIn(path)) path else url
+        return (if (FILE_NAME_END.containsMatchIn(path)) path else url) + (if (range != null) "#$range" else "")
     }
 
     suspend fun handleDecryptSegment(call: ApplicationCall) {
@@ -63,7 +63,11 @@ object DecryptHandler {
             // Parameters for URL refresh if 403 (expired token)
             val mpdUrl = call.request.queryParameters["mpd_url"]?.let { HttpClientManager.urlParam(it) }
             val repId = call.request.queryParameters["rep_id"]
-            val segNum = call.request.queryParameters["seg_num"]?.toIntOrNull()
+            val segNum = call.request.queryParameters["seg_num"]?.toLongOrNull()
+            val segTime = call.request.queryParameters["seg_t"]?.toLongOrNull()
+            // a film in one file: which part of it this segment (and the header) is
+            var range = call.request.queryParameters["range"]
+            var initRange = call.request.queryParameters["init_range"]
 
             var decodedSegmentUrl = HttpClientManager.urlParam(segmentUrl)
             var decodedInitUrl = initUrl?.let { HttpClientManager.urlParam(it) }
@@ -71,7 +75,7 @@ object DecryptHandler {
                 return call.respond(HttpStatusCode.Forbidden)
 
             // Check cache first
-            val segmentCacheKey = "${keyOf(decodedSegmentUrl)}_${keyId}"
+            val segmentCacheKey = "${keyOf(decodedSegmentUrl, range)}_${keyId}"
             val cached = SegmentCache.getSegment(segmentCacheKey)
             // Extract custom headers
             val queryParams = call.request.queryParameters.entries()
@@ -84,7 +88,9 @@ object DecryptHandler {
                 // the player catches up with the prefetched ones and waits on a cold fetch
                 prefetchNextSegments(
                     currentSegmentUrl = decodedSegmentUrl,
+                    range = range,
                     initUrl = decodedInitUrl,
+                    initRange = initRange,
                     keyId = keyId,
                     key = key,
                     headers = customHeaders,
@@ -100,16 +106,16 @@ object DecryptHandler {
                 SegmentCache.getSegment(segmentCacheKey)?.let { return@singleFlight it }
                 // Fetch init and segment
                 val (initContent, segmentContent) = try {
-                    fetchSegments(decodedInitUrl, decodedSegmentUrl, customHeaders, proxyUrl)
+                    fetchSegments(decodedInitUrl, decodedSegmentUrl, customHeaders, proxyUrl, range, initRange)
                 } catch (e: Exception) {
                     // If 403 and we have refresh params, try with fresh URLs
                     if (e.message?.contains("403") == true && mpdUrl != null && repId != null && segNum != null) {
                         SegmentCache.invalidateMpd(mpdUrl)
-                        val freshUrls = getFreshSegmentUrls(mpdUrl, repId, segNum, customHeaders, proxyUrl)
-                        if (freshUrls != null) {
-                            decodedSegmentUrl = freshUrls.first
-                            decodedInitUrl = freshUrls.second
-                            fetchSegments(decodedInitUrl, decodedSegmentUrl, customHeaders, proxyUrl)
+                        val fresh = getFreshSegment(mpdUrl, repId, segNum, segTime, customHeaders, proxyUrl)
+                        if (fresh != null) {
+                            decodedSegmentUrl = fresh.url; range = fresh.range
+                            decodedInitUrl = fresh.initUrl ?: decodedInitUrl; initRange = fresh.initRange ?: initRange
+                            fetchSegments(decodedInitUrl, decodedSegmentUrl, customHeaders, proxyUrl, range, initRange)
                         } else {
                             throw e
                         }
@@ -143,7 +149,9 @@ object DecryptHandler {
                 // Prefetch next segments
                 prefetchNextSegments(
                     currentSegmentUrl = decodedSegmentUrl,
+                    range = range,
                     initUrl = decodedInitUrl,
+                    initRange = initRange,
                     keyId = keyId,
                     key = key,
                     headers = customHeaders,
@@ -185,7 +193,8 @@ object DecryptHandler {
             if (!com.cncverse.stremiobridge.server.OutsideAccess.allows(call, decodedInitUrl)) return call.respond(HttpStatusCode.Forbidden)
 
             // Check cleaned init cache
-            val cacheKey = "cleaned_${keyOf(decodedInitUrl)}"
+            val range = call.request.queryParameters["range"]
+            val cacheKey = "cleaned_${keyOf(decodedInitUrl, range)}"
             val cachedCleanedInit = SegmentCache.getCleanedInit(cacheKey)
             if (cachedCleanedInit != null) {
                 respondBytesOrHead(call, cachedCleanedInit, ContentType.parse("video/mp4"), true)
@@ -198,14 +207,15 @@ object DecryptHandler {
             val proxyUrl: String? = null
 
             withContext(Dispatchers.IO) {
-                val initCacheKey = keyOf(decodedInitUrl)
+                val initCacheKey = keyOf(decodedInitUrl, range)
 
                 // Try cache first
                 val initContent = SegmentCache.getInitSegment(initCacheKey) ?: run {
                     val fetched = HttpClientManager.getBytes(
                         url = decodedInitUrl,
                         headers = customHeaders,
-                        proxyUrl = proxyUrl
+                        proxyUrl = proxyUrl,
+                        range = range,
                     )
                     SegmentCache.putInitSegment(initCacheKey, fetched)
                     fetched
@@ -236,93 +246,52 @@ object DecryptHandler {
         initUrl: String?,
         segmentUrl: String,
         headers: Map<String, String>,
-        proxyUrl: String?
+        proxyUrl: String?,
+        range: String?,
+        initRange: String?,
     ): Pair<ByteArray?, ByteArray> {
         return coroutineScope {
             val initDeferred = async {
                 initUrl?.let { url ->
-                    val cacheKey = keyOf(url)
+                    val cacheKey = keyOf(url, initRange)
                     SegmentCache.getInitSegment(cacheKey) ?: run {
-                        val fetched = HttpClientManager.getBytes(url = url, headers = headers, proxyUrl = proxyUrl)
+                        val fetched = HttpClientManager.getBytes(url = url, headers = headers, proxyUrl = proxyUrl, range = initRange)
                         SegmentCache.putInitSegment(cacheKey, fetched)
                         fetched
                     }
                 }
             }
             val segmentDeferred = async {
-                HttpClientManager.getSegmentBytes(url = segmentUrl, headers = headers, proxyUrl = proxyUrl)
+                segmentBytes(segmentUrl, range, headers, proxyUrl)
             }
             Pair(initDeferred.await(), segmentDeferred.await())
         }
     }
 
-    private suspend fun getFreshSegmentUrls(
-        mpdUrl: String,
-        repId: String,
-        segNum: Int,
-        headers: Map<String, String>,
-        proxyUrl: String?
-    ): Pair<String, String?>? {
-        return try {
-            val mpdContent = HttpClientManager.getString(url = mpdUrl, headers = headers, proxyUrl = proxyUrl)
+    private suspend fun segmentBytes(url: String, range: String?, headers: Map<String, String>, proxyUrl: String?): ByteArray =
+        if (range != null) HttpClientManager.getBytes(url = url, headers = headers, proxyUrl = proxyUrl, range = range)
+        else HttpClientManager.getSegmentBytes(url = url, headers = headers, proxyUrl = proxyUrl)
 
-            val factory = javax.xml.parsers.DocumentBuilderFactory.newInstance()
-            factory.isNamespaceAware = true
-            // same guard as MpdConverter.parseXml: a manifest must not pull in local files or other addresses
-            for (f in listOf("http://xml.org/sax/features/external-general-entities", "http://xml.org/sax/features/external-parameter-entities",
-                "http://apache.org/xml/features/nonvalidating/load-external-dtd")) runCatching { factory.setFeature(f, false) }
-            runCatching { factory.isExpandEntityReferences = false }
-            val builder = factory.newDocumentBuilder()
-            val doc = builder.parse(java.io.ByteArrayInputStream(mpdContent.toByteArray(Charsets.UTF_8)))
-            val mpd = doc.documentElement
-
-            val baseUrl = mpdUrl.substringBeforeLast('/') + "/"
-
-            val representations = mpd.getElementsByTagName("Representation")
-            for (i in 0 until representations.length) {
-                val rep = representations.item(i) as org.w3c.dom.Element
-                if (rep.getAttribute("id") == repId) {
-                    val adaptationSet = rep.parentNode as? org.w3c.dom.Element
-
-                    val segmentTemplate = rep.getElementsByTagName("SegmentTemplate").item(0) as? org.w3c.dom.Element
-                        ?: adaptationSet?.getElementsByTagName("SegmentTemplate")?.item(0) as? org.w3c.dom.Element
-                        ?: return null
-
-                    val mediaTemplate = segmentTemplate.getAttribute("media") ?: return null
-                    val initTemplate = segmentTemplate.getAttribute("initialization")
-                    val bandwidth = rep.getAttribute("bandwidth") ?: ""
-
-                    var segmentPath = mediaTemplate
-                        .replace("\$RepresentationID\$", repId)
-                        .replace("\$Bandwidth\$", bandwidth)
-                        .replace("\$Number\$", segNum.toString())
-                        .replace(Regex("\\\$Number%0(\\d+)d\\\$")) { match ->
-                            val width = match.groupValues[1].toIntOrNull() ?: 1
-                            segNum.toString().padStart(width, '0')
-                        }
-
-                    val initPath = initTemplate?.let {
-                        it.replace("\$RepresentationID\$", repId)
-                          .replace("\$Bandwidth\$", bandwidth)
-                    }
-
-                    val finalSegmentUrl = if (segmentPath.startsWith("http")) segmentPath else baseUrl + segmentPath
-                    val finalInitUrl = initPath?.let { if (it.startsWith("http")) it else baseUrl + it }
-
-                    return Pair(finalSegmentUrl, finalInitUrl)
-                }
-            }
-
-            null
-        } catch (e: Exception) {
-            ServerState.warn("getFreshSegmentUrls error: ${e.message}")
-            null
-        }
+    /**
+     * The segment's address as the manifest gives it now (the one asked for was refused: its token has run out). Read by the
+     * converter itself: the small copy of it that was here knew only "$Number$" and took the folder from the address with its
+     * token - a token with a "/" in it, like JioTV's, gave a wrong folder - so the renewed address never worked for those.
+     */
+    private suspend fun getFreshSegment(mpdUrl: String, repId: String, number: Long, time: Long?, headers: Map<String, String>, proxyUrl: String?): MpdConverter.Segment? = try {
+        val from = arrayOfNulls<String>(1)
+        val text = HttpClientManager.getString(url = mpdUrl, headers = headers, proxyUrl = proxyUrl, finalUrl = from)
+        SegmentCache.noteMpdSource(mpdUrl, from[0]); SegmentCache.putMpd(mpdUrl, text)
+        MpdConverter().segment(text, repId, mpdUrl, from[0] ?: mpdUrl, number, time)
+    } catch (e: CancellationException) { throw e } catch (e: Exception) {
+        ServerState.warn("DASH: a new address for the segment could not be read: ${e.message}")
+        null
     }
 
     private fun prefetchNextSegments(
         currentSegmentUrl: String,
+        range: String?,
         initUrl: String?,
+        initRange: String?,
         keyId: String,
         key: String,
         headers: Map<String, String>,
@@ -330,7 +299,7 @@ object DecryptHandler {
         count: Int = 3
     ) {
         // Live playlists record the real next segments (any naming scheme); otherwise guess +1
-        val nextUrls = SegmentCache.nextSegments(currentSegmentUrl) ?: run {
+        val nextUrls = SegmentCache.nextSegments(currentSegmentUrl, range) ?: if (range != null) return else run {
             val regex = Regex("""[_-](\d+)\.m4[sv]""")
             val match = regex.find(currentSegmentUrl) ?: return
             val currentNum = match.groupValues[1].toIntOrNull() ?: return
@@ -342,9 +311,11 @@ object DecryptHandler {
             }
         }
 
-        for (nextUrl in nextUrls.take(count)) {
+        for (next in nextUrls.take(count)) {
+            val nextUrl = next.substringBefore('#')
+            val nextRange = next.substringAfter('#', "").ifEmpty { null }
 
-            val segmentCacheKey = "${keyOf(nextUrl)}_$keyId"
+            val segmentCacheKey = "${keyOf(nextUrl, nextRange)}_$keyId"
 
             if (SegmentCache.hasSegment(segmentCacheKey) || !SegmentCache.markPrefetching(segmentCacheKey)) {
                 continue
@@ -355,17 +326,13 @@ object DecryptHandler {
                   // Shares the in-flight fetch with any viewer asking for this segment meanwhile
                   SegmentCache.singleFlight(segmentCacheKey) {
                     SegmentCache.getSegment(segmentCacheKey)?.let { return@singleFlight it }
-                    val initCacheKey = initUrl?.substringBefore("?")
-                    val initContent = initCacheKey?.let { SegmentCache.getInitSegment(it) }
-                        ?: initUrl?.let {
-                            HttpClientManager.getBytes(url = it, headers = headers, proxyUrl = proxyUrl)
-                        }
+                    // (stored under the same name as everywhere else: a header whose name is in the query was downloaded again each time)
+                    val initContent = initUrl?.let { u ->
+                        SegmentCache.getInitSegment(keyOf(u, initRange))
+                            ?: HttpClientManager.getBytes(url = u, headers = headers, proxyUrl = proxyUrl, range = initRange).also { SegmentCache.putInitSegment(keyOf(u, initRange), it) }
+                    }
 
-                    val segmentContent = HttpClientManager.getSegmentBytes(
-                        url = nextUrl,
-                        headers = headers,
-                        proxyUrl = proxyUrl
-                    )
+                    val segmentContent = segmentBytes(nextUrl, nextRange, headers, proxyUrl)
 
                     val decrypted = CencDecryptor.decryptSegment(
                         initSegment = initContent,

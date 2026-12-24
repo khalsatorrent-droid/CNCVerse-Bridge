@@ -353,6 +353,8 @@ object StremioServer {
         val f = catalogsOffMarker ?: return
         runCatching { if (ServerState.disableCatalogsGlobally) f.writeText("1") else f.delete() }
             .onFailure { ServerState.warn("Failed to save global catalog setting: ${it.message}") }
+        // switched on again: the genres (not asked for while they were off) are needed now
+        if (!ServerState.disableCatalogsGlobally && engine != null) manifestRefreshScope.launch { refreshManifestAndHomepages() }
     }
 
     private fun loadDisabledPlugins() {
@@ -813,6 +815,7 @@ object StremioServer {
         intercept(io.ktor.server.application.ApplicationCallPipeline.Call) {
             call.response.header("Access-Control-Allow-Origin", "*")
             call.response.header("Access-Control-Allow-Headers", "*")
+            if (PowerUse.counts(call.request.path())) PowerUse.touch()
 
             // Track the public base URL from the Host header so proxy/admin URLs
             // reflect the domain the client is connecting through (not the LAN IP).
@@ -986,6 +989,7 @@ object StremioServer {
 
     /** Serves a catalog request (empty when catalogs are turned off). */
     private suspend fun ApplicationCall.respondCatalog() {
+        lastCatalogUse = System.currentTimeMillis()
         if (ServerState.disableCatalogsGlobally) {
             respond(StremioCatalogResponse(emptyList()))
             return
@@ -2140,14 +2144,21 @@ object StremioServer {
         providerCatalogCache.keys.retainAll(currentNames)
     }
 
-    private const val HOME_REFRESH_INTERVAL_MS = 30 * 60_000L
+    private const val HOME_REFRESH_INTERVAL_MS = 24 * 3600_000L
+    /** When a catalog of this bridge was last opened (0: not since the start). */
+    @Volatile private var lastCatalogUse = 0L
 
-    /** Reloads every extension's home page (genres + items) every 30 minutes while the server runs. */
+    /**
+     * Once a day, and only when somebody opened one of the bridge's catalogs since: the home pages' genres are asked for again. A
+     * page that is opened refreshes by itself (see [buildCatalog]). This ran every 30 minutes, day and night, for every installed
+     * extension - hundreds of pages, also for people who only use other catalogs - and cost battery, data and speed.
+     */
     fun startPeriodicRefreshJob() {
         periodicRefreshJob?.cancel()
         periodicRefreshJob = manifestRefreshScope.launch {
             while (isActive) {
                 delay(HOME_REFRESH_INTERVAL_MS)
+                if (System.currentTimeMillis() - lastCatalogUse > HOME_REFRESH_INTERVAL_MS) continue
                 // the refresh asks 30+ extensions' sites at once: while a video is being streamed it waits (at most 15 min) so it does not compete for the connection
                 var waited = 0L
                 while (waited < 15 * 60_000L && MediaServer.isStreaming()) { delay(15_000L); waited += 15_000L }
@@ -2223,6 +2234,8 @@ object StremioServer {
             ServerState.info("🔄 Refreshing home pages & provider manifest catalogs in background…")
             val apis = loadedApis.toList()
             if (apis.isEmpty()) return
+            // catalogs switched off: nobody can open these pages (one is loaded when it is opened after they are switched on again)
+            if (ServerState.disableCatalogsGlobally) { firstCatalogDefs.complete(Unit); return }
 
             // 1. Clear dynamic sections cache on providers so fresh sections are fetched
             apis.forEach { runCatching { it.clearCache() } }
@@ -2253,7 +2266,8 @@ object StremioServer {
             firstCatalogDefs.complete(Unit)
 
             // 3. Pre-warm home page catalogs into newHomePageCache
-            val catalogsToPrewarm = newProviderCatalogs.values.flatten().distinctBy { it.id }
+            val hidden = streamPrefs.disabledCatalogs
+            val catalogsToPrewarm = newProviderCatalogs.values.flatten().distinctBy { it.id }.filter { "${it.type}/${it.id}" !in hidden }
             ServerState.info("🔥 Pre-warming ${catalogsToPrewarm.size} fresh home page(s)…")
             // Home pages are background work: while someone is waiting for a stream search they hold back (at most 3
             // minutes in all per refresh), so the extensions' sites and the device's connections go to the search first
@@ -3188,6 +3202,8 @@ object StremioServer {
     private suspend fun buildAllTv(search: String?, skip: Int, merge: Boolean = true): List<StremioMeta> {
         if (skip > 0) return emptyList()
         val defs = tvSources()
+        // Pages that have become old are loaded again in the background, this list goes out at once (opening a page refreshes it)
+        streamSearchScope.launch { for (d in defs) if (homePageCatalogCache["tv:${d.id}:null"]?.isNotEmpty() == true) runCatching { buildCatalog("tv", d.id, null, 0, null) } }
         // a source whose first page is not loaded yet is loaded now (each one is cached by buildCatalog), all at the same time
         coroutineScope {
             defs.filter { d -> homePageCatalogCache.keys.none { it.startsWith("tv:${d.id}:") } }.map { d ->

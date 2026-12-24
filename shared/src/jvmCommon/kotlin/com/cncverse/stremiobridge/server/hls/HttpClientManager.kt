@@ -111,17 +111,33 @@ object HttpClientManager {
     suspend fun getBytes(
         url: String,
         headers: Map<String, String> = emptyMap(),
-        proxyUrl: String? = null
+        proxyUrl: String? = null,
+        /** "first-last": only this part of the file. */
+        range: String? = null,
     ): ByteArray {
-        val request = buildRequest(url, headers)
+        val part = range?.let { PART.matchEntire(it) }?.let { it.groupValues[1].toLong() to it.groupValues[2].toLong() }
+        if (part != null && (part.second < part.first || part.second - part.first > MAX_PART)) throw Exception("bad range $range")
+        val request = buildRequest(url, if (part != null) headers + ("Range" to "bytes=$range") else headers)
 
         return routed(request, proxyUrl, url, pluginOf(headers)).use { response ->
             if (!response.isSuccessful) {
                 throw httpError(response)
             }
+            // a host that sends the whole film instead of the part: the part is taken out of it, the rest is not read
+            if (part != null) {
+                val src = response.body?.source() ?: throw Exception("Empty response body")
+                if (response.code != 206) src.skip(part.first)
+                val out = okio.Buffer()
+                val want = part.second - part.first + 1
+                while (out.size < want) if (src.read(out, want - out.size) < 0) break
+                return@use out.readByteArray()
+            }
             response.body?.bytes() ?: throw Exception("Empty response body")
         }
     }
+
+    private val PART = Regex("(\\d{1,18})-(\\d{1,18})")
+    private const val MAX_PART = 256L * 1024 * 1024
 
     /**
      * Media segment fetch with a hedge for slow tunnels. Ultrasurf (Jio) often answers

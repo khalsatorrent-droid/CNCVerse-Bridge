@@ -4,9 +4,6 @@ import com.cncverse.stremiobridge.state.ServerState
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.Arrays
-import javax.crypto.Cipher
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
 /**
  * Decrypts CENC encrypted MP4 segments.
@@ -33,9 +30,9 @@ object CencDecryptor {
         keyHex: String,
         excludeInit: Boolean = false  // EasyProxy: include init in every segment
     ): ByteArray {
-        val keyIdBytes = hexStringToByteArray(keyIdHex)
-        val keyBytes = hexStringToByteArray(keyHex)
-        val keyMap = mapOf(ByteBuffer.wrap(keyIdBytes) to keyBytes)
+        // several keys: "id1,id2" and "key1,key2", in the same order
+        val values = keyHex.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        val keys = keyIdHex.split(',').map { it.trim().replace("-", "").lowercase() }.zip(values).associate { (id, k) -> id to hexStringToByteArray(k) }
 
         val combinedData = if (initSegment != null) {
             val combined = ByteArray(initSegment.size + mediaSegment.size)
@@ -43,11 +40,12 @@ object CencDecryptor {
             System.arraycopy(mediaSegment, 0, combined, initSegment.size, mediaSegment.size)
             combined
         } else {
-            mediaSegment
+            mediaSegment.copyOf()
         }
 
-        val decrypter = MP4Decrypter(keyMap, excludeInit)
-        return decrypter.decryptSegment(combinedData)
+        // the samples first, where they are; then the boxes that say "encrypted" are taken out
+        SampleCipher(keys).run(combinedData)
+        return MP4Decrypter(excludeInit).decryptSegment(combinedData)
     }
 
     private fun hexStringToByteArray(s: String): ByteArray {
@@ -63,17 +61,11 @@ object CencDecryptor {
     }
 }
 
+/** Takes the encryption boxes out of a segment (its samples are clear already). */
 private class MP4Decrypter(
-    private val keyMap: Map<ByteBuffer, ByteArray>,
     private val excludeInit: Boolean = true
 ) {
-    private var currentKey: ByteArray? = null
-    private var trunSampleSizes: IntArray = IntArray(0)
-    private var currentSampleInfo: List<CencSampleInfo> = emptyList()
     private var encryptionOverhead = 0
-    private var defaultIvSize = 8
-    /** tfhd default_sample_size of the fragment being processed, used when trun carries no sizes. */
-    private var fragmentDefaultSampleSize = 0
 
     // Atoms that are part of init segment (excluded when excludeInit=true)
     private val initAtoms = setOf("ftyp", "moov", "free", "skip")
@@ -84,14 +76,17 @@ private class MP4Decrypter(
 
         val result = ByteBuffer.allocate(data.size)
         var i = 0
+        var started = false
         while (i < atoms.size) {
             val atom = atoms[i]
 
-            if (excludeInit && initAtoms.contains(atom.typeString)) {
+            // (filler between a fragment's header and its data has to stay: the header says how far away the data is)
+            if (excludeInit && initAtoms.contains(atom.typeString) && !(started && (atom.typeString == "free" || atom.typeString == "skip"))) {
                 i++
                 continue
             }
 
+            if (atom.typeString == "moof") started = true
             when (atom.typeString) {
                 "moov" -> {
                     result.put(processMoov(atom).pack())
@@ -102,19 +97,12 @@ private class MP4Decrypter(
                     i++
                 }
                 "moof" -> {
-                    // processMoof sets state scoped to THIS fragment
                     val processedMoof = processMoof(atom)
                     result.put(processedMoof.pack())
                     i++
-                    // Process matching mdat immediately
-                    if (i < atoms.size && atoms[i].typeString == "mdat") {
-                        result.put(decryptMdat(atoms[i]).pack())
-                        i++
-                    }
                 }
                 "mdat" -> {
-                    // Orphan mdat
-                    result.put(decryptMdat(atom).pack())
+                    result.put(atom.pack())
                     i++
                 }
                 "pssh" -> {
@@ -127,16 +115,6 @@ private class MP4Decrypter(
             }
         }
         return Arrays.copyOf(result.array(), result.position())
-    }
-
-    private fun processAtom(type: String, atom: MP4Atom): MP4Atom {
-        return when (type) {
-            "moov" -> processMoov(atom)
-            "moof" -> processMoof(atom)
-            "sidx" -> processSidx(atom)
-            "mdat" -> decryptMdat(atom)
-            else -> atom
-        }
     }
 
     private fun processMoov(moov: MP4Atom): MP4Atom {
@@ -190,220 +168,17 @@ private class MP4Decrypter(
     }
 
     private fun processTraf(traf: MP4Atom): MP4Atom {
-        val parser = MP4Parser(traf.data)
         val newTrafData = ByteBuffer.allocate(traf.data.size)
-        var tfhd: MP4Atom? = null
-        var sampleCount = 0
-        var sampleInfo = emptyList<CencSampleInfo>()
-        
-        val atoms = parser.listAtoms()
-
-        // (Overhead is now calculated in processMoof for the entire moof box)
-
-        for (atom in atoms) {
-            when (atom.typeString) {
-                "tfhd" -> {
-                    tfhd = atom
-                    fragmentDefaultSampleSize = tfhdDefaultSampleSize(atom)
-                    newTrafData.put(atom.pack())
-                }
-                "trun" -> {
-                    sampleCount = processTrun(atom)
-                    newTrafData.put(modifyTrun(atom).pack())
-                }
-                "senc" -> {
-                    sampleInfo = parseSenc(atom, sampleCount)
-                }
-                "saiz", "saio", "sbgp", "sgpd" -> {
-                     // Skip - strip all encryption-related boxes so ExoPlayer
-                     // doesn't expect senc data in decrypted segments
-                }
-                else -> {
-                    newTrafData.put(atom.pack())
-                }
-            }
+        // (the overhead is worked out in processMoof for the whole box)
+        for (atom in MP4Parser(traf.data).listAtoms()) when (atom.typeString) {
+            "trun" -> newTrafData.put(modifyTrun(atom).pack())
+            // all encryption boxes are left out, so that a player does not look for keys
+            "senc", "saiz", "saio", "sbgp", "sgpd" -> {}
+            else -> newTrafData.put(atom.pack())
         }
-
-        if (tfhd != null) {
-            val tfhdBuffer = ByteBuffer.wrap(tfhd.data)
-            tfhdBuffer.position(4) // Skip version/flags
-            val trackId = tfhdBuffer.int
-            currentKey = getKeyForTrack(trackId)
-            currentSampleInfo = sampleInfo
-        }
-
         return MP4Atom("traf", Arrays.copyOf(newTrafData.array(), newTrafData.position()))
     }
 
-    /** default_sample_size from a tfhd box, or 0 when it is not present. */
-    private fun tfhdDefaultSampleSize(tfhd: MP4Atom): Int {
-        val d = tfhd.data
-        if (d.size < 8) return 0
-        val flags = ByteBuffer.wrap(d).getInt(0) and 0xFFFFFF
-        if ((flags and 0x000010) == 0) return 0
-        var pos = 8 // version/flags + track id
-        if ((flags and 0x000001) != 0) pos += 8 // base-data-offset
-        if ((flags and 0x000002) != 0) pos += 4 // sample-description-index
-        if ((flags and 0x000008) != 0) pos += 4 // default-sample-duration
-        if (pos + 4 > d.size) return 0
-        return ByteBuffer.wrap(d).getInt(pos).coerceAtLeast(0)
-    }
-
-    private fun decryptMdat(mdat: MP4Atom): MP4Atom {
-        if (currentKey == null || currentSampleInfo.isEmpty()) {
-            return mdat
-        }
-
-        val decryptedSamples = ByteBuffer.allocate(mdat.data.size)
-        val mdatData = ByteBuffer.wrap(mdat.data)
-        
-        for ((i, info) in currentSampleInfo.withIndex()) {
-            if (!mdatData.hasRemaining()) break // Should not happen
-
-            val listed = if (i < trunSampleSizes.size) trunSampleSizes[i] else 0
-            // No usable size: the rest of the box is one sample (the old 0 left it encrypted).
-            val sampleSize = if (listed > 0) listed else mdatData.remaining()
-            if (sampleSize > mdatData.remaining()) break // Error case
-
-            val sample = ByteArray(sampleSize)
-            mdatData.get(sample)
-            
-            val decryptedSample = processSample(sample, info, currentKey!!)
-            decryptedSamples.put(decryptedSample)
-        }
-
-        // Append any remaining data in mdat (could be padding or multi-track data not handled here)
-        if (mdatData.hasRemaining()) {
-            val remaining = ByteArray(mdatData.remaining())
-            mdatData.get(remaining)
-            decryptedSamples.put(remaining)
-        }
-
-        return MP4Atom("mdat", Arrays.copyOf(decryptedSamples.array(), decryptedSamples.position()))
-    }
-
-    private fun parseSenc(senc: MP4Atom, defaultSampleCount: Int): List<CencSampleInfo> {
-        val data = ByteBuffer.wrap(senc.data)
-        val versionFlags = data.int
-        val version = versionFlags ushr 24
-        val flags = versionFlags and 0xFFFFFF
-        
-        var sampleCount = defaultSampleCount
-        sampleCount = data.int
-
-        val sampleInfo = mutableListOf<CencSampleInfo>()
-        for (i in 0 until sampleCount) {
-             if (!data.hasRemaining()) break
-
-             val iv = ByteArray(defaultIvSize)
-             data.get(iv)
-
-             val subSamples = mutableListOf<SubSample>()
-             if ((flags and 0x000002) != 0 && data.remaining() >= 2) {
-                 val subSampleCount = data.short.toInt() and 0xFFFF
-                 for (j in 0 until subSampleCount) {
-                     if (data.remaining() >= 6) {
-                         val clearBytes = data.short.toInt() and 0xFFFF
-                         val encryptedBytes = data.int
-                         subSamples.add(SubSample(clearBytes, encryptedBytes))
-                     }
-                 }
-             }
-             sampleInfo.add(CencSampleInfo(true, iv, subSamples))
-        }
-        return sampleInfo
-    }
-    
-    private fun getKeyForTrack(trackId: Int): ByteArray {
-        if (keyMap.size == 1) return keyMap.values.first()
-        // Assuming track IDs in map are 4-byte Big Endian
-        val trackIdBytes = ByteBuffer.allocate(4).putInt(trackId).array()
-        return keyMap.entries.find { Arrays.equals(it.key.array(), trackIdBytes) }?.value 
-            ?: throw IllegalArgumentException("No key found for track ID $trackId")
-    }
-
-    private fun processSample(sample: ByteArray, info: CencSampleInfo, key: ByteArray): ByteArray {
-        if (!info.isEncrypted) return sample
-
-        // Pad IV to 16 bytes
-        val iv = ByteArray(16)
-        System.arraycopy(info.iv, 0, iv, 0, info.iv.size)
-        
-        val cipher = Cipher.getInstance("AES/CTR/NoPadding")
-        val keySpec = SecretKeySpec(key, "AES")
-        val ivSpec = IvParameterSpec(iv)
-        cipher.init(Cipher.DECRYPT_MODE, keySpec, ivSpec)
-
-        if (info.subSamples.isEmpty()) {
-            return cipher.doFinal(sample)
-        }
-
-        val result = ByteBuffer.allocate(sample.size)
-        var offset = 0
-        for (sub in info.subSamples) {
-            val clear = sub.clearBytes
-            val encrypted = sub.encryptedBytes
-            
-            result.put(sample, offset, clear)
-            offset += clear
-            
-            val encryptedData = Arrays.copyOfRange(sample, offset, offset + encrypted)
-            result.put(cipher.update(encryptedData))
-            offset += encrypted
-        }
-        
-        if (offset < sample.size) {
-             val remaining = Arrays.copyOfRange(sample, offset, sample.size)
-             result.put(cipher.doFinal(remaining))
-        } else {
-             // Ensure any remaining bytes in cipher buffer are flushed
-             val finalBytes = cipher.doFinal()
-             if (finalBytes != null && finalBytes.isNotEmpty()) {
-                 result.put(finalBytes)
-             }
-        }
-        
-        return result.array()
-    }
-
-    private fun processTrun(trun: MP4Atom): Int {
-        val data = ByteBuffer.wrap(trun.data)
-        val flags = data.int // version + flags
-        val trunFlags = flags and 0xFFFFFF
-        
-        var offset = 8
-        if ((trunFlags and 0x000001) != 0) offset += 4 // data-offset-present
-        if ((trunFlags and 0x000004) != 0) offset += 4 // first-sample-flags-present
-
-        val sampleCount = data.getInt(4)
-        // A corrupt count must not allocate gigabytes: every sample needs at least a byte of box.
-        require(sampleCount in 0..trun.data.size) { "bad trun sample count $sampleCount" }
-        trunSampleSizes = IntArray(sampleCount)
-        
-        // Skip to sample loop
-        // We need to calculate size of each row to find sample size offset
-        var rowSize = 0
-        if ((trunFlags and 0x000100) != 0) rowSize += 4 // duration
-        val sizePresent = (trunFlags and 0x000200) != 0
-        if (sizePresent) rowSize += 4 // size
-        if ((trunFlags and 0x000400) != 0) rowSize += 4 // flags
-        if ((trunFlags and 0x000800) != 0) rowSize += 4 // cto
-
-        var currentPos = offset
-        for (i in 0 until sampleCount) {
-             if ((trunFlags and 0x000100) != 0) currentPos += 4
-             if (sizePresent) {
-                 trunSampleSizes[i] = data.getInt(currentPos)
-                 currentPos += 4
-             } else {
-                 trunSampleSizes[i] = fragmentDefaultSampleSize
-             }
-             if ((trunFlags and 0x000400) != 0) currentPos += 4
-             if ((trunFlags and 0x000800) != 0) currentPos += 4
-        }
-        return sampleCount
-    }
-    
     private fun modifyTrun(trun: MP4Atom): MP4Atom {
         val data = ByteBuffer.wrap(trun.data.clone()) // clone to modify
         val flags = data.getInt(0)
@@ -549,31 +324,8 @@ private class MP4Decrypter(
         return MP4Atom(newType, Arrays.copyOf(newData.array(), newData.position()))
     }
     
-    private fun extractCodecFormat(sinf: MP4Atom): String? {
-        val parser = MP4Parser(sinf.data)
-        var codecFormat: String? = null
-        while (true) {
-            val atom = parser.readAtom() ?: break
-            if (atom.typeString == "frma") {
-                codecFormat = String(atom.data, Charsets.UTF_8).trim() // Often returns 4 chars
-            } else if (atom.typeString == "schi") {
-                val schiParser = MP4Parser(atom.data)
-                while (true) {
-                    val schiAtom = schiParser.readAtom() ?: break
-                    if (schiAtom.typeString == "tenc") {
-                        if (schiAtom.data.size > 7) {
-                            val ivSize = schiAtom.data[7].toInt() and 0xFF
-                            if (ivSize == 0 || ivSize == 8 || ivSize == 16) {
-                                defaultIvSize = if (ivSize > 0) ivSize else 16
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return codecFormat
-    }
-
+    private fun extractCodecFormat(sinf: MP4Atom): String? =
+        MP4Parser(sinf.data).listAtoms().firstOrNull { it.typeString == "frma" }?.let { String(it.data, Charsets.UTF_8).trim() } // 4 letters
 }
 
 private class MP4Parser(private val data: ByteArray) {
@@ -633,14 +385,3 @@ private class MP4Atom(val typeString: String, val data: ByteArray) {
         return buffer.array()
     }
 }
-
-private data class CencSampleInfo(
-    val isEncrypted: Boolean,
-    val iv: ByteArray,
-    val subSamples: List<SubSample>
-)
-
-private data class SubSample(
-    val clearBytes: Int,
-    val encryptedBytes: Int
-)
