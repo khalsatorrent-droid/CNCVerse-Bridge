@@ -384,6 +384,12 @@ internal object LanePlan {
     fun lanes(connections: Int): Int = (connections - 1).coerceIn(0, MAX_LANES)
 
     /**
+     * How many of the [most] places proxies may take while [fast] of them have shown to be fast: until there are a few of those, up
+     * to two places stay with direct connections (slow proxies fetch nothing the player needs soon).
+     */
+    fun room(most: Int, fast: Int): Int = if (fast >= FAST_CREW || most <= 2) most else most - minOf(2, most / 4)
+
+    /**
      * This close to the playing position (10 s of the video, 16-48 MB) only proxies that have shown to be fast fetch anything, in
      * small pieces that are taken back when they are late; the others work further ahead.
      */

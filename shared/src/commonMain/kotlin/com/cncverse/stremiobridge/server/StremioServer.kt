@@ -1236,7 +1236,7 @@ object StremioServer {
     }
 
     /** A second round of checks for late links ends this long after the request arrived, and is not started with less than [LATE_ROUND_MIN_MS] left. */
-    private const val LATE_ROUND_END_MS = 38_000L
+    private const val LATE_ROUND_END_MS = 30_000L
     private const val LATE_ROUND_MIN_MS = 3_000L
 
     /**
@@ -4342,7 +4342,7 @@ object StremioServer {
                         if (waitAll && othersDone && AnswerTiming.onlyHangingLeft(withLinks, now - lastNewAt, turns.queued, open.count { it.linking }, youngest)) break
                         if (!waitAll && firstFoundAt != 0L) {
                             if (animeForSearch != null) { if (AnswerTiming.answerAnime(t, withLinks, now - firstFoundAt, now - lastNewAt)) break }
-                            else if (AnswerTiming.answerNow(t, withLinks, now - lastNewAt)) break
+                            else if (AnswerTiming.answerNow(t, withLinks, now - lastNewAt, accumulated.size)) break
                             if (othersDone &&
                                 AnswerTiming.nothingPromisingLeft(t, withLinks, now - lastNewAt, turns.queued, open.count { it.linking }, youngest)) break
                         }
@@ -4419,6 +4419,11 @@ object StremioServer {
         localFoundAt["$type:$id:${api.internalName}"] = System.currentTimeMillis()
     }
 
+    /** As long as a search may go on in the background. */
+    private const val LOCAL_ASKED_MS = 90_000L
+    /** "type:id:extension" -> when a search last asked it for this title, whatever came of it */
+    private val localAskedAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
     /** [found] fills while [job] runs. */
     private class LocalRun(val at: Long, val found: java.util.concurrent.CopyOnWriteArrayList<StremioStream>, val job: kotlinx.coroutines.Deferred<Unit>)
     /** "type:id" (and the extensions) -> the last time their local links were asked for again */
@@ -4434,7 +4439,9 @@ object StremioServer {
         // for the same links, and twice the requests to their sites.
         val apis = loadedApis.filter { api ->
             api.internalName in localLinkProviders && !isGloballyDisabled(api) && api.supportedTypes.any { it != "tv" } && api.name !in watched &&
-                now - (localFoundAt["$type:$id:${api.internalName}"] ?: 0L) > LOCAL_NEW_MS
+                now - (localFoundAt["$type:$id:${api.internalName}"] ?: 0L) > LOCAL_NEW_MS &&
+                // (nor one that is still at it, or found nothing a moment ago)
+                now - (localAskedAt["$type:$id:${api.internalName}"] ?: 0L) > LOCAL_ASKED_MS
         }
         if (apis.isEmpty()) return list
         val ext = ExternalIds.parse(id) ?: return list
@@ -4822,6 +4829,16 @@ object StremioServer {
             }
         }
 
+        // A name of a few letters says little: a longer name around it is another title ("From a stone" for "From") unless the
+        // year or an id says it is this one. Only the page of a title like that had to have the episode, and an anime's first
+        // episode was offered as the first episode of the series.
+        // (a page remembered from last time is no proof either: an older version may have taken the wrong one)
+        var remembered: String? = null
+        fun saysTooLittle(c: SearchResult, year: Int?): Boolean = type != "anime" && year == null && (c.url !in known || c.url == remembered) &&
+            fitOf(c.name) == TitleCompare.Fit.LONGER && TitleMatch.baseName(c.name).let { b ->
+                entryTitles.filter { TitleCompare.fit(it, b) == TitleCompare.Fit.LONGER }.all { TitleMatch.saysLittle(it, b) }
+            }
+
         // TMDB's season sizes, asked for only when a page has the same episode numbers several times (see TitleMatch.repeats)
         var seasonSizes: Map<Int, Int>? = null
 
@@ -4839,6 +4856,10 @@ object StremioServer {
                         return null
                     }
                     if (my == null && c.url !in known && (c.url in byIdOnly || (fitOf(c.name) == TitleCompare.Fit.NUMBERED && (c.year ?: TitleMatch.yearOf(c.name, title)) != year))) return null
+                    if (saysTooLittle(c, my ?: c.year ?: TitleMatch.yearOf(c.name, title))) {
+                        ServerState.debug("[${api.name}] '${c.name}' may be any title with '$title' in it - no year or id says it is this one")
+                        return null
+                    }
                     if (isAnother(c, my ?: c.year ?: TitleMatch.yearOf(c.name, title))) {
                         ServerState.debug("[${api.name}] '${c.name}' is another title (the site has '$title' itself)")
                         return null
@@ -4866,6 +4887,10 @@ object StremioServer {
             val my = mi.year ?: c.year ?: TitleMatch.yearOf(c.name, title)
             if (verdict == null && c.url !in known && year != null && my != null && (my < year - 1 || (entrySeason == null && my > year + 1 && fitOf(c.name) != TitleCompare.Fit.SAME))) {
                 ServerState.debug("[${api.name}] '${c.name}' is from $my, not $year")
+                return null
+            }
+            if (verdict == null && saysTooLittle(c, my)) {
+                ServerState.debug("[${api.name}] '${c.name}' may be any title with '$title' in it - no year or id says it is this one")
                 return null
             }
             if (verdict == null && entrySeason != season && isAnother(c, my)) {
@@ -4904,6 +4929,7 @@ object StremioServer {
         // 1. the page that had this title / season last time
         MatchMemory.get(memKey)?.let { (url, name) ->
             known += url
+            remembered = url
             tryCandidates(listOf(SearchResult(name, url, null, type, null)), "remembered page", 1)?.let { return it }
             MatchMemory.forget(memKey)
         }
@@ -5154,6 +5180,8 @@ object StremioServer {
         target: AnimeTarget? = null,
     ): List<StremioStream> {
         val t0 = System.currentTimeMillis()
+        if (localAskedAt.size > 2_000) localAskedAt.clear()
+        localAskedAt["$type:$id:${api.internalName}"] = t0
         val out = kotlinx.coroutines.withContext(WholeRequestTimed()) {
             doBuildGenericStreamsForApiInner(api, type, id, title, year, anime, target)
         }

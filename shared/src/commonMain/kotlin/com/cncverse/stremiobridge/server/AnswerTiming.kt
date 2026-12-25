@@ -11,6 +11,9 @@ internal object AnswerTiming {
     const val QUIET_MS = 2_500L
     /** Something was found and this much time has passed: answer, also while links keep coming. */
     const val FULL_MS = 22_000L
+    /** So many links are enough after this long, although more keep coming (263 links of 7 extensions had to wait for the 22 s). */
+    const val PLENTY = 150
+    const val PLENTY_MS = 15_000L
 
     /**
      * Whether to answer now. [searchedMs]: how long the extensions have been searching, [withLinks]: how many of them have given a
@@ -19,9 +22,11 @@ internal object AnswerTiming {
      * Links arrive one by one, so "4 extensions have links" alone is true when each has given its first one: the answer went out
      * with 22 links while the same extensions handed over 289 in the seconds after it. The flow has to pause as well.
      */
-    fun answerNow(searchedMs: Long, withLinks: Int, quietMs: Long): Boolean = when {
+    fun answerNow(searchedMs: Long, withLinks: Int, quietMs: Long, links: Int = 0): Boolean = when {
         withLinks <= 0 -> false
         searchedMs >= FULL_MS -> true
+        // plenty to choose from, from several extensions: what else comes joins the list afterwards
+        searchedMs >= PLENTY_MS && links >= PLENTY && withLinks >= 5 -> true
         quietMs < QUIET_MS -> false
         searchedMs >= 15_000L -> withLinks >= 2
         searchedMs >= 8_000L -> withLinks >= 4

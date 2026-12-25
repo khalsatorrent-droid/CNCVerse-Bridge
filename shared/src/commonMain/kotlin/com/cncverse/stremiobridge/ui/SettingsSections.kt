@@ -969,12 +969,12 @@ fun MediaServerCard() {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(
                 value = readAhead, onValueChange = { v -> readAhead = v.filter { it.isDigit() }.take(6); message = null },
-                label = { Text("Read-ahead MB") }, supportingText = { Text("kept ahead of playback, up to 2048 (2 GB); 0 = whole file", fontSize = 10.sp) }, singleLine = true,
+                label = { Text("Read-ahead MB") }, supportingText = { Text("kept ahead of playback, up to 2048 (2 GB); while paused up to 3x as much; 0 = whole file", fontSize = 10.sp) }, singleLine = true,
                 modifier = Modifier.weight(1f), colors = amoledFieldColors(),
             )
             OutlinedTextField(
                 value = prefetch, onValueChange = { v -> prefetch = v.filter { it.isDigit() }.take(2); message = null },
-                label = { Text("HLS prefetch") }, supportingText = { Text("segments", fontSize = 10.sp) }, singleLine = true,
+                label = { Text("HLS prefetch") }, supportingText = { Text("segments (3x while paused)", fontSize = 10.sp) }, singleLine = true,
                 modifier = Modifier.weight(1f), colors = amoledFieldColors(),
             )
         }

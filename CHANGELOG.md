@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+Settings do what they say, the right show in the list, and less work for the same video.
+
+- **Read-ahead follows your setting.** Anything under 256 MB was silently raised to 256, and to 768 in a pause. 128 now means 128 (up to three times as much while paused, as the setting now says).
+- **"Connections per file" counts all of them.** Connections through free proxies came on top of the direct ones: up to 15 with 12 set, and the host refused some.
+- **The connections rest when enough is ready.** The read-ahead is filled in one go and topped up when about half of it is left. All the connections used to stay busy for the last megabyte during the whole video.
+- **Quicker start on slow hosts.** The index at the end of the file gets the bandwidth first and is not asked for again and again.
+- **The next episode is not searched when you press play.** Many players look at the end of a file first; that counted as "80 % watched".
+- **Short titles find the right show.** For "From" the list also had links of the anime "From a stone" and others with that word in the name. A longer name now needs the right year or id when the title is one word of up to four letters.
+- **Long lists come sooner.** With 150 links from five extensions the list is sent after 15 seconds instead of 22, the check for late links no longer holds back a list that is already late, and extensions that are still searching are not asked a second time. Links found later join the list when you open it again.
+- **A log that adds up:** the time that is ready is worked out from the video's own bitrate where it is known, parts that wait behind a gap are shown, and so is when the connections rest.
+
 ## 2.0.3
 
 Faster lists, and streams of slow sites play (above all GoTaku, RaghavAnime and other extensions with a local server).

@@ -2,6 +2,8 @@ package com.cncverse.stremiobridge.server
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.test.assertFalse
 
 class PlayHeadTest {
     private val mb = 1024L * 1024
@@ -72,5 +74,21 @@ class PlayHeadTest {
         assertEquals(905 * mb, p.at, "a seek")
         p.ended(905 * mb, 905 * mb)
         assertEquals(905 * mb, p.at)
+    }
+
+    @Test
+    fun `a look at the index is not the end of an episode, watching on near the end is`() {
+        val total = 5_000 * mb
+        val index = PlayHead.NearEnd()
+        for (t in 0L..120_000L step 2_000L) assertFalse(index.reached(4_996 * mb + t / 40, total, 1_000 + t), "the index at the end")
+        // then it plays: 1.6 MB a second from the start
+        val e = PlayHead.NearEnd()
+        assertFalse(e.reached(4_996 * mb, total, 1_000))
+        var at = -1L
+        for (sec in 0L..3_100L step 2L) if (e.reached(1 + sec * 16 * mb / 10, total, 10_000 + sec * 1000)) { at = sec; break }
+        assertTrue(at in 2_555L..2_580L, "80 % are watched at 2500 s, a minute later the next one is prepared: $at")
+        // paused right after a jump there
+        val p = PlayHead.NearEnd()
+        for (t in 0L..300_000L step 2_000L) assertFalse(p.reached(4_200 * mb, total, 1_000 + t))
     }
 }
