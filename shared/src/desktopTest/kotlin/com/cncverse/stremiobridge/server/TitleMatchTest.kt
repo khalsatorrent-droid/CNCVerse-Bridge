@@ -2,6 +2,7 @@ package com.cncverse.stremiobridge.server
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -128,5 +129,15 @@ class TitleMatchTest {
         fun info(only: MediaInfoEpisode?) = MediaInfo(name = "Show", url = "u", type = "series", dataUrl = "d", posterUrl = null, description = null, year = null, episodes = null, onlyEpisode = only)
         assertEquals("e", info(MediaInfoEpisode("Episode 1", 1, 1, "e", null)).episodeList.single().dataUrl)
         assertTrue(info(MediaInfoEpisode("Complete Season Zip", null, null, "e", null)).episodeList.isEmpty())
+    }
+
+    @Test
+    fun `more words around a very short name make it another title`() {
+        fun says(title: String, name: String) = TitleMatch.saysLittle(title, TitleMatch.baseName(name))
+        for (n in listOf("From a stone", "From the Dolphin", "From Old Country Bumpkin to Master Swordsman")) assertTrue(says("From", n), n)
+        assertTrue(says("Dune", "Dune Drifter"))
+        for ((t, n) in listOf("Loki" to "Marvel Studios Loki", "From" to "From (TV Series) Hindi Dubbed", "From" to "From S01 Dual Audio 1080p WEB-DL")) assertFalse(says(t, n), n)
+        assertFalse(says("Arcane", "Arcane League of Legends"), "longer names say more")
+        assertFalse(says("Up All", "Up All Night"))
     }
 }

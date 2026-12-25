@@ -400,6 +400,23 @@ class FreeProxiesTest {
         assertEquals(listOf(video.url), TitleLinks.siblings(ref, "").map { it.src.url })
     }
 
+    @Test
+    fun `two places stay with direct connections until some proxies are fast`() {
+        assertEquals(9, LanePlan.room(11, 0)); assertEquals(9, LanePlan.room(11, 2)); assertEquals(11, LanePlan.room(11, 3))
+        assertEquals(1, LanePlan.room(1, 0)); assertEquals(2, LanePlan.room(2, 0)); assertEquals(0, LanePlan.room(0, 0))
+    }
+
+    @Test
+    fun `the read-ahead is what the setting says`() {
+        val before = MediaServer.prefs
+        try {
+            for ((set, mb) in listOf(128 to 128L, 512 to 512L, 5 to 32L, 0 to 0L)) {
+                MediaServer.updatePrefs(before.copy(readAheadMb = set))
+                assertEquals(mb * 1024 * 1024, MediaServer.aheadBytes(), "$set MB")
+            }
+        } finally { MediaServer.updatePrefs(before) }
+    }
+
     /** Plays the file of [host] through the media server, with the option on. [block] gets the player and what was proxied before. */
     private fun playing(host: FileHost, proxies: List<ToyProxy>, connections: Int, block: (Player, Long) -> Unit) {
         val before = MediaServer.prefs

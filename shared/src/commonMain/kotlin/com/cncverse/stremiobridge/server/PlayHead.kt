@@ -44,6 +44,24 @@ internal object PlayHead {
         return if (low != Long.MAX_VALUE) low else if (open != Long.MAX_VALUE) open else if (lastPlayed >= 0) lastPlayed else lastRead
     }
 
+    /**
+     * Whether a file is being watched near its end (the last fifth), told from the places asked about every few seconds. Many players
+     * read the index at the end of a file before they start: that counted as "80 % watched", and the next episode was looked for
+     * while the first one was still trying to begin. So somebody has to stay there for a minute and read on.
+     */
+    class NearEnd {
+        private var since = 0L
+        private var from = 0L
+        @Synchronized fun reached(pos: Long, total: Long, now: Long): Boolean {
+            if (total <= 0 || pos <= 0 || pos >= total || pos < total * 8 / 10) { since = 0L; return false }
+            if (since == 0L) { since = now; from = pos; return false }
+            // begun in the last hundredth: that is the index, or the credits are already running
+            if (from >= total - total / 100) { if (pos < from) from = pos; return false }
+            return now - since >= STAY_MS && pos - from >= minOf(4 * MB, total / 100)
+        }
+        companion object { const val STAY_MS = 60_000L }
+    }
+
     /** Where the last request that belonged to the playback ended. A short read elsewhere (the index at the end) is not playback. */
     class LastPlayed {
         /** -1 = nothing was really played yet. */

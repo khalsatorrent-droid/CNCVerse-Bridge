@@ -23,6 +23,13 @@ class AnswerTimingTest {
         assertFalse(AnswerTiming.answerNow(searchedMs = 30_000, withLinks = 0, quietMs = 0))
     }
 
+    @Test fun plentyOfLinksDoNotWaitForTheFullTime() {
+        assertTrue(AnswerTiming.answerNow(searchedMs = 15_000, withLinks = 5, quietMs = 0, links = 150))
+        assertFalse(AnswerTiming.answerNow(searchedMs = 15_000, withLinks = 4, quietMs = 0, links = 300), "from few extensions")
+        assertFalse(AnswerTiming.answerNow(searchedMs = 15_000, withLinks = 9, quietMs = 0, links = 149))
+        assertFalse(AnswerTiming.answerNow(searchedMs = 12_000, withLinks = 9, quietMs = 0, links = 400))
+    }
+
     @Test fun newSinceKeepsOnlyUnlistedLinksOnce() {
         fun s(u: String) = StremioStream(url = u)
         val listed = listOf(s("a"), s("b"))

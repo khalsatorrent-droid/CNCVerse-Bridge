@@ -261,6 +261,16 @@ object TitleMatch {
         return s.coerceIn(0.0, 1.0)
     }
 
+    /** Words a site puts around a title that say nothing about which title it is. */
+    private val SAID_AROUND = setOf("marvel", "marvels", "studios", "dc", "netflix", "amazon", "prime", "disney", "hbo", "max", "hulu", "apple", "tv", "the", "a", "an",
+        "show", "series", "serie", "web", "movie", "film", "drama", "full", "watch", "online", "free", "hd", "download", "us", "uk", "s")
+
+    /** [title] is one word of up to four letters, and [name] (a base name) has other words around it that make it another title. */
+    fun saysLittle(title: String, name: String): Boolean {
+        val t = baseName(title)
+        return t.length < 5 && ' ' !in t && name.split(' ').any { it != t && it.isNotEmpty() && it !in SAID_AROUND }
+    }
+
     private fun rsOf(name: String): Int? = seasonFromTitle(name)
 
     /** Results that fit, best first ([minScore] and above), at most [limit]. */
