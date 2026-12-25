@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.5
 
 Free proxies: found sooner, and faster ones.
 
