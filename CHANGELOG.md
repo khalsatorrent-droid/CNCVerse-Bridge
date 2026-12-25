@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.2
 
 Streams that stopped in the middle, and a clearer log.
 
