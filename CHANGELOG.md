@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.4
 
 Settings do what they say, the right show in the list, and less work for the same video.
 
