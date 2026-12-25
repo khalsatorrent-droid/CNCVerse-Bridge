@@ -4,7 +4,7 @@
 
 Streams that stopped in the middle, and a clearer log.
 
-- **Videos no longer stop because the bridge looked for links again.** Players ask for subtitles when a video opens, and the bridge then also asked every extension with a local server (Pahenime, GoTaku, ReAnime) for new links, without a word in the log. On a site that allows one session per viewer this ended the session that was playing. Subtitles are now answered from what is known, the links of an extension you are watching are left alone, and requests that come at the same time share one look-up.
+- **No more link searches while you watch.** Players ask for subtitles when a video opens, and the bridge then also asked every extension with a local server (Pahenime, GoTaku, ReAnime) for new links, without a word in the log. On a site that ends the older link when a new one is made, that stopped the video. Subtitles are now answered from what is known, the links of an extension you are watching are left alone, and requests that come at the same time share one look-up.
 - **A stream whose link dies carries on.** The extension is asked for a new link, and the video goes on at the same place, usually before the player notices. Only a link with the same name, resolution and exactly the same pieces is used.
 - **Less battery with free proxies on.** When the list of proxies was used up during a video, the bridge could start new threads without a pause (thousands a second, a whole processor core) and did not notice that the option had been switched off.
 - **A host that refuses is left in peace.** The read-ahead asked it for the next pieces again every two seconds.
