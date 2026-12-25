@@ -2032,7 +2032,7 @@ object StremioServer {
         ServerState.info("[Request] subtitles for $type/$id")
         // The player asks for subtitles the moment a video opens. Only the subtitles are needed here: asking the extensions with a
         // local server for new links as well started new sessions on their sites while the old one was being watched - and a site
-        // that allows one session per viewer (Pahenime) ended the one that played.
+        // that allows one session per viewer ends the one that plays.
         val streams = mediaBaseForRequest().let { b -> withContext(pluginDispatcher) { buildStreams(type, id, newLocalLinks = false) }.map { withStreamBase(it, b) } }
         val subtitles = SubtitleTools.process(streams.flatMap { it.subtitles ?: emptyList() }.distinctBy { it.id }, streamPrefs, mediaBaseForRequest(), isAnime(type, id))
 
