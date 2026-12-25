@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.3
 
 Faster lists, and streams of slow sites play (above all GoTaku, RaghavAnime and other extensions with a local server).
 
