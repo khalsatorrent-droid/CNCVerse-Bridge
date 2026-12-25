@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Free proxies: found sooner, and faster ones.
+
+- **Many more are tried.** The bridge knocks at a hundred proxies at once and only asks those that answer for the file. After 400 tries it used to look at three at a time, so most of a list of 5,000 was never reached, and the proxies at work left one by one until none was there. The search now begins when a list of links opens.
+- **Slow ones are replaced.** Each connection should bring 4 Mbit/s. While the file comes in less than twice as fast as the video needs, other proxies are measured on parts that are needed later anyway, and take the place of the slowest ones.
+- **Less waiting.** A host that takes seconds to answer is asked for longer parts.
+- **Fast proxies are remembered** for a day instead of six hours.
+- **Lists come up to seven seconds sooner.** A list that is already late no longer waits for a second check of links that came in meanwhile; they are there when it is opened again.
+- **The log says how fast the proxies are,** and no longer calls a connection slow while the read-ahead is full.
+
 ## 2.0.4
 
 Settings do what they say, the right show in the list, and less work for the same video.

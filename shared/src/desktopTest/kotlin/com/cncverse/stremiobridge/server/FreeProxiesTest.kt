@@ -125,7 +125,43 @@ class FreeProxiesTest {
         assertNull(FreeProxies.take("h"))
     }
 
+    @Test
+    fun `the list is gone through quickly and only those that take a connection are tried`() {
+        // silent: the queue is full, a connection to it is never answered
+        val silent = ServerSocket(0, 1, InetAddress.getByName("0.0.0.0")); closers += { silent.close() }
+        val fill = (1..3).map { Socket().also { s -> runCatching { s.connect(InetSocketAddress("127.0.0.1", silent.localPort), 100) } } }; closers += { fill.forEach { it.close() } }
+        val there = (1..6).map { ServerSocket(0, 50, InetAddress.getByName("127.0.0.1")).also { s -> closers += { s.close() } } }
+        val list = (1..150).map { Px("127.7.0.$it", silent.localPort, false) } + there.map { Px("127.0.0.1", it.localPort, false) }
+        FreeProxies.offer(list.shuffled())
+        val t = System.currentTimeMillis()
+        FreeProxies.sweep()
+        val took = System.currentTimeMillis() - t
+        assertTrue(took < 10_000, "150 silent ones, 2 s each, took $took ms")
+        assertEquals(there.map { "127.0.0.1:${it.localPort}" }.toSet(), generateSequence { FreeProxies.take("h") }.map { it.key }.toSet())
+        assertFalse(FreeProxies.hasAny("h")); assertFalse(FreeProxies.sweepDue())
+    }
+
+    @Test
+    fun `when all places are taken only faster or unknown ones are handed out`() {
+        val slow = Px("20.0.0.1", 8080, false); val quick = Px("20.0.0.2", 8080, false); val new = Px("20.0.0.3", 8080, false)
+        slow.speed = 1e5; quick.speed = 9e5
+        listOf(slow, quick, new).forEach { FreeProxies.give(it, "h", Verdict.GOOD) }
+        assertEquals(2, FreeProxies.atHand("h", 2e5)); assertEquals(3, FreeProxies.atHand("h"))
+        assertEquals(setOf(quick.key, new.key), generateSequence { FreeProxies.take("h", faster = 2e5) }.map { it.key }.toSet())
+        assertEquals(slow.key, FreeProxies.take("h")?.key)
+    }
+
     // ── the decisions ────────────────────────────────────────────────────────
+
+    @Test
+    fun `slow proxies make room for clearly faster ones, those with 4 Mbit a second stay`() {
+        assertTrue(LanePlan.isBetter(300_000.0, 200_000.0)); assertFalse(LanePlan.isBetter(230_000.0, 200_000.0))
+        assertFalse(LanePlan.isBetter(3_000_000.0, 500_000.0))
+        val mb = 1024L * 1024
+        assertTrue(LanePlan.nearPiece(400_000.0, 0, 1.6e6, 2_000) <= 800_000, "the very next part is small")
+        assertTrue(LanePlan.nearPiece(400_000.0, 4 * mb, 1.6e6, 2_000) >= 2_400_000, "after two seconds of waiting six of work")
+        assertTrue(LanePlan.pieceSize(400_000.0, 3_000) in 4_800_000L..5_600_000L); assertEquals(mb / 2, LanePlan.pieceSize(0.0, 3_000))
+    }
 
     @Test
     fun `one connection always stays direct`() {

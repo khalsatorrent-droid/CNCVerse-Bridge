@@ -1236,7 +1236,7 @@ object StremioServer {
     }
 
     /** A second round of checks for late links ends this long after the request arrived, and is not started with less than [LATE_ROUND_MIN_MS] left. */
-    private const val LATE_ROUND_END_MS = 30_000L
+    private const val LATE_ROUND_END_MS = 20_000L
     private const val LATE_ROUND_MIN_MS = 3_000L
 
     /**

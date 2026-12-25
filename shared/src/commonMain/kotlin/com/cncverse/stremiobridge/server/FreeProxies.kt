@@ -81,6 +81,8 @@ internal object FreeProxies {
     // everything below is guarded by [lock]
     private val lock = Any()
     private val untried = java.util.ArrayDeque<Px>()
+    /** Took a connection a moment ago (see [sweep]), nearest first: these are asked for the file next. */
+    private val reachable = ArrayList<Px>()
     private val good = ArrayList<Px>()
     private val busy = HashSet<String>()
     /** proxy (or "file host|proxy") -> not before */
@@ -94,13 +96,13 @@ internal object FreeProxies {
     @Volatile internal var fetchForTest: ((String) -> String?)? = null
 
     internal fun resetForTest() = synchronized(lock) {
-        untried.clear(); good.clear(); busy.clear(); resting.clear(); listAt = 0L; triedAt = 0L
+        untried.clear(); reachable.clear(); good.clear(); busy.clear(); resting.clear(); listAt = 0L; triedAt = 0L
         file = null
         listings.forEach { it.etag = null; it.last = emptyList() }
     }
 
     /** Proxies that worked lately, and ones not tried yet (for the settings screen and the log). */
-    fun counts(): Pair<Int, Int> = synchronized(lock) { good.size to untried.size }
+    fun counts(): Pair<Int, Int> = synchronized(lock) { good.size to untried.size + reachable.size }
 
     // ── the list ─────────────────────────────────────────────────────────────
 
@@ -186,7 +188,7 @@ internal object FreeProxies {
         listAt = now
         resting.entries.removeAll { it.value <= now }
         val have = good.mapTo(HashSet()) { it.key } + busy
-        untried.clear()
+        untried.clear(); reachable.clear()
         list.distinctBy { it.key }.filter { it.key !in have && !resting.containsKey(it.key) }
             .shuffled().sortedBy { rank(it) }.forEach { untried.addLast(it) }
     }
@@ -194,7 +196,7 @@ internal object FreeProxies {
     // ── remembered for the next start ────────────────────────────────────────
 
     @Volatile private var file: java.io.File? = null
-    private const val KEEP_MS = 6 * 3_600_000L
+    private const val KEEP_MS = 24 * 3_600_000L
 
     /** Proxies that worked in the last hours are tried first after a restart: finding new ones takes a while. */
     fun init(dir: java.io.File) {
@@ -218,11 +220,21 @@ internal object FreeProxies {
 
     // ── handing them out ─────────────────────────────────────────────────────
 
-    /** The next proxy for a connection to [fileHost], reserved for the caller until [give]: never one that is already at work. */
-    fun take(fileHost: String, now: Long = System.currentTimeMillis()): Px? = synchronized(lock) {
+    /**
+     * The next proxy for a connection to [fileHost], reserved for the caller until [give]: never one that is already at work. The
+     * fastest known one first, then those that took a connection, then the rest of the list. [faster]: only one that is known to
+     * bring more than that, or that nobody has measured yet.
+     */
+    fun take(fileHost: String, now: Long = System.currentTimeMillis(), faster: Double = 0.0): Px? = synchronized(lock) {
         fun rests(p: Px) = (resting[p.key] ?: 0L) > now || (resting["$fileHost|${p.key}"] ?: 0L) > now
-        val known = good.filter { it.key !in busy && !rests(it) }.maxByOrNull { it.speed }
+        val known = good.filter { it.key !in busy && (it.speed == 0.0 || it.speed > faster) && !rests(it) }.maxByOrNull { it.speed }
         if (known != null) { busy.add(known.key); return known }
+        while (reachable.isNotEmpty()) {
+            val p = reachable.removeAt(0)
+            if (p.key !in busy && !rests(p)) { busy.add(p.key); return p }
+        }
+        // (while the list is being gone through, the ones that answer are here in a moment)
+        if (sweeping.get()) return null
         var p = untried.pollFirst()
         while (p != null) {
             if (p.key !in busy && !rests(p)) { busy.add(p.key); return p }
@@ -231,10 +243,87 @@ internal object FreeProxies {
         null
     }
 
-    /** Whether [take] has something to give for [fileHost]. */
+    /** Whether [take] has something to give for [fileHost], now or as soon as the list has been gone through. */
     fun hasAny(fileHost: String, now: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
-        untried.isNotEmpty() || good.any { it.key !in busy && (resting[it.key] ?: 0L) <= now && (resting["$fileHost|${it.key}"] ?: 0L) <= now }
+        sweeping.get() || untried.isNotEmpty() || reachable.isNotEmpty() || idle(fileHost, now, 0.0) > 0
     }
+
+    private fun idle(fileHost: String, now: Long, faster: Double): Int =
+        good.count { it.key !in busy && (it.speed == 0.0 || it.speed > faster) && (resting[it.key] ?: 0L) <= now && (resting["$fileHost|${it.key}"] ?: 0L) <= now }
+
+    /** How many [take] could hand out at once: more than this need not look at the same time. */
+    fun atHand(fileHost: String, faster: Double = 0.0, now: Long = System.currentTimeMillis()): Int = synchronized(lock) {
+        idle(fileHost, now, faster) + reachable.size + if (sweeping.get()) 0 else untried.size
+    }
+
+    // ── who is there at all ──────────────────────────────────────────────────
+
+    private val sweeping = AtomicBoolean(false)
+    /** So many connections are tried at once, each for this long. Nothing is sent on them. */
+    private const val SWEEP_AT_ONCE = 100
+    private const val SWEEP_WAIT_MS = 2_000L
+    /** So many that answer are enough for the moment. */
+    private const val SWEEP_ENOUGH = 48
+
+    /** Whether [sweep] should run: few that answer are left, and there are some nobody has knocked at yet. */
+    fun sweepDue(): Boolean = !sweeping.get() && synchronized(lock) { reachable.size < SWEEP_ENOUGH / 3 && untried.isNotEmpty() }
+
+    /**
+     * Goes through the list and keeps those that take a connection, nearest first. Nineteen of twenty do not answer at all, and
+     * asking them for the file one by one cost four seconds each: with a dozen at a time a list of five thousand lasted for half an
+     * hour, while the few that worked left one after the other. One thread looks after a hundred at once. Blocks; ends when
+     * [enough] have answered, the list is used up or [goOn] says no.
+     */
+    fun sweep(enough: Int = SWEEP_ENOUGH, goOn: () -> Boolean = { true }) {
+        if (!sweeping.compareAndSet(false, true)) return
+        class Try(val p: Px, val at: Long)
+        try {
+            java.nio.channels.Selector.open().use { sel ->
+                try {
+                    while (goOn()) {
+                        val full = synchronized(lock) { reachable.size >= enough }
+                        while (!full && sel.keys().size < SWEEP_AT_ONCE) {
+                            val p = synchronized(lock) { untried.pollFirst() } ?: break
+                            val now = System.currentTimeMillis()
+                            if (synchronized(lock) { p.key in busy || (resting[p.key] ?: 0L) > now }) continue
+                            var ch: java.nio.channels.SocketChannel? = null
+                            try {
+                                ch = java.nio.channels.SocketChannel.open()
+                                ch.configureBlocking(false)
+                                val there = ch.connect(InetSocketAddress(InetAddress.getByName(p.host), p.port))
+                                if (there) { answered(p); ch.close() } else ch.register(sel, java.nio.channels.SelectionKey.OP_CONNECT, Try(p, now))
+                            } catch (_: Exception) {
+                                runCatching { ch?.close() }
+                                gone(p)
+                            }
+                        }
+                        if (sel.keys().isEmpty()) break
+                        sel.select(200)
+                        val now = System.currentTimeMillis()
+                        for (k in sel.keys().toList()) {
+                            val t = k.attachment() as Try
+                            val ch = k.channel() as java.nio.channels.SocketChannel
+                            val open = if (k.isValid && k.isConnectable) runCatching { ch.finishConnect() }.getOrNull() else false
+                            if (open == true) answered(t.p) else if (open == null || now - t.at > SWEEP_WAIT_MS) gone(t.p) else continue
+                            k.cancel(); runCatching { ch.close() }
+                        }
+                        sel.selectNow() // (lets go of the closed ones)
+                    }
+                } finally {
+                    // what was still being tried goes back to the front of the list
+                    for (k in sel.keys().toList()) { (k.attachment() as? Try)?.let { t -> if (k.isValid) synchronized(lock) { untried.addFirst(t.p) } }; runCatching { k.channel().close() } }
+                }
+            }
+        } catch (_: Exception) {
+            // no selector on this device: they are asked one by one, as before
+        } finally {
+            sweeping.set(false)
+        }
+    }
+
+    // (in the order they answer: the nearest ones first, which are the quicker ones)
+    private fun answered(p: Px) { synchronized(lock) { reachable.add(p) } }
+    private fun gone(p: Px) { synchronized(lock) { resting[p.key] = System.currentTimeMillis() + DEAD_REST_MS } }
 
     fun give(p: Px, fileHost: String, v: Verdict, now: Long = System.currentTimeMillis()): Unit = synchronized(lock) {
         busy.remove(p.key)
@@ -280,7 +369,7 @@ internal object FreeProxies {
             p.tls = tls
             try {
                 val call = clientFor(p).newCall(req)
-                call.timeout().timeout(12, TimeUnit.SECONDS)
+                call.timeout().timeout(10, TimeUnit.SECONDS)
                 call.execute().use { r ->
                     if (r.code != 206 || totalOf(r.header("Content-Range")) != total) return Verdict.REFUSED
                     if (expected == null) return Verdict.GOOD
@@ -402,7 +491,17 @@ internal object LanePlan {
      * About 8 s of work for this proxy: long enough to be worth a request, short enough to lose little when it dies. The first
      * piece of a proxy nobody knows yet is small: it shows how fast it is.
      */
-    fun pieceSize(speed: Double): Long = if (speed <= 0) (MB / 2).toLong() else (speed * 8).coerceIn(1 * MB, 8 * MB).toLong()
+    fun pieceSize(speed: Double, wait: Long = 0L): Long =
+        if (speed <= 0) (MB / 2).toLong() else (speed * maxOf(8.0, wait / 250.0).coerceAtMost(14.0)).coerceIn(1 * MB, 12 * MB).toLong()
+
+    /** 4 Mbit/s: what a connection should bring. Slower ones make room when a faster one is found (eleven of these carry 4K). */
+    const val WANTED_RATE = 500_000.0
+
+    /** A proxy with [speed] takes the place of one with [slowest]. */
+    fun isBetter(speed: Double, slowest: Double): Boolean = slowest < WANTED_RATE && speed > slowest * 1.3
+
+    /** A proxy nobody has measured yet starts this far from the player. */
+    const val UNKNOWN_FROM = 2L * 1024 * 1024
 
     /** A proxy this fast may also fetch what the player needs soon (at the start, after a seek), in small pieces. */
     const val NEAR_LANE_RATE = 200.0 * 1024
@@ -418,12 +517,15 @@ internal object LanePlan {
 
     /**
      * A piece the player needs soon, [ahead] bytes from where it is: 2 s of work at the very front, more where there is more time
-     * (every piece costs a wait for its first byte).
+     * (every piece costs a wait for its first byte). Behind the first two megabytes it is at least three times that [wait]: with two
+     * seconds of work after two seconds of waiting, a host that is slow to answer got half of what the proxies could bring, just
+     * when the player was short of data - and so it stayed short.
      */
-    fun nearPiece(speed: Double, ahead: Long, videoRate: Double): Long {
+    fun nearPiece(speed: Double, ahead: Long, videoRate: Double, wait: Long = 0L): Long {
         if (speed <= 0) return (MB / 2).toLong()
-        val seconds = 2 + ahead / maxOf(videoRate, 1.5 * MB) / 3
-        return (speed * minOf(seconds, 6.0)).coerceIn(MB / 4, 4 * MB).toLong()
+        var seconds = minOf(2 + ahead / maxOf(videoRate, 1.5 * MB) / 3, 6.0)
+        if (ahead > 2 * MB) seconds = maxOf(seconds, minOf(wait * 3 / 1000.0, 8.0))
+        return (speed * seconds).coerceIn(MB / 4, 6 * MB).toLong()
     }
 
     /** How long a proxy may take for such a piece of [size] bytes before the direct connections take it back. */
