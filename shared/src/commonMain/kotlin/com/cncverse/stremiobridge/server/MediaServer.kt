@@ -184,7 +184,7 @@ object MediaServer {
     private val monitorWake = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
     private fun somethingPlays(): Boolean {
         val now = System.currentTimeMillis()
-        return hlsPlay.isNotEmpty() || files.values.any { !it.warmOnly && now - it.lastAccess <= IDLE_STOP_MS }
+        return hlsPlay.isNotEmpty() || waits.isNotEmpty() || files.values.any { !it.warmOnly && now - it.lastAccess <= IDLE_STOP_MS }
     }
     /** True while a file is being loaded for a player (also while the player is paused and the read-ahead fills up). */
     fun isLoading(): Boolean = files.values.any { it.worker != null && !it.complete && !it.stop }
@@ -255,6 +255,8 @@ object MediaServer {
                 e.focus = gap
             }
         }
+        logWaits(now)
+        leaveBehind(now)
         for ((pk, v) in hlsPlay) {
             val quiet = now - v.third
             if (quiet > PAUSE_DEEP_MS) { hlsPlay.remove(pk); continue }
@@ -285,6 +287,26 @@ object MediaServer {
         if (!secs.isNaN() && secs < 10 && e.dlRate < e.outRate * 1.1 && !e.complete)
             ServerState.warn("$line - the host is slower than the video: it will buffer (try fewer apps on the network, more connections, or another link)")
         else ServerState.info(line)
+    }
+
+    /** Playlists whose viewer went on to something else. */
+    private val leftBehind = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * A stream nobody asks for any more is either paused (its read-ahead goes on filling, see [PAUSE_DEEP_MS]) or was left. It was
+     * left when something else of the same title is being asked for: another link picked from the list, or another resolution of
+     * the same link. Its read-ahead ends then - it took bandwidth from the one that plays, and new links were looked for on its
+     * behalf when it failed.
+     */
+    private fun leaveBehind(now: Long) {
+        if (hlsPlay.size < 2) return
+        val all = hlsPlay.entries.map { it.key to it.value }
+        val title = all.associate { (pk, v) -> pk to (TitleLinks.refOf(v.first)?.let { "${it.type}:${it.id}" } ?: v.first) }
+        for ((pk, v) in all) {
+            val newer = all.filter { (k, o) -> k != pk && title[k] == title[pk] && o.third > v.third }
+            val gone = newer.any { (_, o) -> o.third - v.third > if (o.first == v.first) 45_000L else 5_000L }
+            if (gone && hlsPlay.remove(pk, v)) { if (leftBehind.size > 500) leftBehind.clear(); leftBehind.add(pk) }
+        }
     }
 
     private val piecesTold = ConcurrentHashMap<String, Long>()
@@ -749,7 +771,9 @@ object MediaServer {
             HeaderNeed.verdict(url, headers) == false) return s
         val id = register(url, headers)
         // The extension's server may stop at any time: its playlists (and the first segments) are fetched and kept now
-        if (loop && !warmLocal(id, url)) return s
+        // - in the background: the list does not wait for it (nine links of three extensions on one site, one after the other, held
+        // a list for thirteen seconds). Only a link that does not look like a playlist is looked at first.
+        if (loop && (if (hls) !warmLater(id, url) else !warmLocal(id, url))) return s
         val newUrl = if (hls) "$base/media/$id/pl/${token(id, url)}.m3u8" else "$base/media/$id/file/${fileName(url)}"
         return s.copy(
             url = newUrl,
@@ -773,7 +797,32 @@ object MediaServer {
     fun warmLocalNow(url: String, headers: Map<String, String>): Boolean {
         if (!prefs.enabled || root == null) return false
         if (!isLoopbackUrl(url) || LinkUrl.port(url) == ServerState.serverPort || !looksLikeHls(url, null)) return false
-        return warmLocal(register(url, headers), url)
+        return warmLater(register(url, headers), url)
+    }
+
+    /** Saves playlists of extension-local links, two at a time: the extensions behind them often share one site. */
+    private val localWarmer by lazy {
+        java.util.concurrent.Executors.newFixedThreadPool(2) { r -> Thread(r, "save-local-links").apply { isDaemon = true; priority = Thread.MIN_PRIORITY } }
+    }
+    private val warming = ConcurrentHashMap.newKeySet<String>()
+    /** Links called HLS that turned out to be something else (the plain relay plays those). */
+    private val notPlaylists = ConcurrentHashMap.newKeySet<String>()
+    /** port of an extension's server -> its site asked for a rest until then */
+    private val warmRest = ConcurrentHashMap<Int, Long>()
+
+    /** [warmLocal] in the background; false when the link is known not to be a playlist. */
+    private fun warmLater(id: String, url: String): Boolean {
+        val key = "$id|$url"
+        if (key in notPlaylists) return false
+        if (playlistCache.containsKey(key) || !warming.add(key)) return true
+        runCatching {
+            localWarmer.execute {
+                try {
+                    if (System.currentTimeMillis() >= (warmRest[LinkUrl.port(url)] ?: 0L)) warmLocal(id, url)
+                } finally { warming.remove(key) }
+            }
+        }.onFailure { warming.remove(key) }
+        return true
     }
 
     internal fun isPrivateHostOf(url: String): Boolean = isPrivateHost(LinkUrl.host(url))
@@ -792,8 +841,10 @@ object MediaServer {
 
     /**
      * An extension's local HLS link (http://127.0.0.1:port/…/master.m3u8): its playlist is downloaded right away, while the
-     * extension's server is still running, saved on disk and cached in memory for hours; the rendition playlists and the first
-     * segments follow. The player then gets everything from this bridge instead of through the extension's proxy.
+     * extension's server is still running, saved on disk and cached in memory for hours, and so is the playlist of the rendition
+     * that will most likely play. No video: that starts when a player opens the link. It used to be up to 30 pieces of every
+     * rendition of every such link of a list - hundreds of downloads from one site before anything was chosen. The site answered
+     * "too many requests", and the video that was being watched at that moment had to share its download slots with them.
      */
     private fun warmLocal(id: String, url: String): Boolean {
         val src = sourceFor(id) ?: return false
@@ -802,15 +853,16 @@ object MediaServer {
         return try {
             val fin = arrayOfNulls<String>(1)
             val raw = String(fetchRemote(id, src, url, finalUrl = fin, maxBytes = MAX_PLAYLIST_BYTES).first)
-            if (!isM3u(raw)) throw IOException("not a playlist")
+            if (!isM3u(raw)) { if (notPlaylists.size > 2_000) notPlaylists.clear(); notPlaylists.add(key); throw IOException("not a playlist") }
             runCatching { File(File(root ?: return@runCatching, id).also { it.mkdirs() }, "playlist.m3u8").writeText(raw) }
             val useRaw = shapeMaster(raw, src.headers)
             val base = fin[0] ?: url
             playlistCache[key] = CachedPlaylist(System.currentTimeMillis(), rewritePlaylist(id, base, useRaw, key))
-            if (raw.contains("#EXTINF")) prefetch(id, src, key, firstWanted(key, raw))
-            if (useRaw.contains("#EXT-X-STREAM-INF")) warmVariants(id, src, base, useRaw)
+            if (useRaw.contains("#EXT-X-STREAM-INF")) warmVariants(id, src, base, useRaw, saveOnly = true)
             true
         } catch (t: Exception) {
+            if (t.message?.startsWith("too big") == true) { if (notPlaylists.size > 2_000) notPlaylists.clear(); notPlaylists.add(key) }
+            if (t.message?.startsWith("HTTP 429") == true) warmRest[LinkUrl.port(url)] = System.currentTimeMillis() + 20_000L
             // the extension's server is gone but an earlier run saved the playlist: that copy is used
             val saved = runCatching { File(root ?: return@runCatching null, "$id/playlist.m3u8").takeIf { it.exists() }?.readText() }.getOrNull()
             if (saved != null && isM3u(saved)) {
@@ -818,7 +870,7 @@ object MediaServer {
                 playlistCache[key] = CachedPlaylist(System.currentTimeMillis(), rewritePlaylist(id, url, useRaw, key))
                 return true
             }
-            ServerState.warn("[MediaServer] extension link $url could not be cached (${t.message}); it goes out through the plain relay")
+            ServerState.info("[MediaServer] ${linkLabel(id, url)}: a link could not be saved ahead (${t.message}) - it is loaded when it is played")
             false
         }
     }
@@ -3105,20 +3157,24 @@ object MediaServer {
         File(File(root!!, "$id/hls").also { it.mkdirs() }, sha256(url).take(32))
 
     /** Downloads one playlist / segment, trying up to three times (hosts that hiccup must not stall the player). */
-    private fun fetchRemote(id: String, src: MediaSource, url: String, stallS: Int = 0, attempts: Int = 3, finalUrl: Array<String?>? = null, maxBytes: Long = MAX_SEGMENT_BYTES): Pair<ByteArray, String?> {
+    private fun fetchRemote(id: String, src: MediaSource, url: String, stallS: Int = 0, attempts: Int = 3, finalUrl: Array<String?>? = null, maxBytes: Long = MAX_SEGMENT_BYTES, progress: AtomicLong? = null): Pair<ByteArray, String?> {
         // stallS > 0: a connection that sends nothing for that long is dropped and retried on a new one (video segments)
         val client = clientFor(id, src).let { if (stallS > 0) it.newBuilder().readTimeout(stallS.toLong(), TimeUnit.SECONDS).build() else it }
         var last: Exception? = null
         for (attempt in 1..attempts) {
+            var pause = 250L * attempt
             try {
                 client.newCall(requestFor(src, url)).execute().use { r ->
                     if (!r.isSuccessful) {
+                        // "too many requests": asked again a quarter of a second later it only counted the next one
+                        if (r.code == 429) pause = maxOf(1_500L * attempt, (r.header("Retry-After")?.trim()?.toLongOrNull() ?: 0L).coerceAtMost(10L) * 1000)
                         if (r.code in 400..499 && r.code != 408 && r.code != 429) throw IOException("HTTP ${r.code}" + if (r.code == 403 || r.code == 401) refusalNote(r.request, r) else "")
                         throw IllegalStateException("HTTP ${r.code}")
                     }
                     // where the answer really came from (after redirects): relative links inside a playlist start there
                     finalUrl?.set(0, r.request.url.toString())
-                    val got = r.body?.let { readCapped(it, maxBytes) } ?: ByteArray(0)
+                    progress?.set(0)
+                    val got = r.body?.let { readCapped(it, maxBytes, progress) } ?: ByteArray(0)
                     // "200 OK" with a web page ("too many requests") or with nothing in it: such a segment was stored and played (a
                     // hole in the video that stayed there), now the host is asked again
                     if (isWebPage(got)) throw IllegalStateException("the host sent a web page instead")
@@ -3131,7 +3187,7 @@ object MediaServer {
             } catch (e: IllegalStateException) {
                 last = IOException(e.message)
             }
-            if (attempt < attempts) Thread.sleep(250L * attempt)
+            if (attempt < attempts) Thread.sleep(pause)
         }
         throw last ?: IOException("download failed")
     }
@@ -3140,10 +3196,11 @@ object MediaServer {
      * A whole answer in memory, but never more than [max] bytes of it. A link labelled HLS that is really a video file (or a
      * "segment" that is the whole film) used to be read into memory completely - gigabytes - and the app died out of memory.
      */
-    internal fun readCapped(body: okhttp3.ResponseBody, max: Long): ByteArray {
+    internal fun readCapped(body: okhttp3.ResponseBody, max: Long, progress: AtomicLong? = null): ByteArray {
         val len = body.contentLength()
         if (len > max) throw IOException("too big (${len / 1_048_576} MB)")
         val source = body.source()
+        if (progress != null) while (source.buffer.size <= max && source.request(source.buffer.size + 1)) progress.set(source.buffer.size)
         source.request(max + 1)
         if (source.buffer.size > max) throw IOException("too big (over ${max / 1_048_576} MB)")
         return source.readByteArray()
@@ -3361,6 +3418,8 @@ object MediaServer {
                 }
             })
             if (!isM3u(raw)) {
+                // an extension's link that is no playlist after all: its own server sends it as it is
+                if (local && url == src.url) { notPlaylists.add(key); LocalRelay.rewrite(url)?.takeIf { "/proxy/local/" in it }?.let { return call.respondRedirect("/proxy/local/" + it.substringAfter("/proxy/local/")) } }
                 ServerState.warn("[Media] ${LinkUrl.host(url)} did not answer with a playlist: \"${sample(raw)}\"")
                 return call.respondText("Source did not return a playlist", status = HttpStatusCode.BadGateway)
             }
@@ -3375,12 +3434,17 @@ object MediaServer {
             if (useRaw.contains("#EXT-X-STREAM-INF")) warmVariants(id, src, base, useRaw)
             rewritten
         }
+        // saved when the list was made: the first pieces are fetched from now on (a player that comes back to it is further on)
+        if (cached != null && text === cached.text && text.contains("#EXT-X-ENDLIST") && text.contains("#EXTINF") && !hlsPlay.containsKey(key)) prefetch(id, src, key, 0)
         call.response.header(HttpHeaders.CacheControl, "no-store")
         call.respondText(text, ContentType.parse("application/vnd.apple.mpegurl"))
     }
 
-    /** A master playlist was opened: load its rendition playlists now, so the player's next request is instant. */
-    private fun warmVariants(id: String, src: MediaSource, masterUrl: String, raw: String) {
+    /**
+     * A master playlist was opened: load its rendition playlists now, so the player's next request is instant.
+     * [saveOnly]: nobody has opened it yet, only the best rendition and its sound are saved (see [warmLocal]).
+     */
+    private fun warmVariants(id: String, src: MediaSource, masterUrl: String, raw: String, saveOnly: Boolean = false) {
         val lines = raw.lines().map { it.trim() }
         val urls = ArrayList<String>()
         val audio = ArrayList<Pair<String, Boolean>>()
@@ -3394,7 +3458,9 @@ object MediaServer {
                 URI_ATTR.find(l)?.let { audio += resolve(masterUrl, it.groupValues[1]) to l.contains("DEFAULT=YES") }
             }
         }
-        val all = urls.distinct().take(6) + audio.sortedByDescending { it.second }.map { it.first }.distinct().take(3)
+        val best = if (!saveOnly) null else keepBestVariant(raw).lineSequence().map { it.trim() }
+            .dropWhile { !it.startsWith("#EXT-X-STREAM-INF") }.firstOrNull { it.isNotEmpty() && !it.startsWith("#") }?.let { resolve(masterUrl, it) }
+        val all = (if (saveOnly) listOfNotNull(best) else urls.distinct().take(6)) + audio.sortedByDescending { it.second }.map { it.first }.distinct().take(if (saveOnly) 1 else 3)
         for (u in all.distinct().filter { it.startsWith("http", true) }) {
             val key = "$id|$u"
             if (playlistCache.containsKey(key)) continue
@@ -3406,7 +3472,6 @@ object MediaServer {
                         if (isM3u(text)) {
                             val rewritten = rewritePlaylist(id, fin[0] ?: u, text, key)
                             playlistCache[key] = CachedPlaylist(System.currentTimeMillis(), rewritten)
-                            if (isLoopbackUrl(u) && text.contains("#EXTINF")) prefetch(id, src, key, 0)
                         }
                     }
                 }
@@ -3430,6 +3495,35 @@ object MediaServer {
         runCatching { File(root ?: return, id).setLastModified(System.currentTimeMillis()) }
     }
 
+    /**
+     * How many pieces are fetched ahead from one place at the same time. All of them at once was right for a fast host only: a slow
+     * one, or one that counts requests, answered none of them in time, and every one was then asked for again. Halved when a piece
+     * does not come (not more than once in five seconds, they fail together), one more after a few in a row that did.
+     */
+    internal class Gate(private val most: Int, start: Int) {
+        var limit = start.coerceIn(1, most); private set
+        var active = 0; private set
+        private var good = 0
+        private var cutAt = 0L
+        @Synchronized fun enter(): Boolean = (active < limit).also { if (it) active++ }
+        @Synchronized fun leave(ok: Boolean?, now: Long = System.currentTimeMillis()) {
+            active--
+            when (ok) {
+                true -> if (++good >= limit) { good = 0; if (limit < most) limit++ }
+                false -> { good = 0; if (now - cutAt >= 5_000L) { cutAt = now; limit = maxOf(1, limit / 2) } }
+                null -> {}
+            }
+        }
+    }
+    private val gates = ConcurrentHashMap<String, Gate>()
+    /** One per host, and per extension's own server (which has one site behind it, and holds each piece in memory whole). */
+    private fun gateOf(url: String): Gate {
+        val local = isLoopbackUrl(url)
+        val most = prefs.connections.coerceIn(4, 20)
+        if (gates.size > 500) gates.clear()
+        return gates.getOrPut((if (local) "local:" + LinkUrl.port(url) else LinkUrl.host(url) ?: "?") + "|" + most) { Gate(most, if (local) 4 else most) }
+    }
+
     private fun prefetch(id: String, src: MediaSource, playlistKey: String, fromIndex: Int, deep: Boolean = false) {
         if (halted) return
         val n = prefs.prefetchSegments.let { if (deep) minOf(it * DEEP_FACTOR, 120) else it }
@@ -3442,20 +3536,33 @@ object MediaServer {
             val f = segFile(id, url)
             if (f.exists()) continue
             val key = "$id|$url"
-            if (!prefetching.add(key)) continue
+            if (prefetching.contains(key)) continue
+            val gate = gateOf(url)
+            if (!gate.enter()) return // the next ones follow when one of these is done, see below
+            if (!prefetching.add(key)) { gate.leave(null); continue }
             scope.launch {
+                var ok: Boolean? = null
+                var began = System.currentTimeMillis()
                 try {
                     prefetchLimit.withPermit {
-                        if (!halted && System.currentTimeMillis() >= (segRest[playlistKey] ?: 0L) && !segSwap.containsKey(key)) try {
+                        if (!halted && System.currentTimeMillis() >= (segRest[playlistKey] ?: 0L) && !segSwap.containsKey(key) && playlistKey !in leftBehind) try {
+                            began = System.currentTimeMillis()
                             ensureSegment(id, src, url)
+                            ok = true
+                            troubleAt.remove(playlistKey)
                         } catch (t: Exception) {
+                            ok = if (hard(t, url)) null else false
                             if (t is kotlinx.coroutines.CancellationException) throw t
-                            segFailed(id, playlistKey, i, t, ahead = true)
+                            segFailed(id, playlistKey, i, t, ahead = true, began)
                             // found out before the player gets there: the new link is ready when it does
                             if (hlsPlay.containsKey(playlistKey) && !tooBig(t)) mend(id, src, url, t)
                         }
                     }
-                } finally { prefetching.remove(key) }
+                } finally {
+                    prefetching.remove(key)
+                    gate.leave(ok)
+                    if (ok == true && playlistKey !in leftBehind) prefetch(id, src, playlistKey, hlsPlay[playlistKey]?.second?.plus(1) ?: fromIndex, deep)
+                }
             }
         }
     }
@@ -3470,7 +3577,10 @@ object MediaServer {
                 if (f.exists()) return f
                 // "url<SEP>bytes=a-b": one piece of a file that the playlist cuts into byte ranges
                 val range = url.substringAfter(SEP, "")
-                val (bytes, mime) = if (range.isEmpty()) fetchRemote(id, src, url, stallS = SEG_STALL_S, attempts = 5)
+                // An extension's own server fetches the whole piece from its site before it sends the first byte: "nothing for eight
+                // seconds" then only means that the site is slow, and giving up threw away what it had by then - five times over.
+                val local = isLoopbackUrl(url)
+                val (bytes, mime) = if (range.isEmpty()) fetchRemote(id, src, url, stallS = if (local) LOCAL_STALL_S else SEG_STALL_S, attempts = if (local) 2 else 5, progress = progressOf("$id|$url"))
                     else fetchRange(id, src, url.substringBefore(SEP), range, File(f.parentFile, f.name + ".cr"))
                 // its own temporary file: after a failed download a waiting request and a new one could both be here at once
                 // (the lock is dropped on failure), and two writers on one ".tmp" left a mixed-up segment on disk
@@ -3483,8 +3593,48 @@ object MediaServer {
         } finally {
             // also when the download failed or the file was already there: the lock map must not grow for ever
             segLocks.remove("$id|$url")
+            arriving.remove("$id|$url")
         }
         return f
+    }
+
+    private const val LOCAL_STALL_S = 30
+
+    // ── A player that waits ──────────────────────────────────────────────────
+
+    /** "id|url" of a piece on its way -> how much of it has arrived */
+    private val arriving = ConcurrentHashMap<String, AtomicLong>()
+    private fun progressOf(key: String): AtomicLong { if (arriving.size > 2_000) arriving.clear(); return arriving.getOrPut(key) { AtomicLong(0) } }
+
+    /** A player's request for a piece that is not there yet. */
+    private class Wait(val id: String, val ref: String, val since: Long) { @Volatile var toldAt = 0L }
+    private val waits = ConcurrentHashMap<Any, Wait>()
+    private const val WAIT_TOLD_MS = 8_000L
+    /** How long a player's request for one piece of a finished video is kept, while its host is slow. */
+    private const val PATIENCE_MS = 25_000L
+
+    /** [ensureSegment] for a player: noted in [waits] while it lasts. */
+    private suspend fun waitedFor(id: String, src: MediaSource, ref: String): File {
+        if (segFile(id, ref).exists()) return withContext(Dispatchers.IO) { ensureSegment(id, src, ref) }
+        val token = Any()
+        waits[token] = Wait(id, ref, System.currentTimeMillis())
+        monitorWake.trySend(Unit)
+        return try { withContext(Dispatchers.IO) { ensureSegment(id, src, ref) } } finally { waits.remove(token) }
+    }
+
+    /** Said in the log while it lasts: a stream that stood still used to leave nothing there until the last attempt had failed. */
+    private fun logWaits(now: Long) {
+        for (w in waits.values.sortedBy { it.since }.distinctBy { it.id }) {
+            val secs = (now - w.since) / 1000
+            if (now - w.since < WAIT_TOLD_MS || now - w.toldAt < 20_000L) continue
+            w.toldAt = now
+            val pos = segPos["${w.id}|${w.ref}"]
+            val pl = pos?.first?.substringAfter('|') ?: w.ref
+            val n = pos?.let { playlistSegs[it.first]?.size } ?: 0
+            val got = arriving["${w.id}|${w.ref}"]?.get() ?: 0L
+            ServerState.warn("[MediaServer] ${linkLabel(w.id, pl)}: the player has been waiting $secs s for piece ${(pos?.second ?: 0) + 1}" + (if (n > 0) " of $n" else "") + " - " +
+                (if (got > 0) "the host is slow (${got / 1024} KB so far, ${got / 1024 / maxOf(1L, secs)} KB/s)" else if (isLoopbackUrl(pl)) "the extension has not got it from its site yet" else "the host has not sent anything yet"))
+        }
     }
 
     /**
@@ -3535,9 +3685,14 @@ object MediaServer {
     private fun tooBig(t: Throwable) = t.message?.startsWith("too big") == true
 
     /** A piece did not come: said in the log (at most every 15 s for one stream - a dead link fails for every piece). */
-    private fun segFailed(id: String, pk: String, i: Int, t: Throwable, ahead: Boolean) {
+    private fun segFailed(id: String, pk: String, i: Int, t: Throwable, ahead: Boolean, began: Long = System.currentTimeMillis()) {
         val now = System.currentTimeMillis()
-        if (!tooBig(t)) { if (segRest.size > 500) segRest.clear(); segRest[pk] = now + SEG_REST_MS }
+        if (!tooBig(t)) {
+            if (segRest.size > 500) segRest.clear()
+            segRest[pk] = now + SEG_REST_MS
+            if (troubleAt.size > 500) troubleAt.clear()
+            troubleAt.putIfAbsent(pk, began)
+        }
         if (segTold.size > 500) segTold.clear()
         if (now - (segTold[pk] ?: 0L) < 15_000L) return
         segTold[pk] = now
@@ -3563,7 +3718,24 @@ object MediaServer {
     private val renewals = ConcurrentHashMap<String, Renewal>()
     private const val STREAM_RENEW_GAP_MS = 15_000L
     private const val STREAM_RENEW_SPAN_MS = 10 * 60_000L
-    private const val STREAM_RENEWALS = 10
+    private const val STREAM_RENEWALS = 4
+
+    /** playlist key -> since when no piece of it has come */
+    private val troubleAt = ConcurrentHashMap<String, Long>()
+
+    /**
+     * The link is gone, as opposed to slow: the host refuses it, or nothing listens at its address any more. An extension's own
+     * server says 404 for everything that went wrong on its site ("too many requests" too), so there it proves nothing.
+     */
+    private fun hard(t: Throwable, url: String): Boolean {
+        val m = t.message.orEmpty()
+        val local = isLoopbackUrl(url)
+        return m.startsWith("HTTP 401") || m.startsWith("HTTP 403") || m.startsWith("HTTP 410") || (m.startsWith("HTTP 404") && !local) ||
+            (local && t is java.net.ConnectException)
+    }
+    /** A stream that is only slow gets this long without a single piece before its extension is asked for another link. */
+    private const val SOFT_DEAD_MS = 45_000L
+    private const val LOCAL_404_MS = 12_000L
 
     /**
      * The link that replaces [ref], whose host does not send it any more; null when there is none. First the playlist is loaded again
@@ -3577,6 +3749,11 @@ object MediaServer {
             withContext(Dispatchers.IO) { runCatching { refreshed(id, src, ref) }.getOrNull() }?.let { return it }
         // another request has put a new link in its place meanwhile
         segSwap["$id|$ref"]?.takeIf { it != ref }?.let { return it }
+        // Slow, or asked too much: a search for new links on the same site only made that worse, and the new one was just as slow
+        if (!hard(t, ref)) {
+            val since = troubleAt[pk] ?: return null
+            if (System.currentTimeMillis() - since < if (t.message?.startsWith("HTTP 404") == true) LOCAL_404_MS else SOFT_DEAD_MS) return null
+        }
         val job = renewal(id, pk) ?: return null
         withTimeoutOrNull(40_000L) { job.await() } ?: return null
         return playlistSegs[pk]?.getOrNull(i)?.takeIf { it != ref }
@@ -3609,7 +3786,7 @@ object MediaServer {
         val shape = shapes[pk] ?: return false
         val plUrl = pk.substringAfter('|')
         val name = linkLabel(id, plUrl)
-        ServerState.info("[MediaServer] $name: this link no longer works - asking ${ref.provider} for a new one")
+        ServerState.info("[MediaServer] $name: nothing comes from this link any more - asking ${ref.provider} for a new one")
         val all = withTimeoutOrNull(30_000L) { TitleLinks.freshLinks?.invoke(ref) }.orEmpty().distinctBy { it.src.url }
         val same = all.filter { it.label != null && it.label == ref.label && looksLikeHls(it.src.url, "M3U8") }.take(4)
         for (f in same) {
@@ -3668,24 +3845,38 @@ object MediaServer {
         // its signed link expired earlier and the playlist was loaded again: the new link for the same segment
         var hops = 0
         while (hops++ < 60 && !segFile(id, ref).exists()) ref = segSwap["$id|$ref"] ?: break
+        segPos["$id|$ref"]?.let { leftBehind.remove(it.first) }
+        val began = System.currentTimeMillis()
         val file = try {
-            withContext(Dispatchers.IO) { ensureSegment(id, src, ref) }
+            waitedFor(id, src, ref)
         } catch (t: Exception) {
             if (t is kotlinx.coroutines.CancellationException) throw t
-            val first = ref
-            segPos["$id|$first"]?.let { (pk, i) -> segFailed(id, pk, i, t, ahead = false) }
-                ?: ServerState.warn("[MediaServer] ${linkLabel(id, url)}: ${LinkUrl.lastSegment(url).take(40)} could not be loaded: ${t.message}")
-            val alt = if (!tooBig(t) && !(ranged && t.message?.startsWith("HTTP 4") != true)) mend(id, src, first, t) else null
-            val again = if (alt != null) withContext(Dispatchers.IO) { runCatching { ensureSegment(id, src, alt) }.getOrNull() } else null
-            if (again == null || alt == null) {
-                // a piece too big to keep, or a host that ignores the range: passed straight through instead
-                if ((ranged && t.message?.startsWith("HTTP 4") != true) || t.message?.startsWith("too big") == true) return Relay.serveStream(call, id, tok)
-                return call.respondText("Source error: ${t.message}", status = HttpStatusCode.BadGateway)
+            var why: Exception = t
+            var got: File? = null
+            var pause = 1_000L
+            while (true) {
+                val at = segPos["$id|$ref"]
+                at?.let { (pk, i) -> segFailed(id, pk, i, why, ahead = false, began) }
+                    ?: ServerState.warn("[MediaServer] ${linkLabel(id, url)}: ${LinkUrl.lastSegment(url).take(40)} could not be loaded: ${why.message}")
+                if (tooBig(why) || ranged && why.message?.startsWith("HTTP 4") != true) break
+                val alt = mend(id, src, ref, why)
+                if (alt == null) {
+                    // Slow, or "not so many requests": the piece is asked for again after a pause, before the player is told that it
+                    // failed - it gives up after three of those. Not on a live channel, which has to go on with the next piece.
+                    if (hard(why, ref) || at == null || shapes[at.first]?.complete != true || System.currentTimeMillis() + pause - began > PATIENCE_MS) break
+                    kotlinx.coroutines.delay(pause)
+                    pause = minOf(pause * 2, 4_000L)
+                } else ref = alt
+                try { got = waitedFor(id, src, ref); break }
+                catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; why = e; if (alt != null) break }
             }
-            ref = alt
-            again
+            got ?: run {
+                // a piece too big to keep, or a host that ignores the range: passed straight through instead
+                if (ranged && why.message?.startsWith("HTTP 4") != true || tooBig(why)) return Relay.serveStream(call, id, tok)
+                return call.respondText("Source error: ${why.message}", status = HttpStatusCode.BadGateway)
+            }
         }
-        segPos["$id|$ref"]?.let { segRest.remove(it.first) }
+        segPos["$id|$ref"]?.let { segRest.remove(it.first); troubleAt.remove(it.first) }
         segPos["$id|$ref"]?.let { (pk, i) ->
             if (hlsPlay.size > 2_000) hlsPlay.clear()
             hlsPlay[pk] = Triple(id, i, System.currentTimeMillis())

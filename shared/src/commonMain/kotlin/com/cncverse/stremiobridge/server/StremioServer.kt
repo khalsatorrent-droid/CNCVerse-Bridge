@@ -4208,6 +4208,7 @@ object StremioServer {
                                         if (fresh.isEmpty()) return
                                         pathCounts.merge(side, fresh.size) { x, y -> x + y }
                                         accumulated.addAll(fresh)
+                                        if (fresh.any { com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(it.url) }) localFound(type, id, api)
                                         saveLocalLinks(fresh)
                                         earlyChecks(fresh)
                                         status.counts[api.name] = got.addAndGet(fresh.size)
@@ -4402,14 +4403,24 @@ object StremioServer {
     private fun saveLocalLinks(list: List<StremioStream>) {
         val local = list.filter { s -> s.url?.let { u -> com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(u) } == true }
         if (local.isEmpty()) return
-        Thread({
-            for (s in local) runCatching { MediaServer.warmLocalNow(s.url ?: return@runCatching, s.behaviorHints?.proxyHeaders?.request.orEmpty()) }
-        }, "save-local-links").apply { isDaemon = true; start() }
+        for (s in local) runCatching { MediaServer.warmLocalNow(s.url ?: return@runCatching, s.behaviorHints?.proxyHeaders?.request.orEmpty()) }
     }
 
     private val localLinkProviders: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
-    private class LocalRun(val at: Long, val links: kotlinx.coroutines.Deferred<List<StremioStream>>)
+    /** "type:id:extension" -> when it last gave links into its own server for this title */
+    private val localFoundAt = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    /** Links this new are handed out as they are. */
+    private const val LOCAL_NEW_MS = 3 * 60_000L
+    /** How long a list waits for the new ones: who has not answered by then keeps its links, the next request has the new ones. */
+    private const val LOCAL_WAIT_MS = 5_000L
+    private fun localFound(type: String, id: String, api: MainApiWrapper) {
+        if (localFoundAt.size > 2_000) localFoundAt.clear()
+        localFoundAt["$type:$id:${api.internalName}"] = System.currentTimeMillis()
+    }
+
+    /** [found] fills while [job] runs. */
+    private class LocalRun(val at: Long, val found: java.util.concurrent.CopyOnWriteArrayList<StremioStream>, val job: kotlinx.coroutines.Deferred<Unit>)
     /** "type:id" (and the extensions) -> the last time their local links were asked for again */
     private val localRuns = java.util.concurrent.ConcurrentHashMap<String, LocalRun>()
     private const val LOCAL_RUN_KEEP_MS = 60_000L
@@ -4417,26 +4428,35 @@ object StremioServer {
     private suspend fun withFreshLocalLinks(list: List<StremioStream>, type: String, id: String): List<StremioStream> {
         // an extension whose link of this very title is being watched right now keeps its links: new ones could end that session
         val watched = MediaServer.watchedProviders(type, id)
+        val now = System.currentTimeMillis()
+        // Nor is one asked that has just answered. A player that asks for a list over the home address and over the tunnel got the
+        // search's result twice, and the second time every one of these extensions was asked again on the spot: twelve seconds more
+        // for the same links, and twice the requests to their sites.
         val apis = loadedApis.filter { api ->
-            api.internalName in localLinkProviders && !isGloballyDisabled(api) && api.supportedTypes.any { it != "tv" } && api.name !in watched
+            api.internalName in localLinkProviders && !isGloballyDisabled(api) && api.supportedTypes.any { it != "tv" } && api.name !in watched &&
+                now - (localFoundAt["$type:$id:${api.internalName}"] ?: 0L) > LOCAL_NEW_MS
         }
         if (apis.isEmpty()) return list
         val ext = ExternalIds.parse(id) ?: return list
         // Players ask for one list several times at once (over the home address and the tunnel, a retry): one look-up for all of
         // them. Each used to start its own, and a site that allows one session per viewer ended the links of the one before.
         val key = "$type:$id:" + (Profiles.current.get()?.id ?: "") + ":" + apis.map { it.internalName }.sorted()
-        val now = System.currentTimeMillis()
-        localRuns.values.removeIf { it.links.isCompleted && now - it.at > LOCAL_RUN_KEEP_MS }
+        localRuns.values.removeIf { it.job.isCompleted && now - it.at > LOCAL_RUN_KEEP_MS }
         val run = localRuns.compute(key) { _, old ->
-            if (old != null && !old.links.isCancelled) old
-            else LocalRun(now, streamSearchScope.async(pluginDispatcher + Profiles.element(), start = kotlinx.coroutines.CoroutineStart.LAZY) {
-                runCatching { localLinksNow(apis, type, id, ext) }.getOrDefault(emptyList())
-            })
+            if (old != null && !old.job.isCancelled) old
+            else {
+                val found = java.util.concurrent.CopyOnWriteArrayList<StremioStream>()
+                LocalRun(now, found, streamSearchScope.async(pluginDispatcher + Profiles.element(), start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    runCatching { localLinksNow(apis, type, id, ext, found) }
+                    Unit
+                })
+            }
         }!!
-        run.links.start()
-        val fresh = run.links.await()
+        run.job.start()
+        withTimeoutOrNull(LOCAL_WAIT_MS) { run.job.join() }
+        val fresh = run.found.toList()
         // nothing came: the next request may ask again at once
-        if (fresh.isEmpty()) { localRuns.remove(key, run); return list }
+        if (fresh.isEmpty()) { if (run.job.isCompleted) localRuns.remove(key, run); return list }
         // the cached local links of those extensions are replaced by the fresh ones
         // (only of those that answered: one that did not in time keeps the links it had)
         val answered = fresh.mapNotNullTo(HashSet()) { it.info?.addonName }
@@ -4450,25 +4470,25 @@ object StremioServer {
             runCatching { imdbIdOf(ext)?.let { tt -> KitsuMap.fromImdb(tt, ext.season, ext.episode) } }.getOrNull()?.let { "kitsu:${it.first}:${it.second}" }
         else null
 
-    private suspend fun localLinksNow(apis: List<MainApiWrapper>, type: String, id: String, ext: ExternalId): List<StremioStream> {
-        val (title, year) = runCatching { resolveExternal(type, ext) }.getOrNull() ?: return emptyList()
+    private suspend fun localLinksNow(apis: List<MainApiWrapper>, type: String, id: String, ext: ExternalId, found: MutableList<StremioStream>) {
+        val (title, year) = runCatching { resolveExternal(type, ext) }.getOrNull() ?: return
         // an anime opened from a TMDB / IMDb catalog: its Kitsu episode, matched the strict way (both are anime sites)
         val kitsuId = kitsuIdOf(ext)
         // (what the quick ones found is kept when a slow one runs into the limit: it used to be thrown away with it)
-        val found = java.util.concurrent.CopyOnWriteArrayList<StremioStream>()
         withTimeoutOrNull(12_000L) {
             coroutineScope {
                 for (api in apis) launch {
                     try {
-                        found += if (kitsuId != null) kitsuExactStreams(api, kitsuId, title, year).orEmpty()
-                            else doBuildGenericStreamsForApi(api, type, id, title, year)
+                        val got = (if (kitsuId != null) kitsuExactStreams(api, kitsuId, title, year).orEmpty()
+                            else doBuildGenericStreamsForApi(api, type, id, title, year))
+                            .filter { com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(it.url) }
+                        if (got.isNotEmpty()) { localFound(type, id, api); found += got }
                     }
                     catch (e: kotlinx.coroutines.CancellationException) { throw e }
                     catch (e: Throwable) { }
                 }
             }
         }
-        return found.filter { com.cncverse.stremiobridge.cache.StreamLinkClassifier.isLoopbackUrl(it.url) }
     }
 
     private class GoodList(val at: Long, val streams: List<StremioStream>)

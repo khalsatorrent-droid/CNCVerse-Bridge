@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+Faster lists, and streams of slow sites play (above all GoTaku, RaghavAnime and other extensions with a local server).
+
+- **Nothing is preloaded from links you did not pick.** The bridge loaded up to 30 pieces of every quality of every such link while it made the list. That held the list back by seconds, made the sites answer "too many requests", and took bandwidth from the video being watched. Now only the playlists are saved, in the background.
+- **No second search for the same list.** A player that asks over Wi-Fi and through the tunnel made these extensions search twice, up to 12 seconds more for the same links.
+- **Slow is no longer taken for dead.** An extension's server sends a piece only when all of it has arrived. The bridge gave up after 8 seconds and started again, so a slow site could never deliver. It waits now, asks for fewer pieces at once when a site is slow, and does not look for new links because of it.
+- **The link you left stops loading** when you pick another one of the same title.
+- **The log says when the player is waiting**, for which piece, and why.
+
 ## 2.0.2
 
 Streams that stopped in the middle, and a clearer log.
