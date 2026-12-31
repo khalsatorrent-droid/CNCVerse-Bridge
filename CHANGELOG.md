@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.0.6
 
 Jio Tv + channels play, and the newest CloudStream library.
 
