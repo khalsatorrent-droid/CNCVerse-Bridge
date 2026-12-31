@@ -852,32 +852,10 @@ private fun Any.reflectToStreams(pluginName: String, api: Any? = null): List<Str
             .recoverCatching { cls.getField("key").get(this) as? String }
             .getOrNull()
             
-        var clearkeyHex: String? = null
-        if (!kidB64.isNullOrBlank() && !keyB64.isNullOrBlank()) {
-            try {
-                // CS3 stores kid/key as Base64Url WITHOUT padding — add padding before decode.
-                // Also handles already-hex strings (e.g. 32 hex chars = 16 bytes).
-                // Using android.util.Base64 (no opt-in needed).
-                fun toHex(input: String): String {
-                    val stripped = input.trim().replace("-", "")
-                    // If it looks like a plain hex string already, use it directly
-                    if (stripped.length % 2 == 0 && stripped.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
-                        return stripped.lowercase()
-                    }
-                    // Decode as Base64Url (NO_PADDING + URL_SAFE flags)
-                    val bytes = android.util.Base64.decode(
-                        input.replace('-', '+').replace('_', '/'),
-                        android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP
-                    )
-                    return bytes.joinToString("") { it.toUByte().toString(16).padStart(2, '0') }
-                }
-                clearkeyHex = toHex(kidB64) + ":" + toHex(keyB64)
-                ServerState.info("Clearkey decoded for $pluginName: ${clearkeyHex?.take(20)}...")
-            } catch (e: Exception) {
-                ServerState.warn("Failed to decode clearkey for $pluginName: ${e.message}")
-            }
-        }
-        
+        val clearkeyHex = ClearKeys.hexPairs(kidB64, keyB64)
+        if (clearkeyHex != null) ServerState.debug("$pluginName: DRM link with ${clearkeyHex.split(',').size} clear key(s)")
+        else if (!kidB64.isNullOrBlank() && !keyB64.isNullOrBlank()) ServerState.warn("$pluginName: the clear key of the link could not be read")
+
         var finalUrl = url
         if (url.contains(".mpd") && !clearkeyHex.isNullOrBlank()) {
             val encodedMpdUrl = java.net.URLEncoder.encode(url, "UTF-8")

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+Jio Tv + channels play, and the newest CloudStream library.
+
+- **Jio Tv + plays.** Its "MPD 1080p" links did not open in any player. These channels come with several keys (one for each quality and one for the sound), and the extension hands them all over in one field. The bridge took that for a single key, could not read it and gave the player the encrypted channel. Now every key is read, on Android and on the desktop. Other extensions that pass several keys this way work too.
+- **CloudStream library of 29 December 2026:** the new Vidlago extractor, Firestream links with relative addresses, and episode dates without a time zone in the zone of your device.
+- **Newer libraries, as in CloudStream:** kotlinx-datetime 0.8, org.json and Activity.
+
 ## 2.0.5
 
 Free proxies: found sooner, and faster ones.

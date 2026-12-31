@@ -94,7 +94,7 @@ kotlin {
                 // NiceHttp 0.4.18, vendored with its stack-trace prints routed to PluginErrorLog
                 // (libs/README.md). Its own dependencies besides okhttp/kotlin: org.json + jsoup.
                 implementation(files("libs/NiceHttp-0.4.18-patched.jar"))
-                implementation("org.json:json:20250517")
+                implementation("org.json:json:20260522")
                 // Rhino, CloudStream's JavaScript engine (same version as the app: 1.9 needs minSdk 26). CloudStream ships it,
                 // so extensions that run JavaScript scrapers (Eclipsia, EclipsiaAnime) leave it out of their .cs3 - without it
                 // every scraper failed with a missing class and the extension handed over no links at all.
@@ -105,11 +105,11 @@ kotlin {
                 implementation(libs.jsoup)
                 implementation(libs.ksoup)
                 implementation(libs.jackson.module.kotlin)
-                // cloudstream-api.jar is built against kotlinx-datetime 0.7 (MainAPI.addDate uses the
+                // cloudstream-api.jar is built against kotlinx-datetime 0.8 (MainAPI.addDate uses the
                 // kotlin.time.Instant API). Without this, 0.6.0 came in transitively and every episode
                 // date threw NoSuchMethodError. The 0.6.x-compat build keeps the old Instant/Clock
                 // classes for plugins compiled against 0.6.
-                implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.7.1-0.6.x-compat")
+                implementation("org.jetbrains.kotlinx:kotlinx-datetime:0.8.0-0.6.x-compat")
                 implementation("dev.whyoleg.cryptography:cryptography-core:0.6.0")
                 implementation("dev.whyoleg.cryptography:cryptography-provider-jdk:0.6.0")
                 implementation("com.uwetrottmann.tmdb2:tmdb-java:2.9.0")
