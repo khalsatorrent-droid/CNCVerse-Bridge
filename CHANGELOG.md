@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.0.8
+
+Cloudflare checks can be done with a TV remote.
+
+- **A pointer in the check window.** On a TV the "Verify you are human" box could not be reached: the window only knew taps. Now there is a pointer: the arrows move it, OK clicks, Back cancels. It starts on the box when the page tells where that is, so one press of OK is usually enough. The press stays yours, nothing is clicked by itself. It works for every extension that uses the bridge's check window, and for "Solve now" in Settings. On a phone nothing changes.
+- **Lists that follow an extension's settings.** The bridge kept the names of an extension's rows from the first time it asked. An extension whose rows depend on its settings (Clown IPTV+ and its countries) now shows the new ones at once.
+
 ## 2.0.7
 
 M4uHD links play.

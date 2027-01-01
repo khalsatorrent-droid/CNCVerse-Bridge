@@ -932,7 +932,7 @@ private class DirectMainApiWrapper(
             } catch (_: Exception) { }
         }
 
-        dynamicSectionsCache = staticSections
+        // not kept: an extension may list other rows after its settings were changed (Clown IPTV+ and its countries)
         return staticSections
     }
 

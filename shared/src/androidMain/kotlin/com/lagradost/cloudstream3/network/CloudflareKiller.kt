@@ -279,21 +279,25 @@ class CloudflareKiller : Interceptor {
                     return runCatching {
                         (wv.parent as? android.view.ViewGroup)?.removeView(wv)
                         val dp = act.resources.displayMetrics.density
+                        val page = RemotePointer(act, wv)
+                        val remote = RemotePointer.usesRemote(act)
                         val box = android.widget.LinearLayout(act).apply {
                             orientation = android.widget.LinearLayout.VERTICAL
                             setBackgroundColor(android.graphics.Color.parseColor("#111111"))
                             val title = android.widget.TextView(act).apply {
                                 val waiting = com.cncverse.stremiobridge.network.CfSites.pending().count { it.host != host }
-                                text = "Complete the check for $host - tap the box if one appears" + if (waiting > 0) "  ($waiting more site(s) waiting)" else ""
+                                text = (if (remote) "Complete the check for $host - move the pointer onto the box with the arrows and press OK (Back cancels)"
+                                    else "Complete the check for $host - tap the box if one appears") + if (waiting > 0) "  ($waiting more site(s) waiting)" else ""
                                 setTextColor(android.graphics.Color.WHITE)
                                 textSize = 14f
                                 setPadding((16 * dp).toInt(), (12 * dp).toInt(), (16 * dp).toInt(), (12 * dp).toInt())
                             }
                             addView(title)
-                            addView(wv, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+                            addView(page, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
                             val cancel = android.widget.Button(act).apply {
                                 text = "Cancel"
                                 setOnClickListener { finish() }
+                                isFocusable = !remote // the remote's keys belong to the pointer, Back cancels
                             }
                             addView(cancel)
                         }
@@ -302,6 +306,7 @@ class CloudflareKiller : Interceptor {
                             setContentView(box)
                             setCancelable(true)
                             setOnCancelListener { finish() }
+                            setOnKeyListener { _, _, event -> page.onKey(event) }
                             show()
                         }
                         ServerState.info("Cloudflare: showing the check for $host so it can be completed")
