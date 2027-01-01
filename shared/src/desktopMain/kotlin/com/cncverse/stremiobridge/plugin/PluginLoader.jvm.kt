@@ -881,6 +881,10 @@ private class DirectMainApiWrapper(
         runCatching { com.cncverse.stremiobridge.server.Profiles.isMusicTypes(api.supportedTypes.map { it.name }) }.getOrDefault(false)
     override val pluginInternalName: String get() = plugin.internalName
 
+    override fun videoInterceptor(url: String): okhttp3.Interceptor? = kotlinx.coroutines.runBlocking {
+        api.getVideoInterceptor(com.lagradost.cloudstream3.utils.newExtractorLink(api.name, api.name, url, com.lagradost.cloudstream3.utils.ExtractorLinkType.VIDEO))
+    }
+
     /** Tags all network traffic of these calls with the plugin (slow-request log). */
     private val netCtx = com.cncverse.stremiobridge.network.NetContext.PluginNetElement(plugin.internalName)
 
@@ -1288,6 +1292,7 @@ private fun Any.reflectToStreams(pluginName: String, api: MainAPI? = null, plugi
             try {
                 val interceptor = api.getVideoInterceptor(this as ExtractorLink)
                 if (interceptor != null) {
+                    var proceeded = false
                     val fakeRequest = Request.Builder().url(url).build()
                     val chainClass = okhttp3.Interceptor.Chain::class.java
                     val fakeChain = java.lang.reflect.Proxy.newProxyInstance(
@@ -1297,6 +1302,7 @@ private fun Any.reflectToStreams(pluginName: String, api: MainAPI? = null, plugi
                         when (method.name) {
                             "request" -> fakeRequest
                             "proceed" -> {
+                                proceeded = true
                                 val modifiedReq = args[0]
                                 val headersObj = (modifiedReq as Request).headers
                                 for ((k, v) in headersObj) {
@@ -1309,12 +1315,15 @@ private fun Any.reflectToStreams(pluginName: String, api: MainAPI? = null, plugi
                     }
 
                     try {
-                        interceptor.intercept(fakeChain as okhttp3.Interceptor.Chain)
+                        interceptor.intercept(fakeChain as okhttp3.Interceptor.Chain).close()
                     } catch (e: Exception) {
                         if (e.cause?.message != "Fake chain abort" && e.message != "Fake chain abort") {
                             ServerState.warn("getVideoInterceptor threw unexpected error: ${e.cause?.message ?: e.message}")
                         }
                     }
+                    // An interceptor that never passed the request on answers it itself: it serves the bytes of a virtual
+                    // address, e.g. M4uHD's Abyss joining its numbered pieces. It is kept for the media server.
+                    if (!proceeded) com.cncverse.stremiobridge.server.PluginVideoRelay.register(url, api.name, interceptor)
                 }
             } catch (e: Exception) {
                 ServerState.warn("Failed to apply getVideoInterceptor: ${e.message}")

@@ -801,6 +801,7 @@ private fun Any.reflectToStreams(pluginName: String, api: Any? = null): List<Str
                 val interceptorMethod = api.javaClass.methods.firstOrNull { it.name == "getVideoInterceptor" && it.parameterCount == 1 }
                 val interceptor = interceptorMethod?.invoke(api, this)
                 if (interceptor != null) {
+                    var proceeded = false
                     val okhttpReqBuilderClass = Class.forName("okhttp3.Request\$Builder")
                     val reqBuilder = okhttpReqBuilderClass.getDeclaredConstructor().newInstance()
                     okhttpReqBuilderClass.getMethod("url", String::class.java).invoke(reqBuilder, url)
@@ -814,6 +815,7 @@ private fun Any.reflectToStreams(pluginName: String, api: Any? = null): List<Str
                         when (method.name) {
                             "request" -> fakeRequest
                             "proceed" -> {
+                                proceeded = true
                                 val modifiedReq = args[0]
                                 val okhttpReqClass = Class.forName("okhttp3.Request")
                                 val headersObj = okhttpReqClass.getMethod("headers").invoke(modifiedReq)
@@ -830,11 +832,17 @@ private fun Any.reflectToStreams(pluginName: String, api: Any? = null): List<Str
                     }
                     
                     try {
-                        interceptor.javaClass.getMethod("intercept", chainClass).invoke(interceptor, fakeChain)
+                        (interceptor.javaClass.getMethod("intercept", chainClass).invoke(interceptor, fakeChain) as? java.io.Closeable)?.close()
                     } catch (e: Exception) {
                         if (e.cause?.message != "Fake chain abort") {
                             ServerState.warn("getVideoInterceptor threw unexpected error: ${e.cause?.message ?: e.message}")
                         }
+                    }
+                    // An interceptor that never passed the request on answers it itself: it serves the bytes of a virtual
+                    // address, e.g. M4uHD's Abyss joining its numbered pieces. It is kept for the media server.
+                    if (!proceeded && interceptor is okhttp3.Interceptor) {
+                        val owner = (api as? com.lagradost.cloudstream3.MainAPI)?.name ?: pluginName
+                        com.cncverse.stremiobridge.server.PluginVideoRelay.register(url, owner, interceptor)
                     }
                 }
             } catch (e: Exception) {
@@ -1004,6 +1012,10 @@ private class DirectMainApiWrapper(
         runCatching { api.supportedTypes.any { it.name.equals("NSFW", ignoreCase = true) } }.getOrDefault(false)
     override val isMusic: Boolean get() = com.cncverse.stremiobridge.server.Profiles.isMusicTypes(plugin.tvTypes) ||
         runCatching { com.cncverse.stremiobridge.server.Profiles.isMusicTypes(api.supportedTypes.map { it.name }) }.getOrDefault(false)
+
+    override fun videoInterceptor(url: String): okhttp3.Interceptor? = kotlinx.coroutines.runBlocking {
+        api.getVideoInterceptor(com.lagradost.cloudstream3.utils.newExtractorLink(api.name, api.name, url, com.lagradost.cloudstream3.utils.ExtractorLinkType.VIDEO))
+    }
     /** Only anime (CloudStream's Anime / AnimeMovie / OVA): not searched for a title that is not anime. */
     override val animeOnly: Boolean get() = runCatching {
         val t = api.supportedTypes.map { it.name.lowercase() }

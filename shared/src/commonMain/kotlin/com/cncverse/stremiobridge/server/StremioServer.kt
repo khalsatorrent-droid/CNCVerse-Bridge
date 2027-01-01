@@ -1417,7 +1417,7 @@ object StremioServer {
         val profiled = if (fast) sorted else filterStreamsByProfile(sorted, p) { why, b, a -> trace.step(why, b, a) }
         val kept = if (fast) sorted else PixeldrainResolver.resolveAll(profiled, p.pixeldrainBypass).also { trace.step("Pixeldrain link could not be used", profiled, it) }
         // Whatever the settings above did, the list that goes out is sorted by resolution and has nothing below 720p
-        val playableHere = if (p.hideHeaderLinks && !MediaServer.prefs.enabled) kept.filterNot { needsHeaders(it) }.also { trace.step("Setting \"Hide links that need headers\"", kept, it) } else kept
+        val playableHere = if (p.hideHeaderLinks && !MediaServer.prefs.enabled) kept.filterNot { needsHeaders(it) && !PluginVideoRelay.has(it.url) }.also { trace.step("Setting \"Hide links that need headers\"", kept, it) } else kept
         val seekable = if (!fast && p.filterNonSeekable) SeekProbe.dropNonSeekable(playableHere).also { trace.step("Setting \"Hide non-seekable files\" (the server cannot seek or the link is download-only)", playableHere, it) } else playableHere
         val tSeek = System.currentTimeMillis()
         // live channels (fast): no probes, and no resolution rules - a 480p channel is still a channel
@@ -5856,6 +5856,8 @@ interface MainApiWrapper {
     suspend fun getMainPage(page: Int, type: String, sectionName: String? = null): List<SearchResult>
     suspend fun load(url: String): MediaInfo?
     suspend fun loadLinks(dataUrl: String): List<StremioStream>
+    /** The extension's own video interceptor for the address [url] of one of its links (see [PluginVideoRelay]). */
+    fun videoInterceptor(url: String): okhttp3.Interceptor? = null
 }
 
 /**

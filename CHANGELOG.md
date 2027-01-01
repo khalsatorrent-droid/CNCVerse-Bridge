@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.0.7
+
+M4uHD links play.
+
+- **M4uHD's "Abyss" links play.** Every one of them failed with "HTTP 403". These videos have no address of their own: the extension joins them from numbered pieces while they play. CloudStream's player lets the extension do that, and the bridge did not - it asked the site for the address and was refused. Now the extension serves the video here too, on Android and on the desktop, seeking included.
+- **With any setting.** Such links go through the bridge in every media server mode, and also when the media server is off, because they play nowhere else.
+- **Saved links as well.** They still play after the bridge was restarted.
+- Other extensions that serve their videos themselves work the same way.
+
 ## 2.0.6
 
 Jio Tv + channels play, and the newest CloudStream library.

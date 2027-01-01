@@ -151,6 +151,7 @@ object MediaServer {
         val base = File(cacheDir)
         prefsFile = File(base, "media_server.json")
         runCatching { FreeProxies.init(base) }
+        runCatching { PluginVideoRelay.init(base) }
         prefs = (runCatching { prefsFile?.takeIf { it.exists() }?.let { json.decodeFromString<MediaServerPrefs>(it.readText()) } }
             .getOrNull() ?: MediaServerPrefs()).let {
             var q = it.copy(maxCacheMb = it.maxCacheMb.coerceIn(256, HARD_MAX_MB))
@@ -205,7 +206,7 @@ object MediaServer {
      * [IDLE_STOP_MS] after the last activity on a file.
      */
     private fun checkPlayback() {
-        if (!prefs.enabled || halted) return
+        if (halted || (!prefs.enabled && files.values.none { PluginVideoRelay.has(it.src.url) })) return
         val now = System.currentTimeMillis()
         // Next episode: at 80 % of an episode that is being watched, the next one is searched and its best link opened ahead of time
         for (e in files.values) {
@@ -744,9 +745,11 @@ object MediaServer {
 
     private fun rewriteFor(s: StremioStream, base: String, forWeb: Boolean, runtimeMin: Int): StremioStream {
         val p = prefs
-        // Relay on: links that need headers go to it (with the media server on too, it picks one of the two when playback starts)
-        if (p.relay) Relay.rewrite(s, base, forWeb, runtimeMin)?.let { return it }
-        if (!p.enabled || root == null) return s
+        // Relay on: links that need headers go to it (with the media server on too, it picks one of the two when playback starts).
+        // A link whose bytes come from the extension's own video interceptor has to stay with this server: the relay does not run it.
+        if (p.relay && !PluginVideoRelay.has(s.url)) Relay.rewrite(s, base, forWeb, runtimeMin)?.let { return it }
+        // (such a link plays nowhere else, so it is served even with the media server switched off)
+        if ((!p.enabled && !PluginVideoRelay.has(s.url)) || root == null) return s
         val url = s.url ?: return s
         // "Every link": this bridge's own DASH -> HLS converter (clear-key channels) is served by the media server too: it reads the
         // playlists from this device (never through the internet tunnel) and keeps the segments it hands out
@@ -774,15 +777,17 @@ object MediaServer {
         if (url.substringBefore('?').endsWith(".mpd", true) || url.contains(".mpd?", true)) return s // own DASH proxy
         val headers = s.behaviorHints?.proxyHeaders?.request.orEmpty()
         val hls = looksLikeHls(url, s.info?.linkType)
+        // The extension's own video interceptor serves this address (the site would answer 403): always kept here, whatever the mode
+        val served = PluginVideoRelay.has(url)
         // A site whose Cloudflare check was solved: only this server can send the saved cookie + browser User-Agent, so its links are taken over in every mode
         val needsCf = !loop && runCatching { com.cncverse.stremiobridge.network.CfCookieStore.get(host) }.getOrNull() != null
         // "Free proxies for slow hosts" is for files that need no headers: they can only be helped when they are served from here
         val viaProxies = p.freeProxies && !hls && !loop && url.startsWith("https://", true) && !isPrivateHost(host) && LanePlan.lanes(p.connections) > 0
-        if (!loop && !lanUpstream && !webHls && p.mode == "headers" && headers.isEmpty() && !needsCf && !viaProxies) return s
-        if (!loop && !lanUpstream && p.mode == "hls" && headers.isEmpty() && !hls && !needsCf && !viaProxies) return s
+        if (!loop && !lanUpstream && !webHls && !served && p.mode == "headers" && headers.isEmpty() && !needsCf && !viaProxies) return s
+        if (!loop && !lanUpstream && !served && p.mode == "hls" && headers.isEmpty() && !hls && !needsCf && !viaProxies) return s
         // an extension's local link is always kept here (its server forgets links quickly), whatever the HLS-cache switch says
-        if (hls && !p.cacheHls && !lanUpstream && !webHls && !loop) return s
-        if (!hls && !p.cacheFiles && !lanUpstream) return s
+        if (hls && !p.cacheHls && !lanUpstream && !webHls && !loop && !served) return s
+        if (!hls && !p.cacheFiles && !lanUpstream && !served) return s
         if (!hls && SeekProbe.isArchiveUrl(url)) return s
         // The extension declares headers, but the host answered a plain request (see HeaderNeed): the link needs no help from this server.
         //
@@ -986,6 +991,9 @@ object MediaServer {
     }
 
     private fun rawClientBuilder() = okhttp3.OkHttpClient.Builder().dns(FamilyDns(null))
+        // links served by an extension's own video interceptor (e.g. M4uHD's Abyss: virtual /mp4/... address whose
+        // interceptor joins the numbered pieces) are answered by that interceptor instead of the network
+        .addInterceptor(PluginVideoRelay)
         // Several connections per file / many HLS segments: keep them open for the next piece instead of
         // closing all but five and paying a new TCP + TLS handshake for every segment
         .connectionPool(okhttp3.ConnectionPool(48, 5, TimeUnit.MINUTES))
